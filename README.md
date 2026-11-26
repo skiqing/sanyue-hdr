@@ -4,7 +4,7 @@
 
 一个基于 **WebGPU** 的 Chrome 扩展，实时提升网页视频与图片的 HDR 观感。所有处理均在本地 GPU 完成，不上传任何数据。
 
-[项目主页](https://你的用户名.github.io/仓库名/) · [问题反馈](https://github.com/你的用户名/仓库名/issues)
+[项目主页](https://skiqing.github.io/sanyue-hdr/) · [问题反馈](https://github.com/skiqing/sanyue-hdr/issues)
 
 ---
 
@@ -42,8 +42,8 @@
 
 1. 克隆仓库：
    ```bash
-   git clone https://github.com/你的用户名/仓库名.git
-   cd 仓库名
+   git clone https://github.com/skiqing/sanyue-hdr.git
+   cd sanyue-hdr
    ```
 2. 打开 Chrome，进入 `chrome://extensions`
 3. 打开右上角「开发者模式」
@@ -91,7 +91,7 @@ npm run lint      # 仅运行 eslint
 
 ## 隐私
 
-完全本地运行，不收集、不上传任何数据。详见 [隐私政策](https://你的用户名.github.io/仓库名/privacy-policy.html)。
+完全本地运行，不收集、不上传任何数据。详见 [隐私政策](https://skiqing.github.io/sanyue-hdr/privacy-policy.html)。
 
 ## 许可
 
