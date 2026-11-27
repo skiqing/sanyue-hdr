@@ -107,6 +107,8 @@ class VideoRenderer {
     this._detectCanvas = null;
     this._detectCtx = null;
     this._uvParams = null;
+    this._backdrop = null;      // 黑边底衬（contain 留边时补一块纯黑，见 _syncBackdrop）
+    this._letterboxPx = 0;      // 上面那条边有多厚（诊断自报）
     this.nijiLucidCanvas = null;
     // ★ 默认走 import（Intel/NVIDIA 真零拷贝，AMD 无额外成本）
     this.useExternalTexture = true;
@@ -172,8 +174,26 @@ class VideoRenderer {
       zIndex: '0',
     });
 
+    // ★ 1.2.49：黑边底衬。
+    //   原因：contain 时画布只覆盖画面矩形，元素盒里的上下黑边没人画；而我们把
+    //   video 设成 opacity:0 之后，video 自己那层「黑边 + 画面」也一起消失了，
+    //   露出页面/窗口背景（半透明窗口会透出桌面）。表现就是画面上下挂了一条
+    //   「阴影」带，且带里能隐约看到壁纸的花纹。
+    //   底衬插在 video 之前（DOM 顺序更靠前 = 画在下面）：video 可见时它被完全
+    //   盖住，video 被隐藏时它就充当原本的黑边，两种情况都不会遮住画面。
+    this._backdrop = document.createElement('div');
+    this._backdrop.className = '__extension_hdrvideobackdrop';
+    Object.assign(this._backdrop.style, {
+      position: 'absolute',
+      pointerEvents: 'none',
+      zIndex: '0',
+      background: '#000',
+      display: 'none',
+    });
+
     this._positionAcquired = acquireRelativeContainer(container);
 
+    video.insertAdjacentElement('beforebegin', this._backdrop);
     video.insertAdjacentElement('afterend', this.canvas);
     this.context = this.canvas.getContext('webgpu');
     if (!this.context) {
@@ -205,6 +225,7 @@ class VideoRenderer {
       this.canvas.parentElement.removeChild(this.canvas);
     }
     this.canvas = null;
+    if (this._backdrop) this._dropBackdrop();
     if (this._positionAcquired) {
       releaseRelativeContainer(this.container);
       this._positionAcquired = false;
@@ -277,6 +298,29 @@ class VideoRenderer {
       width: Math.max(1, Math.round(srcW * scale)),
       height: Math.max(1, Math.round(srcH * scale)),
     };
+  }
+
+  // 黑边底衬定位。坐标与画布同源（相对 this.container），所以只差「整盒」和
+  // 「画面矩形」这一层：画布取画面矩形，底衬取整盒。
+  _syncBackdrop(left, top, width, height, want) {
+    const el = this._backdrop;
+    if (!el) return;
+    if (!want) {
+      if (el.style.display !== 'none') el.style.display = 'none';
+      return;
+    }
+    el.style.display = 'block';
+    el.style.left = `${left.toFixed(2)}px`;
+    el.style.top = `${top.toFixed(2)}px`;
+    el.style.width = `${width.toFixed(2)}px`;
+    el.style.height = `${height.toFixed(2)}px`;
+  }
+
+  _dropBackdrop() {
+    if (this._backdrop && this._backdrop.parentElement) {
+      this._backdrop.parentElement.removeChild(this._backdrop);
+    }
+    this._backdrop = null;
   }
 
   _updateCanvasSize() {
@@ -352,6 +396,18 @@ class VideoRenderer {
     this.canvas.style.top = `${top.toFixed(2)}px`;
     this.canvas.style.width = `${displayWidth.toFixed(2)}px`;
     this.canvas.style.height = `${displayHeight.toFixed(2)}px`;
+
+    // 黑边底衬：只在「画面没铺满元素盒」时出现，铺满（cover/fill/同比例）就收起，
+    // 免得平白盖住页面自己的背景。
+    const barPx = Math.max(0, offsetX, offsetY);
+    this._letterboxPx = barPx > 0.5 ? Math.round(barPx) : 0;
+    this._syncBackdrop(
+      videoRect.left + borderX - containerRect.left,
+      videoRect.top + borderY - containerRect.top,
+      elemWidth,
+      elemHeight,
+      this._letterboxPx > 0
+    );
 
     const { width, height } = this._getTargetSize();
     if (width > 0 && height > 0 &&
@@ -961,6 +1017,9 @@ class VideoRenderer {
            (this.useExternalTexture && probe.padded
              ? Math.max(0, (probe.codedHeight || 0) - (probe.visibleHeight || 0))
              : 0)),
+      // 1.2.49：元素盒里画面没铺满的那条边有多厚（0 = 铺满，无需底衬）。
+      //   诊断里能区分「上下黑边是播放器自己的」和「我们补的底衬」。
+      letterboxPx: Math.round(this._letterboxPx || 0),
       hdrMode: this.hdrMode,
       canvas: this.canvasFormat || '',
       failed: !!this.failed,
@@ -1408,6 +1467,7 @@ class VideoRenderer {
     this.context = null;
     this._snapshotCanvas = null;
     this._snapshotCtx = null;
+    if (this._backdrop) this._dropBackdrop();
     if (this._positionAcquired) {
       releaseRelativeContainer(this.container);
       this._positionAcquired = false;
@@ -1580,6 +1640,7 @@ class ImageRenderer {
       this.canvas.parentElement.removeChild(this.canvas);
     }
     this.canvas = null;
+    if (this._backdrop) this._dropBackdrop();
     if (this._positionAcquired) {
       releaseRelativeContainer(this.container);
       this._positionAcquired = false;

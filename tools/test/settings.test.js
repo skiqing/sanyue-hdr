@@ -3318,7 +3318,7 @@ test('护栏③状态诊断：字段齐全且 GET_STATUS 带回 diag', () => {
   const diagBlock = renderers.slice(d0, d1);
   for (const field of [
     'path', 'reason', 'configured', 'padded', 'coded', 'visible',
-    'greenRows', 'manualCrop', 'padCropRows', 'hdrMode', 'canvas', 'failed', 'destroyed',
+    'greenRows', 'manualCrop', 'padCropRows', 'letterboxPx', 'hdrMode', 'canvas', 'failed', 'destroyed',
     'tainted', 'drm',
   ]) {
     assert.ok(new RegExp('\\b' + field + '\\b').test(diagBlock),
@@ -3691,6 +3691,34 @@ test('绿边检测行：快照/直拷路径不适用，external 未检出只代�
   //   否则用户只能靠盯画面判断，而这正是这一轮反复「以为没保存」的根源。
   assert.match(green({ path: 'copy', manualCrop: 16, padCropRows: 16 }), /已裁切 16 行/);
   assert.match(green({ path: 'snapshot', manualCrop: 16 }), /已设 16px · 未生效/);
+});
+
+// ---------- 1.2.49：contain 留边必须由我们补黑，否则隐藏 video 会露出页面背景 ----------
+test('1.2.49 回归：contain 留边补黑衬，铺满时收起，且不能盖住画面', () => {
+  const R = loadRenderRuntime();
+  const el = { style: {} };
+  const fake = makeVideoRendererStub(R, { _backdrop: el });
+
+  // 有留边 → 铺满整盒并显示
+  fake._syncBackdrop(12, 34, 800, 600, true);
+  assert.equal(el.style.display, 'block');
+  assert.equal(el.style.left, '12.00px');
+  assert.equal(el.style.top, '34.00px');
+  assert.equal(el.style.width, '800.00px');
+  assert.equal(el.style.height, '600.00px');
+
+  // 画面铺满（cover/fill/同比例）→ 必须收起，别平白盖住页面背景
+  fake._syncBackdrop(12, 34, 800, 600, false);
+  assert.equal(el.style.display, 'none');
+
+  const src = read('src/content/renderers.js');
+  // 底衬必须插在 video 之前：DOM 顺序更靠前 = 画在下面。
+  // 插到 afterend 会变成一个黑色方块把整个视频盖死。
+  assert.match(src, /insertAdjacentElement\('beforebegin', this\._backdrop\)/,
+    '底衬必须在 video 之前插入，否则会盖住画面');
+  // 生命周期：画布被清理/销毁时底衬不能留在页面上
+  const cleanupCalls = (src.match(/if \(this\._backdrop\) this\._dropBackdrop\(\);/g) || []).length;
+  assert.ok(cleanupCalls >= 2, 'destroy 与 _cleanupCanvas 都要清掉底衬');
 });
 
 // ---------- 1.2.41：取帧卡片的三种结果都必须有可见反馈 ----------
