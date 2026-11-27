@@ -242,6 +242,9 @@ function makeSaveContext(response, shouldReject = false) {
     },
     MESSAGE_TYPES: { SET_SETTINGS: 'SET_SETTINGS' },
     HDRSettings: S,
+    // 1.2.45：saveNow 成功后会把诊断重取一次（scheduleDiagRefresh），
+    // 这里给一个同签名桩，避免定时器在用例结束后才触发 fetchStatus 未定义
+    fetchStatus: async () => 'inactive',
     t: (key, fallback) => fallback,
     clampByRange: (key, v, fallback) => v,
     sdrSliderRelevant: () => false,
@@ -1108,6 +1111,60 @@ test('P1-1 行为：新片源自带绿边时重新裁切并切到快照路径', 
   assert.equal(fake.useExternalTexture, false, '裁切只能在快照路径里做');
 });
 
+test('1.2.45 行为：首帧没检出不会定终身，播放推进后重采样能补上裁切', () => {
+  const R = loadRenderRuntime();
+  let rows = 0;
+  const fake = makeVideoRendererStub(R, {
+    _cropDetected: false,
+    _cropScanAt: 0,
+    _cropScanTries: 0,
+    _cropSrcKey: 'https://a/9.mp4',
+    _detectTopGreenBand: () => rows,
+    video: {
+      currentSrc: 'https://a/9.mp4', src: '', readyState: 4,
+      videoWidth: 1920, videoHeight: 1080, currentTime: 0,
+    },
+  });
+
+  // 片头还是黑帧：采到 0 行，但 currentTime=0 说明画面还没出来，不能当结论
+  fake._syncSourceState();
+  assert.equal(fake._cropDetected, false, '黑帧不得被判成「没有绿边」');
+  assert.equal(fake._cropTopPx, 0);
+
+  // 播放推进后同一片源重新采样，这次检出 16 行
+  rows = 16;
+  fake.video.currentTime = 0.5;
+  fake._cropScanAt = 0;   // 跨过 200ms 采样间隔（真机由时间流逝跨过）
+  fake._syncSourceState();
+  assert.equal(fake._cropTopPx, 16, '播放推进后必须重新检出，而不是一直沿用首帧结论');
+  assert.equal(fake._autoSnapshot, true);
+  assert.equal(fake._cropDetected, true);
+});
+
+test('1.2.45 行为：连续 40 次空采样才收手，中途诊断停在「检测中」', () => {
+  const R = loadRenderRuntime();
+  const fake = makeVideoRendererStub(R, {
+    _cropDetected: false,
+    _cropScanAt: 0,
+    _cropScanTries: 0,
+    _cropSrcKey: 'https://a/10.mp4',
+    _detectTopGreenBand: () => 0,
+    video: {
+      currentSrc: 'https://a/10.mp4', src: '', readyState: 4,
+      videoWidth: 1920, videoHeight: 1080, currentTime: 3,
+    },
+  });
+  for (let i = 0; i < 39; i++) {
+    fake._cropScanAt = 0;
+    fake._syncSourceState();
+  }
+  assert.equal(fake._cropDetected, false, '39 次空采样还不能下结论');
+  fake._cropScanAt = 0;
+  fake._syncSourceState();
+  assert.equal(fake._cropDetected, true, '第 40 次才收手');
+  assert.equal(fake._cropTopPx, 0);
+});
+
 test('P1-2 行为：图片渲染失败必须走完整销毁并回调 manager', () => {
   const R = loadRenderRuntime();
   const released = [];
@@ -1877,6 +1934,8 @@ function makeQueueSaveContext() {
       advancedSave: btn,
     },
     MESSAGE_TYPES: { SET_SETTINGS: 'SET_SETTINGS' },
+    // 1.2.45：saveNow 成功后会把诊断重取一次，桩掉避免用例结束后才触发
+    fetchStatus: async () => 'inactive',
     settings: { v: 1 },
     advancedDirty: true,
     settingsLoadFailed: false,
@@ -3498,14 +3557,20 @@ test('绿边检测行：快照/直拷路径不适用，external 未检出只代�
     return ctx.fn().find((r) => r.id === 'diagGreen').value;
   };
 
-  // 快照/直拷：根本不存在填充行，不能显示「未检出」
-  assert.match(green({ path: 'snapshot' }), /不适用/);
-  assert.match(green({ path: 'copy' }), /不适用/);
+  // 1.2.45：快照/直拷路径下不再一律写「不适用」—— 检出并裁掉的行数必须报出来，
+  //   否则「已裁 16 行」和「什么都没查」在面板上是同一句话。
+  assert.match(green({ path: 'snapshot', greenRows: 16 }), /已裁切 16 行/);
+  assert.match(green({ path: 'copy', greenRows: 16 }), /已裁切 16 行/);
+  assert.match(green({ path: 'snapshot', greenRows: 0 }), /仅可见区/);
+  assert.match(green({ path: 'snapshot', greenRows: null }), /检测中/);
 
-  // external：未检测 / 未检出（仅可见区）/ 检出
-  assert.match(green({ path: 'external', greenRows: null }), /未检测/);
+  // external：检测中 / 未检出（仅可见区）/ 检出
+  assert.match(green({ path: 'external', greenRows: null }), /检测中/);
   assert.match(green({ path: 'external', greenRows: 0 }), /仅可见区/);
   assert.match(green({ path: 'external', greenRows: 8 }), /检出 8px/);
+
+  // 补齐行的 UV 补偿优先于「未检出」结论
+  assert.match(green({ path: 'external', greenRows: 0, padCropRows: 8 }), /UV 补偿/);
 
   // 用户手裁优先于路径判断
   assert.match(green({ path: 'snapshot', manualCrop: 16 }), /手工裁切 16px/);

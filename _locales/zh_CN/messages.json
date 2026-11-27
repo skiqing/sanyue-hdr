@@ -517,7 +517,7 @@
    },
    "diagGreenPending": {
       "description": "Diagnostics (1.2.38)",
-      "message": "未检测"
+      "message": "检测中 · 尚无结论"
    },
    "diagGreenManual": {
       "description": "Diagnostics (1.2.38)",
@@ -611,9 +611,9 @@
       "description": "Diagnostics completion (1.2.39)",
       "message": "HDR Vision {v} 诊断"
    },
-   "diagGreenMoot": {
-      "description": "Green-band semantics (1.2.40)",
-      "message": "不适用 · 当前路径无填充行"
+   "diagGreenCropped": {
+      "description": "Green band cropped on the snapshot path (1.2.45)",
+      "message": "已裁切 {n} 行 · 快照"
    },
    "diagGreenVisibleOnly": {
       "description": "Green-band semantics (1.2.40)",

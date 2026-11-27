@@ -1585,6 +1585,21 @@
     return ok;
   }
 
+  // ★ 1.2.45：诊断块是「打开弹窗那一刻的快照」。保存成功后不重取，就会出现
+  //   「取帧方式已经改成直拷、面板上还写着 snapshot · user」这种自相矛盾的读数，
+  //   真机排查时会被当成「设置没生效」。两次延迟重取：一次等内容脚本应用设置，
+  //   一次等它按新路径渲染出第一帧（路径与裁切都要等下一帧才定型）。
+  let _diagRefreshGen = 0;
+  function scheduleDiagRefresh() {
+    const gen = ++_diagRefreshGen;
+    const run = () => {
+      if (gen !== _diagRefreshGen) return;   // 又保存了一次：旧的那轮作废
+      fetchStatus().catch(() => {});
+    };
+    setTimeout(run, 350);
+    setTimeout(run, 1200);
+  }
+
   function save() {
     const task = _saveChain.then(() => saveNow());
     // 一次失败不阻断后续重试
@@ -1611,6 +1626,8 @@
         new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), 2000)),
       ]);
       if (response && response.success === true) {
+        // 写盘成功：内容脚本已经收到广播，诊断需要按新设置重取一次
+        scheduleDiagRefresh();
         if (_dirtyVersion === versionAtSend) {
           advancedDirty = false;
           setSaveState('saved');
@@ -1710,25 +1727,28 @@
     add('diagPadded', tr('diagPadded', '解码补齐'), paddedText);
 
     // ④ 绿边检测
-    //   1.2.40：这一行原来只说「未检出」，会被读成「查过、没问题」。实际上检测靠
-    //   drawImage 采样 video 元素的可见区，而 B 站 AV1/HEVC 的绿条躺在 external
-    //   纹理的 coded 填充行里（1088 vs 1080），**它根本看不见**。所以必须区分：
-    //   路径不含 external → 不适用；含 external 且 0 行 → 未检出但仅限可见区。
+    //   1.2.40：这一行原来只说「未检出」，会被读成「查过、没问题」。检测靠
+    //   drawImage 采样 video 元素的可见区，而 external 纹理可能把 coded 填充行
+    //   一起读进来，所以必须区分「路径本身就看不见填充行」和「看过、没有」。
+    //   1.2.45：但 1.2.40 的修法过头了 —— 只要路径不是 external 就一律写
+    //   「不适用」，把「已经检出并裁掉 16 行」也吞成了同一句话。现在先报结论、
+    //   再报路径差异（这正是真机上分不清「没检出」和「裁掉了」的根源）。
     let greenText = '';
     if (v) {
       if (v.manualCrop > 0) {
         greenText = diagFill(tr('diagGreenManual', '手工裁切 {n}px'), { n: v.manualCrop });
-      } else if (v.path !== 'external') {
-        greenText = tr('diagGreenMoot', '不适用 · 当前路径无填充行');
       } else if (v.padCropRows > 0) {
         // 1.2.44：external 零拷贝下用 UV 把补齐行裁在采样阶段，画面里没有绿边，
         // 但 drawImage 也看不见填充行，所以必须自报「裁了几行」，否则又是黑箱。
         greenText = diagFill(tr('diagGreenPadCrop', '已裁切 {n} 行 · UV 补偿'),
           { n: v.padCropRows });
       } else if (v.greenRows === null) {
-        greenText = tr('diagGreenPending', '未检测');
+        // 1.2.45：检测会重试，null 是「还在采样」而不是「没查」
+        greenText = tr('diagGreenPending', '检测中 · 尚无结论');
       } else if (v.greenRows > 0) {
-        greenText = diagFill(tr('diagGreenFound', '检出 {n}px'), { n: v.greenRows });
+        greenText = v.path === 'external'
+          ? diagFill(tr('diagGreenFound', '检出 {n}px'), { n: v.greenRows })
+          : diagFill(tr('diagGreenCropped', '已裁切 {n} 行 · 快照'), { n: v.greenRows });
       } else {
         greenText = tr('diagGreenVisibleOnly', '未检出 · 仅可见区');
       }

@@ -14,6 +14,12 @@ function scaleForSize(settings, w, h) {
 //   复用同一个冻结对象避免每帧分配。
 const PAD_UV_IDENTITY = Object.freeze({ scaleY: 1, offsetY: 0, rows: 0 });
 
+// ★ 1.2.45：顶部绿边检测的采样节奏。旧实现「第一次采样即结论」，而首帧经常
+//   还是黑帧 / 海报帧 —— 一旦判成 0 行就再也不会重扫，绿边会一直留在画面里。
+//   现在改成按 200ms 重采样，播放推进后连续 40 次 0 行才收手（约 8s）。
+const GREEN_SCAN_INTERVAL_MS = 200;
+const GREEN_SCAN_MAX_TRIES = 40;
+
 class VideoRenderer {
   constructor(shared, video, settings) {
     this.shared = shared;
@@ -94,6 +100,8 @@ class VideoRenderer {
     this._cropTopPx = 0;
     this._cropDetected = false;
     this._cropSrcKey = null;
+    this._cropScanAt = 0;
+    this._cropScanTries = 0;
     this._manualCrop = 0;
     this._detectCanvas = null;
     this._detectCtx = null;
@@ -387,6 +395,8 @@ class VideoRenderer {
       this._autoSnapshot = capture.autoSnapshot;
       this._cropDetected = false;       // 让顶部绿条自动检测重新跑一遍
       this._cropSrcKey = null;
+      this._cropScanAt = 0;
+      this._cropScanTries = 0;
       this.useExternalTexture = capture.useExternal;
       this.bindGroupLayout = capture.useExternal
         ? this.shared.getExternalLayout()
@@ -1045,6 +1055,8 @@ class VideoRenderer {
   _onSourceChanged() {
     this._cropDetected = false;
     this._cropSrcKey = null;
+    this._cropScanAt = 0;
+    this._cropScanTries = 0;
     // P2-6：旧片源的失败与退避状态不适用于新片源
     this._resetFailureTracker();
 
@@ -1100,21 +1112,36 @@ class VideoRenderer {
       this._onSourceChanged();
       if (this.destroyed || this.failed) return false;
     }
-    if (!this._cropDetected && this.video.readyState >= 2) {
+    // 片源标识要在第一次采样前就记下，否则「还没得出结论」会被当成「换源了」
+    if (this._cropSrcKey === null) this._cropSrcKey = srcKey;
+    if (this._cropDetected || this.video.readyState < 2) return true;
+
+    // ★ 1.2.45：一次采样定终身的时代结束了。首帧经常还是黑帧 / 海报帧，
+    //   旧实现把它当成「没有绿边」永久收手，于是绿边一直留在画面里。
+    //   现在固定节奏重采样，直到检出为止；播放推进后连续 GREEN_SCAN_MAX_TRIES
+    //   次 0 行才认「确实没有」。暂停在片头（currentTime=0）时采到的不计数 ——
+    //   那时画面可能还没出来，不是结论。
+    const now = Date.now();
+    if (this._cropScanAt && now - this._cropScanAt < GREEN_SCAN_INTERVAL_MS) return true;
+    this._cropScanAt = now;
+    const rows = this._detectTopGreenBand();
+    if (rows > 0) {
       this._cropDetected = true;
-      this._cropSrcKey = srcKey;
-      const rows = this._detectTopGreenBand();
-      if (rows > 0 && !this._manualCrop) {
-        this._cropTopPx = rows;
-        this._autoSnapshot = true;   // 裁切只在快照路径里做
-        console.info('[HDR Vision] 顶部检出填充条，裁掉', rows, 'px');
-        if (this.useExternalTexture) {
-          this.useExternalTexture = false;
-          this.bindGroupLayout = this.shared.getCopyLayout();
-          this._configureCanvas();
-          this._updateUniformBuffer(true);
-        }
+      if (this._manualCrop) return true;   // 用户手裁的行数优先，不覆盖
+      this._cropTopPx = rows;
+      this._autoSnapshot = true;   // 裁切只在快照路径里做
+      console.info('[HDR Vision] 顶部检出填充条，裁掉', rows, 'px');
+      if (this.useExternalTexture) {
+        this.useExternalTexture = false;
+        this.bindGroupLayout = this.shared.getCopyLayout();
+        this._configureCanvas();
+        this._updateUniformBuffer(true);
       }
+      return true;
+    }
+    if (this.video.currentTime > 0) {
+      this._cropScanTries = (this._cropScanTries || 0) + 1;
+      if (this._cropScanTries >= GREEN_SCAN_MAX_TRIES) this._cropDetected = true;
     }
     return true;
   }
