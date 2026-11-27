@@ -1720,6 +1720,11 @@
         greenText = diagFill(tr('diagGreenManual', '手工裁切 {n}px'), { n: v.manualCrop });
       } else if (v.path !== 'external') {
         greenText = tr('diagGreenMoot', '不适用 · 当前路径无填充行');
+      } else if (v.padCropRows > 0) {
+        // 1.2.44：external 零拷贝下用 UV 把补齐行裁在采样阶段，画面里没有绿边，
+        // 但 drawImage 也看不见填充行，所以必须自报「裁了几行」，否则又是黑箱。
+        greenText = diagFill(tr('diagGreenPadCrop', '已裁切 {n} 行 · UV 补偿'),
+          { n: v.padCropRows });
       } else if (v.greenRows === null) {
         greenText = tr('diagGreenPending', '未检测');
       } else if (v.greenRows > 0) {

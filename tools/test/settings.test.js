@@ -3259,7 +3259,8 @@ test('护栏③状态诊断：字段齐全且 GET_STATUS 带回 diag', () => {
   const diagBlock = renderers.slice(d0, d1);
   for (const field of [
     'path', 'reason', 'configured', 'padded', 'coded', 'visible',
-    'greenRows', 'manualCrop', 'hdrMode', 'canvas', 'failed', 'destroyed', 'tainted', 'drm',
+    'greenRows', 'manualCrop', 'padCropRows', 'hdrMode', 'canvas', 'failed', 'destroyed',
+    'tainted', 'drm',
   ]) {
     assert.ok(new RegExp('\\b' + field + '\\b').test(diagBlock),
       '诊断字段缺失: ' + field);
@@ -3331,6 +3332,51 @@ test('状态诊断行为：readDiagnostics 正确区分用户快照/补齐降级
     useExternalTexture: false, _manualCrop: 16, settings: { capturePath: 'auto', cropTopPx: 16 },
   }));
   assert.equal(d.reason, 'manual-crop');
+});
+
+test('1.2.44 行为：external 补齐源用 UV 收缩到 visibleRect，绿边不进画面', () => {
+  const R = loadRenderRuntime();
+  const padded = {
+    padded: true, codedWidth: 1920, codedHeight: 1088,
+    visibleWidth: 1920, visibleHeight: 1080, visibleTop: 0,
+  };
+  const identity = { scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0 };
+
+  // 1080 → 1088：纵向收缩到 1080/1088，起点不动
+  let r = makeVideoRendererStub(R, { probe: padded, _uvParams: identity });
+  let uv = r._effectiveUV();
+  assert.equal(uv.scaleY, 1080 / 1088);
+  assert.equal(uv.offsetY, 0);
+  assert.equal(r._computePadUV().rows, 8, '应自报裁掉 8 行');
+
+  // visibleTop > 0（填充在顶部）：整体下移，不能只缩放
+  r = makeVideoRendererStub(R, {
+    probe: Object.assign({}, padded, { visibleTop: 8 }), _uvParams: identity,
+  });
+  assert.equal(r._effectiveUV().offsetY, 8 / 1088);
+
+  // 与 object-fit: cover 的裁切叠加：先按元素裁，再按可见区裁
+  r = makeVideoRendererStub(R, {
+    probe: padded, _uvParams: { scaleX: 1, scaleY: 0.8, offsetX: 0, offsetY: 0.1 },
+  });
+  uv = r._effectiveUV();
+  assert.ok(Math.abs(uv.scaleY - 0.8 * (1080 / 1088)) < 1e-12);
+  assert.ok(Math.abs(uv.offsetY - 0.1 * (1080 / 1088)) < 1e-12);
+
+  // copy / snapshot：纹理本来就是可见尺寸，不能补，否则画面会莫名其妙缩小 0.7%
+  r = makeVideoRendererStub(R, { probe: padded, useExternalTexture: false, _uvParams: null });
+  assert.equal(r._effectiveUV(), null);
+  assert.equal(r._computePadUV().rows, 0);
+
+  // 无补齐：保持恒等，不引入任何缩放
+  r = makeVideoRendererStub(R, { probe: { padded: false }, _uvParams: null });
+  assert.equal(r._effectiveUV(), null);
+
+  // 接线：uniform 必须取 _effectiveUV()，否则补偿算了不生效
+  assert.match(read('src/content/renderers.js'), /this\._frameSeed,\s*this\._effectiveUV\(\)/);
+  // 诊断必须自报裁了几行（drawImage 看不见 external 的填充行，没有这行又是黑箱）
+  assert.match(read('src/content/renderers.js'), /padCropRows:/);
+  assert.match(read('src/popup/popup.js'), /v\.padCropRows > 0/);
 });
 
 // ---------- 1.2.39：诊断块空态必须自证 ----------

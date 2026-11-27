@@ -9,6 +9,11 @@ function scaleForSize(settings, w, h) {
   return userScale * globalCap;
 }
 
+// ★ 1.2.44：external 纹理按 coded 尺寸采样（1080 → 1088 的补齐行也会被读进来），
+//   所以要在 UV 上把采样范围收缩到 visibleRect。恒等值只在「不需要补偿」时用，
+//   复用同一个冻结对象避免每帧分配。
+const PAD_UV_IDENTITY = Object.freeze({ scaleY: 1, offsetY: 0, rows: 0 });
+
 class VideoRenderer {
   constructor(shared, video, settings) {
     this.shared = shared;
@@ -413,6 +418,40 @@ class VideoRenderer {
     };
   }
 
+  // ★ 1.2.44：算出「把 UV 收缩到可见区」所需的纵向补偿。
+  //   external 纹理覆盖的是 coded 尺寸，1080p 的 1088 补齐行会被当成画面读进来，
+  //   表现为顶部一条绿边。这里用 probe 里的 visibleRect 把它裁在采样阶段，
+  //   零拷贝和 10bit 精度都不受影响（对比 snapshot：那要过一次 8bit CPU 画布）。
+  //   只处理纵向：补齐几乎只发生在高度（1080 不是 16 的倍数），
+  //   横向补齐需要 visibleLeft，当前 probe 没采。
+  _computePadUV() {
+    if (!this.useExternalTexture) return PAD_UV_IDENTITY;
+    const p = this.probe;
+    if (!p || !p.padded) return PAD_UV_IDENTITY;
+    const coded = p.codedHeight || 0;
+    const visible = p.visibleHeight || 0;
+    if (!coded || !visible || coded <= visible) return PAD_UV_IDENTITY;
+    // visibleTop 是可见区在 coded 坐标里的起点；外部纹理未翻转，v 轴向下
+    const top = Math.min(Math.max(p.visibleTop || 0, 0), coded - visible);
+    return { scaleY: visible / coded, offsetY: top / coded, rows: coded - visible };
+  }
+
+  // ★ 采样 UV = 元素映射（object-fit）× 补齐补偿。
+  //   必须在写 uniform 时合成：probe 是换源后才更新的，布局不一定重算过，
+  //   提前把补偿烘进 _uvParams 会用到上一次片源的结论。
+  _effectiveUV() {
+    const pad = this._computePadUV();
+    if (pad.scaleY === 1) return this._uvParams || null;
+    const uv = this._uvParams || { scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0 };
+    return {
+      scaleX: uv.scaleX,
+      scaleY: uv.scaleY * pad.scaleY,
+      offsetX: uv.offsetX,
+      // 先按可见区缩放，再平移到可见区起点
+      offsetY: uv.offsetY * pad.scaleY + pad.offsetY,
+    };
+  }
+
   _updateUniformBuffer(force = false) {
     if (!this.device || !this.uniformBuffer || !this.canvas) return;
     if (!this.canvas.width || !this.canvas.height) return;
@@ -426,7 +465,7 @@ class VideoRenderer {
       texelW,
       texelH,
       this._frameSeed,
-      this._uvParams || null,
+      this._effectiveUV(),
       data,
       this._uniformExtra()
     );
@@ -854,6 +893,12 @@ class VideoRenderer {
       visible: probe.visibleWidth ? probe.visibleWidth + 'x' + probe.visibleHeight : '',
       greenRows: this._cropDetected ? (this._cropTopPx || 0) : null,
       manualCrop: Math.round(this.settings?.cropTopPx || 0),
+      // 1.2.44：UV 补偿实际裁掉的填充行数（0 = 没裁）。真机上用来区分
+      // 「本来就没有填充行」和「裁掉了所以看不见」。这里与 _computePadUV 同源，
+      // 但写成自包含表达式：readDiagnostics 要被单测脱离类实例执行。
+      padCropRows: this.useExternalTexture && probe.padded
+        ? Math.max(0, (probe.codedHeight || 0) - (probe.visibleHeight || 0))
+        : 0,
       hdrMode: this.hdrMode,
       canvas: this.canvasFormat || '',
       failed: !!this.failed,

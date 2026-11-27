@@ -619,6 +619,10 @@
       "description": "Green-band semantics (1.2.40)",
       "message": "未检出 · 仅可见区"
    },
+   "diagGreenPadCrop": {
+      "description": "Green band cropped by shader UV compensation (1.2.44)",
+      "message": "已裁切 {n} 行 · UV 补偿"
+   },
    "captureSame": {
       "description": "Capture path feedback (1.2.41)",
       "message": "已是当前选择：{name}"

@@ -619,6 +619,10 @@
       "description": "Green-band semantics (1.2.40)",
       "message": "none · visible area only"
    },
+   "diagGreenPadCrop": {
+      "description": "Green band cropped by shader UV compensation (1.2.44)",
+      "message": "{n} px cropped · UV compensation"
+   },
    "captureSame": {
       "description": "Capture path feedback (1.2.41)",
       "message": "Already selected: {name}"
