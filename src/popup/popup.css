@@ -494,9 +494,16 @@ body::-webkit-scrollbar-thumb {
   gap: var(--sp-2);
   padding: var(--sp-2);
   margin-bottom: var(--sp-3);
-  background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: var(--r);
+  /* 1.2.47：高级面板很长（系统参考 → HDR 源 → 输出 → 快照），保存条原来会随内容
+     滚出视口，用户在底部的「顶部裁切」改完找不到保存入口。吸顶保留可达性；
+     背景必须不透明，否则内容会从按钮后面透出来。 */
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  background: var(--bg-elevated);
+  box-shadow: 0 6px 12px -8px rgba(0, 0, 0, 0.75);
 }
 
 .advanced-save-hint {

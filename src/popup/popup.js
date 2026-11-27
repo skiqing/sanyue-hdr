@@ -1423,12 +1423,30 @@
       });
     }
 
+    // ★ 1.2.47：这个框原来只挂 change，而 change 必须失焦才触发。
+    //   结果：输入 16 → 用滚轮往上翻去点「保存设置」→ 输入框并未失焦，
+    //   按钮又停在「已保存」的 disabled 状态，点击被吞掉；随后关掉弹窗，
+    //   advancedDirty 仍是 false，pagehide 兜底也不写盘 —— 表现就是「填了没用」。
+    //   改成和其余控件一致：input 只置脏（按钮立即可点、关窗兜底能存），
+    //   change 再夹紧回显并立即写盘。
+    el.cropTopPx.addEventListener('input', () => {
+      const v = parseInt(el.cropTopPx.value, 10);
+      if (isNaN(v)) return;                 // 清空/输入中途不落脏值
+      settings.cropTopPx = Math.round(clampByRange('cropTopPx', v, 0));
+      markDirty();
+    });
     el.cropTopPx.addEventListener('change', () => {
       const v = parseInt(el.cropTopPx.value, 10);
       settings.cropTopPx = isNaN(v) ? 0 : Math.round(clampByRange('cropTopPx', v, 0));
       el.cropTopPx.value = settings.cropTopPx;
       render();
       save();
+    });
+    el.cropTopPx.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        el.cropTopPx.blur();                 // 走 change：夹紧 + 写盘
+      }
     });
 
     el.resetBtn.addEventListener('click', () => {

@@ -3484,6 +3484,33 @@ test('1.2.46 行为：手动裁切走 UV 补偿，external 不再被降级成快
   assert.equal(r._computePadUV().rows, 0);
 });
 
+// ---------- 1.2.47：顶部裁切输入必须能落盘 ----------
+test('1.2.47 回归：顶部裁切输入必须置脏，否则保存按钮停在 disabled 会吞掉点击', () => {
+  const src = read('src/popup/popup.js');
+  const inputStart = src.indexOf("el.cropTopPx.addEventListener('input'");
+  const changeStart = src.indexOf("el.cropTopPx.addEventListener('change'", inputStart);
+  const keyStart = src.indexOf("el.cropTopPx.addEventListener('keydown'", changeStart);
+  assert.ok(inputStart > 0 && changeStart > inputStart && keyStart > changeStart,
+    '裁切框必须有 input / change / keydown 三个监听');
+
+  // input：只置脏。置脏才会把保存按钮从 disabled 拿回来，也才会让 pagehide 兜底写盘。
+  const inputBlock = src.slice(inputStart, changeStart);
+  assert.match(inputBlock, /markDirty\(\)/, 'input 必须置脏，否则「填了没反应」');
+  assert.doesNotMatch(inputBlock, /\bsave\(\)/, 'input 不直接写盘，避免每敲一个键发一条消息');
+
+  // change：夹紧回显 + 立即写盘（失焦/回车两条路都走这里）
+  const changeBlock = src.slice(changeStart, keyStart);
+  assert.match(changeBlock, /clampByRange\('cropTopPx'/, 'change 必须按 RANGES 夹紧');
+  assert.match(changeBlock, /\bsave\(\)/, 'change 要立即写盘');
+
+  // 保存条必须吸顶：高级面板很长，滚到底部改参数时按钮不能滚出视口
+  const css = read('src/popup/popup.css');
+  const barStart = css.indexOf('.advanced-save-bar {');
+  const barBlock = css.slice(barStart, css.indexOf('}', barStart));
+  assert.match(barBlock, /position:\s*sticky/, '保存条吸顶，否则底部参数改完找不到保存入口');
+  assert.match(barBlock, /z-index:\s*\d+/, '吸顶需要层级，否则被后续卡片盖住');
+});
+
 // ---------- 1.2.39：诊断块空态必须自证 ----------
 test('诊断块空态自证：连接状态逐种情况给出原因，而不是一排「—」', () => {
   const src = read('src/popup/popup.js');
