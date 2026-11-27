@@ -634,5 +634,9 @@
    "captureSaveFailed": {
       "description": "Capture path feedback (1.2.41)",
       "message": "保存失败：{name}（改动仍在，点「保存设置」重试）"
+   },
+   "diagSourceDepsMissing": {
+      "description": "Content script dependency missing (P4-2)",
+      "message": "依赖缺失 · {list}（检查 manifest 顺序）"
    }
 }

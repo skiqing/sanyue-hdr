@@ -634,5 +634,9 @@
    "captureSaveFailed": {
       "description": "Capture path feedback (1.2.41)",
       "message": "Save failed: {name} (change kept, press Save to retry)"
+   },
+   "diagSourceDepsMissing": {
+      "description": "Content script dependency missing (P4-2)",
+      "message": "Missing dependencies: {list} (check manifest order)"
    }
 }

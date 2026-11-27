@@ -24,6 +24,33 @@ function assertContentDependencies() {
     ImageManager: typeof ImageManager !== 'undefined',
     SharedVideoResources: typeof SharedVideoResources !== 'undefined',
     SharedImageResources: typeof SharedImageResources !== 'undefined',
+    // P4-2：补齐首版遗漏的跨文件依赖。原表只覆盖 17/87，删掉 tone-lut.js
+    // 时断言照样通过，直到 new SharedVideoResources() 才 ReferenceError，
+    // 且被 _ensureManagers 的 catch 吞成泛化错误。这里覆盖所有被实际引用的符号。
+    STATUS: typeof STATUS !== 'undefined',
+    MESSAGE_TYPES: typeof MESSAGE_TYPES !== 'undefined',
+    hdrDisplayQuery: typeof hdrDisplayQuery !== 'undefined',
+    GPU_ERROR_LIMIT: typeof GPU_ERROR_LIMIT !== 'undefined',
+    GPU_ERROR_WINDOW_MS: typeof GPU_ERROR_WINDOW_MS !== 'undefined',
+    GPU_ERROR_RECOVERY_DELAY_MS: typeof GPU_ERROR_RECOVERY_DELAY_MS !== 'undefined',
+    ADAPTER_OPTIONS: typeof ADAPTER_OPTIONS !== 'undefined',
+    UNIFORM_FLOATS: typeof UNIFORM_FLOATS !== 'undefined',
+    LUT_SIZE: typeof LUT_SIZE !== 'undefined',
+    ToneLutManager: typeof ToneLutManager !== 'undefined',
+    videoShaderCode: typeof videoShaderCode !== 'undefined',
+    videoShaderCodeCopy: typeof videoShaderCodeCopy !== 'undefined',
+    imageShaderCode: typeof imageShaderCode !== 'undefined',
+    reportShaderErrors: typeof reportShaderErrors !== 'undefined',
+    createPipelineChecked: typeof createPipelineChecked !== 'undefined',
+    createPipelineCheckedAsync: typeof createPipelineCheckedAsync !== 'undefined',
+    invalidPipelines: typeof invalidPipelines !== 'undefined',
+    pickTier: typeof pickTier !== 'undefined',
+    countRenderersInTier: typeof countRenderersInTier !== 'undefined',
+    debouncedScan: typeof debouncedScan !== 'undefined',
+    startNijiPolling: typeof startNijiPolling !== 'undefined',
+    stopNijiPolling: typeof stopNijiPolling !== 'undefined',
+    VIDEO_CONCURRENCY_TIERS: typeof VIDEO_CONCURRENCY_TIERS !== 'undefined',
+    IMAGE_CONCURRENCY_TIERS: typeof IMAGE_CONCURRENCY_TIERS !== 'undefined',
   };
   const missing = Object.keys(checks).filter((name) => !checks[name]);
   if (missing.length) {
@@ -631,6 +658,9 @@ class HDRController {
         ? active.readDiagnostics()
         : null,
       images: im?.isEnabled ? (im.renderers?.size || 0) : 0,
+      // P4-2：依赖断言结果进入诊断，缺文件/改顺序时 popup 能直接看到名字，
+      // 不必去翻控制台。正常时为 null，不改变既有消费方行为。
+      depsMissing: CONTENT_DEPS_MISSING.length ? CONTENT_DEPS_MISSING.slice() : null,
     };
   }
 

@@ -1661,8 +1661,14 @@
     };
 
     // ① 连接状态
+    // P4-2：依赖缺失优先显示。content 端 assertContentDependencies 的结果
+    // 现在会随 GET_STATUS 回来，缺文件/改 manifest 顺序时直接点名，
+    // 不必等首帧黑屏再去翻控制台。正常时 diag.depsMissing 为 null，走原分支。
     let source = unknown;
-    if (lastConn.state === 'unsupported') {
+    if (diag && Array.isArray(diag.depsMissing) && diag.depsMissing.length) {
+      source = diagFill(tr('diagSourceDepsMissing', '依赖缺失 · {list}（检查 manifest 顺序）'),
+        { list: diag.depsMissing.join('、') });
+    } else if (lastConn.state === 'unsupported') {
       source = tr('diagSourceUnsupported', '当前页面不支持增强（chrome:// 等）');
     } else if (lastConn.state === 'ok') {
       if (!lastConn.version) {
