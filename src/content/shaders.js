@@ -2,7 +2,11 @@
 // HDR Vision — shaders.js（从 content-script.js 拆出，Phase 3 / P3-4）
 
 const UNIFORM_FIELDS = [
-  'exposureMultiplier', 'saturation', 'peakBrightness', 'skipSaturation', 'brightnessThreshold', 'maxBoost', 'shadowThreshold', 'shadowCrush', 'skipBoost', 'skipShadow', 'useBT2446a', 'bt2446aBoost', 'pHDR', 'logPHDR', 'midToneLift', 'debandThreshold', 'debandEnabled', 'useLUT', '_pad3', 'frameSeed', 'canvasWidth', 'canvasHeight', 'texelWidth', 'texelHeight', 'uvScaleX', 'uvScaleY', 'uvOffsetX', 'uvOffsetY', 'sharpenEnabled', 'sharpenStrength', 'outputIsHDR', 'inputTransfer', 'inputBT2020', 'refWhiteNits', 'displayPeakNits', 'hdrSourceMode', 'outputGain', '_pad9', 'outputLinear', 'highlightCeiling', 'dualLayerEnabled', 'dualLayerSplit', 'dualLayerSoft', 'dualLayerMode', 'dualLayerRadius', 'dualLayerDetail', '_padA', '_padB'
+  'exposureMultiplier', 'saturation', 'peakBrightness', 'skipSaturation', 'brightnessThreshold', 'maxBoost', 'shadowThreshold', 'shadowCrush', 'skipBoost', 'skipShadow', 'useBT2446a', 'bt2446aBoost', 'pHDR', 'logPHDR', 'midToneLift', 'debandThreshold', 'debandEnabled', 'useLUT', '_pad3', 'frameSeed', 'canvasWidth', 'canvasHeight', 'texelWidth', 'texelHeight', 'uvScaleX', 'uvScaleY', 'uvOffsetX', 'uvOffsetY', 'sharpenEnabled', 'sharpenStrength', 'outputIsHDR', 'inputTransfer', 'inputBT2020', 'refWhiteNits', 'displayPeakNits', 'hdrSourceMode', 'outputGain', '_pad9', 'outputLinear', 'highlightCeiling', 'dualLayerEnabled', 'dualLayerSplit', 'dualLayerSoft', 'dualLayerMode', 'dualLayerRadius', 'dualLayerDetail',
+  // ★ 1.2.51：源纹理 texel（1/源宽、1/源高）。原来这两个是 _padA/_padB 占位。
+  //   画布收敛到显示尺寸后，shader 需要知道「一个画布像素跨了几个源像素」才能
+  //   正确地多点降采样；deband 的环形半径也改用它，才不随 renderScale 漂移。
+  'sourceTexelWidth', 'sourceTexelHeight'
 ];
 const U = Object.fromEntries(UNIFORM_FIELDS.map((name, i) => [name, i]));
 const LUT_SIZE = 256;
@@ -530,9 +534,55 @@ samples: array<vec3<f32>, 8>,
 // 用于逐像素验证融合路径与原路径完全等价。
 const FUSED_BASE_ENABLED = true;
 
+// ★ 1.2.51：基础采样按「缩小倍率」分档。
+//   画布不再固定等于源尺寸，而是收敛到显示尺寸 × DPR。源比画布大时，单次双线性
+//   只覆盖 4 个源像素，细密纹理（UI 文字、字幕描边、织物）会闪；这里按比例取
+//   2×2 / 3×3 个采样点，等距铺满一个画布像素对应的源区域。
+//   分档阈值是均匀量，不会造成 warp 内分支发散。
+//   注意：offset 用 stepX/4、stepX/3 —— 一个画布像素在 UV 上正好跨 stepX，
+//   与倍率无关，所以这里不需要再乘倍率。
+fn sampleVideoBase(uv: vec2<f32>) -> vec3<f32> {
+let canvasW = max(uniforms.canvasWidth, 1.0);
+let canvasH = max(uniforms.canvasHeight, 1.0);
+let stepX = uniforms.uvScaleX / canvasW;
+let stepY = uniforms.uvScaleY / canvasH;
+// 一个画布像素跨过多少个源像素（≥1 才需要多点）
+let ratio = max(stepX / max(uniforms.sourceTexelWidth, 1e-9),
+                stepY / max(uniforms.sourceTexelHeight, 1e-9));
+if (ratio < 1.5) {
+  return textureSampleBaseClampToEdge(videoTexture, videoSampler, uv).rgb;
+}
+if (ratio < 2.5) {
+  // 2×2：±1/4 画布像素（2× 时正好是 ±0.5 源 texel，覆盖一个 2×2 源块）
+  let hx = stepX * 0.25;
+  let hy = stepY * 0.25;
+  var c = textureSampleBaseClampToEdge(videoTexture, videoSampler, uv + vec2<f32>(-hx, -hy)).rgb;
+  c += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv + vec2<f32>(hx, -hy)).rgb;
+  c += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv + vec2<f32>(-hx, hy)).rgb;
+  c += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv + vec2<f32>(hx, hy)).rgb;
+  return c * 0.25;
+}
+// 3×3：间距 1/3 画布像素，相邻 tap 的双线性足迹相接，不会留缝
+var ox = stepX * 0.3333333;
+var oy = stepY * 0.3333333;
+var c = textureSampleBaseClampToEdge(videoTexture, videoSampler, uv).rgb;
+c += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv + vec2<f32>(ox, 0.0)).rgb;
+c += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv - vec2<f32>(ox, 0.0)).rgb;
+c += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv + vec2<f32>(0.0, oy)).rgb;
+c += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv - vec2<f32>(0.0, oy)).rgb;
+c += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv + vec2<f32>(ox, oy)).rgb;
+c += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv + vec2<f32>(-ox, oy)).rgb;
+c += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv + vec2<f32>(ox, -oy)).rgb;
+c += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv - vec2<f32>(ox, oy)).rgb;
+return c * 0.1111111;
+}
+
 // ★ 8 方向环形采样：同时返回平均值和方差
 fn sampleRingWithStats(uv: vec2<f32>, radius: f32) -> RingResult {
-let t = vec2<f32>(uniforms.texelWidth * radius, uniforms.texelHeight * radius);
+// ★ 1.2.51：半径单位改成「源像素」。原来用画布 texel，renderScale 一变，
+//   同一个 radius 值覆盖的源区域就跟着变（0.25× 时 12px 实际扫 48 个源像素），
+//   用户的阈值等于不可复现。改回源空间后，默认档（1:1）与旧版完全一致。
+let t = vec2<f32>(uniforms.sourceTexelWidth * radius, uniforms.sourceTexelHeight * radius);
 let s0 = textureSampleBaseClampToEdge(videoTexture, videoSampler, uv + vec2<f32>(t.x, 0.0)).rgb;
 let s1 = textureSampleBaseClampToEdge(videoTexture, videoSampler, uv - vec2<f32>(t.x, 0.0)).rgb;
 let s2 = textureSampleBaseClampToEdge(videoTexture, videoSampler, uv + vec2<f32>(0.0, t.y)).rgb;
@@ -658,8 +708,11 @@ if (strength < 0.01) {
   return centerRGB;
 }
 
-let tx = uniforms.texelWidth;
-let ty = uniforms.texelHeight;
+// ★ 1.2.51：邻域步长改用源 texel。原来用画布 texel，画布一缩（renderScale 或
+//   显示尺寸收敛），同样的 strength 就变成在更大的源范围上锐化，观感漂移。
+//   改回源空间后，1:1 档与旧版逐像素一致。
+let tx = uniforms.sourceTexelWidth;
+let ty = uniforms.sourceTexelHeight;
 
 // 1 像素近邻（8 方向）
 let cN  = textureSampleBaseClampToEdge(videoTexture, videoSampler, uv + vec2<f32>(0.0, -ty)).rgb;
@@ -767,7 +820,8 @@ const makeLocalBaseFn = (tex, samp) => `
 fn computeLocalBase(uv: vec2<f32>) -> f32 {
 let e = uniforms.exposureMultiplier;
 let r = max(uniforms.dualLayerRadius, 1.0);
-let t = vec2<f32>(uniforms.texelWidth * r, uniforms.texelHeight * r);
+// ★ 1.2.51：半径按源像素算（原来是画布像素，画布收敛后会变成更大的源范围）
+let t = vec2<f32>(uniforms.sourceTexelWidth * r, uniforms.sourceTexelHeight * r);
 
 let c0 = textureSampleBaseClampToEdge(${tex}, ${samp}, uv).rgb;
 let Lc = luminance(c0) * e;
@@ -839,7 +893,8 @@ let uv = vec2<f32>(
   uvRaw.y * uniforms.uvScaleY + uniforms.uvOffsetY
 );
 // ★ P0-2：保留未增强的中心像素，融合路径算 base 时要用它（与原 9-tap 的中心一致）
-let rawColor = textureSampleBaseClampToEdge(videoTexture, videoSampler, uv).rgb;
+// ★ 1.2.51：中心像素改走缩采样（画布小于源时按比例 2×2 / 3×3）
+let rawColor = sampleVideoBase(uv);
 var color = rawColor;
 var ring12Samples = array<vec3<f32>, 8>(
   vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0),

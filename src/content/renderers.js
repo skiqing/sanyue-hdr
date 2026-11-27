@@ -82,6 +82,7 @@ class VideoRenderer {
     this._copyBindGroup = null;
     this._copyBindGroupTexture = null;
     this._copyFormatLocked = null;
+    this._texUsesTarget = false;   // 纹理是否已是目标尺寸（快照/画布回退路径）
     this._snapshotCanvas = null;
     this._snapshotCtx = null;
     this._loggedCanvasFallback = false;
@@ -93,6 +94,14 @@ class VideoRenderer {
     this._detectCanvas = null;
     this._detectCtx = null;
     this._uvParams = null;
+    // ★ 1.2.51：画布尺寸收敛的输入（显示尺寸 × DPR）与按需重绘句柄
+    this._displaySize = null;
+    this._devicePixelRatio = 1;
+    this._srcW = 0;
+    this._srcH = 0;
+    this._repaintHandle = 0;
+    this._dprQuery = null;
+    this._onDprChange = null;
     this.nijiLucidCanvas = null;
     // ★ 默认走 import（Intel/NVIDIA 真零拷贝，AMD 无额外成本）
     this.useExternalTexture = true;
@@ -184,6 +193,8 @@ class VideoRenderer {
     this._videoResizeHandler = () => this._updateCanvasSize();
     video.addEventListener('loadedmetadata', this._videoResizeHandler);
     video.addEventListener('resize', this._videoResizeHandler);
+    // ★ 1.2.51：画布上限依赖 DPR，窗口拖到另一块屏（100% ↔ 150%）时要重算
+    this._watchDevicePixelRatio();
   }
 
   _cleanupCanvas() {
@@ -253,7 +264,24 @@ class VideoRenderer {
     const srcH = this.nijiLucidCanvas ? this.nijiLucidCanvas.height : video.videoHeight;
     if (!srcW || !srcH) return { width: 0, height: 0 };
 
-    const scale = scaleForSize(this.settings, srcW, srcH);
+    // ★ 1.2.51：画布不必比「它在屏幕上实际占的像素」更大。
+    //   旧实现只乘 renderScale：4K 源放进 720p 播放器仍然分配 4K 交换链、逐像素
+    //   跑完整条色调链路（约 9 倍片元开销、rgb16float 交换链约 130MB），而多出来
+    //   的细节在合成器那一步被一次双线性缩小时就已经丢了 —— 纯属白算。
+    //   收敛规则：min(显示尺寸 × DPR)，只缩不放；单一系数，宽高比不会歪。
+    //   画质靠 shader 的多点降采样（sampleVideoBase）保证，而不是靠超额分辨率。
+    //   window.__hdrVisionSizeCap = false 可在控制台关掉，用于 A/B 对照。
+    let cap = 1;
+    const disp = this._displaySize;
+    const capEnabled = typeof window === 'undefined' || window.__hdrVisionSizeCap !== false;
+    // display 为 0 说明元素此刻不可见（display:none / 折叠）。这时不能收敛 ——
+    // 否则会把画布压成 1×1，等它重新出现前都是糊的。
+    if (disp && disp.width >= 2 && disp.height >= 2 && capEnabled) {
+      const dpr = this._devicePixelRatio || 1;
+      cap = Math.min(1, (disp.width * dpr) / srcW, (disp.height * dpr) / srcH);
+    }
+
+    const scale = scaleForSize(this.settings, srcW, srcH) * cap;
 
     if (scale >= 1.0) {
       return { width: srcW, height: srcH };
@@ -339,6 +367,13 @@ class VideoRenderer {
     this.canvas.style.width = `${displayWidth.toFixed(2)}px`;
     this.canvas.style.height = `${displayHeight.toFixed(2)}px`;
 
+    // ★ 1.2.51：把「画面实际占多少 CSS 像素」与当前 DPR 记下来，_getTargetSize
+    //   据此给画布设上限。源尺寸也要记，shader 需要它算缩小倍率。
+    this._displaySize = { width: displayWidth, height: displayHeight };
+    this._devicePixelRatio = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
+    this._srcW = srcW;
+    this._srcH = srcH;
+
     const { width, height } = this._getTargetSize();
     if (width > 0 && height > 0 &&
         (this.canvas.width !== width || this.canvas.height !== height)) {
@@ -347,6 +382,9 @@ class VideoRenderer {
       this._configureCanvas();
       if (!this.pipeline) return;
       this._updateUniformBuffer(true);
+      // ★ 1.2.51：画布尺寸现在随窗口/播放器大小变化（以前只在源尺寸变化时变）。
+      //   暂停时 rVFC 不再回调，重建交换链后没人绘制 → 一块黑矩形。这里补一帧。
+      this._requestRepaint();
     }
   }
 
@@ -398,15 +436,29 @@ class VideoRenderer {
       this._updateCanvasSize();
     }
     this._updateUniformBuffer(true);
+    // ★ 1.2.51：暂停时 rVFC 不回调，改完参数必须主动补一帧，否则画面停在旧值
+    this._requestRepaint();
   }
 
   _uniformExtra() {
+    // ★ 1.2.51：源 texel。画布收敛到显示尺寸后，shader 靠它算缩小倍率，
+    //   deband/CAS/双层的半径也统一用源像素表达（见 shaders.js）。
+    let srcW = this._srcW || this.video?.videoWidth || 0;
+    let srcH = this._srcH || this.video?.videoHeight || 0;
+    // 快照/画布回退路径的纹理已经是目标尺寸，倍率要按它算，否则会二次模糊。
+    // （external 与直拷路径的纹理就是源尺寸，走上面两个值。）
+    if (this._texUsesTarget) {
+      const t = this._getTargetSize();
+      if (t.width > 0 && t.height > 0) { srcW = t.width; srcH = t.height; }
+    }
     return {
       outputIsHDR: this.canvasFormat === 'rgba16float',
       outputLinear: this.canvasFormat === 'rgba16float' &&
         this.settings?.canvasEncoding === 'linear',
       hdrMode: this.hdrMode,
       inputBT2020: this.probe?.bt2020 === true,
+      sourceTexelWidth: srcW > 0 ? 1 / srcW : 0,
+      sourceTexelHeight: srcH > 0 ? 1 / srcH : 0,
       // 指纹不变时 update 是空操作；上传失败时自动退回 legacy 曲线
       lutReady: this.shared?.toneLut
         ? this.shared.toneLut.update(this.settings.bt2446a) : false,
@@ -659,6 +711,55 @@ class VideoRenderer {
     }
   }
 
+  // ★ 1.2.51：按需重绘。
+  //   两个场景必须有它：
+  //   1) 画布尺寸随窗口变化 → 交换链被重建，必须立刻画一帧，否则暂停时是一块黑；
+  //   2) 暂停时改设置 → requestVideoFrameCallback 只有新帧上屏才回调，画面会停旧值。
+  //   合并到一帧内只画一次：拖窗口时 ResizeObserver 可能连发几十次。
+  _requestRepaint() {
+    if (this.destroyed || this.failed || !this.isRendering) return;
+    if (this._repaintHandle) return;
+    const schedule = typeof requestAnimationFrame === 'function'
+      ? requestAnimationFrame
+      : (fn) => setTimeout(fn, 16);
+    this._repaintHandle = schedule(() => {
+      this._repaintHandle = 0;
+      if (this.destroyed || !this.isRendering) return;
+      this._renderFrame();
+    });
+  }
+
+  // ★ 1.2.51：DPR 变化（拖到另一块屏 / 系统缩放改了）不会触发 video 的 resize，
+  //   但画布上限是按 DPR 算的，不重算就会一直用错的像素密度。
+  //   matchMedia 的 resolution 查询命中一次即失效，所以每次变更后重新绑。
+  _watchDevicePixelRatio() {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const bind = () => {
+      try {
+        const dpr = (window.devicePixelRatio || 1);
+        this._dprQuery = window.matchMedia(`(resolution: ${dpr}dppx)`);
+        if (this._dprQuery && typeof this._dprQuery.addEventListener === 'function') {
+          this._dprQuery.addEventListener('change', this._onDprChange, { once: true });
+        } else {
+          this._dprQuery = null;
+        }
+      } catch { this._dprQuery = null; }
+    };
+    this._onDprChange = () => {
+      bind();
+      this._updateCanvasSize();
+    };
+    bind();
+  }
+
+  _unwatchDevicePixelRatio() {
+    if (this._dprQuery && this._onDprChange &&
+        typeof this._dprQuery.removeEventListener === 'function') {
+      try { this._dprQuery.removeEventListener('change', this._onDprChange); } catch {}
+    }
+    this._dprQuery = null;
+  }
+
   startRendering() {
     if (this.failed || this.destroyed) return;
     if (this.isRendering || !this.video || !this.canvas || !this.device) return;
@@ -813,6 +914,9 @@ class VideoRenderer {
     if (!this._snapshotCanvas) {
       this._snapshotCanvas = document.createElement('canvas');
       this._snapshotCtx = this._snapshotCanvas.getContext('2d', { alpha: false, willReadFrequently: false });
+      // ★ 1.2.51：画布收敛后 drawImage 的缩小倍率变大，默认的 low 只有一次双线性，
+      //   会把字幕边缘糊成锯齿。snapshot 本来就不是默认路径，这里换高质量缩放。
+      if (this._snapshotCtx) this._snapshotCtx.imageSmoothingQuality = 'high';
     }
     if (this._snapshotCanvas.width !== tw || this._snapshotCanvas.height !== th) {
       this._snapshotCanvas.width = tw;
@@ -856,6 +960,13 @@ class VideoRenderer {
       manualCrop: Math.round(this.settings?.cropTopPx || 0),
       hdrMode: this.hdrMode,
       canvas: this.canvasFormat || '',
+      // ★ 1.2.51：三个尺寸放在一起就能一眼看出「画布是不是白算了」——
+      //   正常应该 canvasSize ≈ displaySize × DPR，明显大于 displaySize 就是没收敛。
+      srcSize: this.video?.videoWidth ? `${this.video.videoWidth}x${this.video.videoHeight}` : '',
+      canvasSize: this.canvas?.width ? `${this.canvas.width}x${this.canvas.height}` : '',
+      displaySize: this._displaySize
+        ? `${Math.round(this._displaySize.width)}x${Math.round(this._displaySize.height)}`
+        : '',
       failed: !!this.failed,
       destroyed: !!this.destroyed,
       tainted: !!this.tainted,
@@ -915,6 +1026,9 @@ class VideoRenderer {
           [srcW, srcH]
         );
         this._copyFormatLocked = fmt;
+        // ★ 1.2.51：记住这张纹理是「已缩到目标尺寸的 2D 快照」还是「源尺寸直拷」。
+        //   shader 的缩小倍率必须按纹理实际尺寸算，否则快照路径会被二次模糊。
+        this._texUsesTarget = (kind === 'canvas' && !canvasSource);
         // ★ 纹理与 uniform 缓冲不变时复用绑定组，避免每帧新建 GPU 对象
         if (!this._copyBindGroup || this._copyBindGroupTexture !== this.videoTexture) {
           this._copyBindGroup = this.device.createBindGroup({
@@ -992,6 +1106,7 @@ class VideoRenderer {
     this._copyBindGroup = null;
     this._copyBindGroupTexture = null;
     this._copyFormatLocked = null;
+    this._texUsesTarget = false;
   }
 
   // ★ P1-1：同一 <video> 元素换源（播放列表切集、SPA 换片）时重新判定。
@@ -1257,6 +1372,12 @@ class VideoRenderer {
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
+    }
+    this._unwatchDevicePixelRatio();
+    if (this._repaintHandle) {
+      const cancel = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout;
+      try { cancel(this._repaintHandle); } catch {}
+      this._repaintHandle = 0;
     }
     if (this.video && this._videoResizeHandler) {
       this.video.removeEventListener('loadedmetadata', this._videoResizeHandler);

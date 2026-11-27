@@ -3722,3 +3722,157 @@ test('P4-2 行为：依赖缺失随诊断回到 popup 的连接状态行', () =>
   assert.match(normal.value, /脚本 1\.2\.42/);
   assert.doesNotMatch(normal.value, /依赖缺失/);
 });
+
+// ---------- 1.2.51：画布收敛到显示尺寸（省算力）+ 多点降采样（保画质）----------
+
+test('1.2.51 行为：画布 backing 收敛到显示尺寸×DPR，只缩不放，宽高比不歪', () => {
+  const R = loadRenderRuntime();
+  const near = (a, b, label, tol) =>
+    assert.ok(Math.abs(a - b) < (tol || 1e-6), label + ' 期望 ' + b + '，实际 ' + a);
+  const fake = makeVideoRendererStub(R, {
+    video: { currentSrc: 'https://a/4k.mp4', src: '', readyState: 4, videoWidth: 3840, videoHeight: 2160 },
+  });
+
+  // 4K 源塞进 1280×720 播放器：以前会分配 3840×2160，现在按显示尺寸出画布
+  fake._displaySize = { width: 1280, height: 720 };
+  fake._devicePixelRatio = 1;
+  let t = fake._getTargetSize();
+  assert.equal(t.width, 1280);
+  assert.equal(t.height, 720);
+
+  // HiDPI 给足物理像素
+  fake._devicePixelRatio = 2;
+  t = fake._getTargetSize();
+  assert.equal(t.width, 2560);
+  assert.equal(t.height, 1440);
+
+  // 显示比源大时绝不放大
+  fake._displaySize = { width: 2560, height: 1440 };
+  t = fake._getTargetSize();
+  assert.equal(t.width, 3840);
+  assert.equal(t.height, 2160);
+
+  // 非 16:9 源 + 方形窗口：必须单一系数，不能宽高各取 min
+  fake.video.videoWidth = 3000;
+  fake.video.videoHeight = 1000;
+  fake._displaySize = { width: 1000, height: 1000 };
+  fake._devicePixelRatio = 1;
+  t = fake._getTargetSize();
+  // 取整会带来不到 1 个像素的误差（1000×333），比例容差放到 1%
+  near(t.width / t.height, 3, '3:1 源被拉变形了', 0.03);
+
+  // renderScale 仍然叠乘
+  fake.video.videoWidth = 1920;
+  fake.video.videoHeight = 1080;
+  fake._displaySize = { width: 1920, height: 1080 };
+  fake.settings = { ...fake.settings, renderScale: 0.5 };
+  t = fake._getTargetSize();
+  assert.equal(t.width, 960);
+  assert.equal(t.height, 540);
+
+  // 逃生阀：控制台里可以关掉收敛做 A/B（renderScale 归 1，剩下的就是收敛的效果）
+  fake.settings = { ...fake.settings, renderScale: 1 };
+  R.ctx.window.__hdrVisionSizeCap = false;
+  t = fake._getTargetSize();
+  assert.equal(t.width, 1920, '关掉收敛后应回到源尺寸');
+  delete R.ctx.window.__hdrVisionSizeCap;
+  t = fake._getTargetSize();
+  assert.equal(t.width, 1920, '显示尺寸与源相同，收敛本就不该缩');
+});
+
+test('1.2.51 行为：_requestRepaint 一帧内合并，且不在渲染时不动画布', async () => {
+  const R = loadRenderRuntime();
+  let renders = 0;
+  const fake = makeVideoRendererStub(R, {
+    isRendering: true,
+    _repaintHandle: 0,
+    _renderFrame: () => { renders++; return true; },
+  });
+  const repaint = R.VideoRenderer.prototype._requestRepaint;
+  repaint.call(fake);
+  repaint.call(fake);
+  repaint.call(fake);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(renders, 1, '同一帧内的多次请求只能画一次');
+
+  // 未在渲染（已停止/已销毁）时不应排任务
+  const idle = makeVideoRendererStub(R, { isRendering: false, _renderFrame: () => { renders++; } });
+  repaint.call(idle);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(renders, 1);
+});
+
+test('1.2.51 契约：改设置与画布尺寸变化都接上补帧，DPR 变化会重算尺寸', () => {
+  const src = read('src/content/renderers.js');
+  const upd = src.slice(src.indexOf('  updateSettings(settings) {'), src.indexOf('  _uniformExtra() {'));
+  assert.match(upd, /this\._requestRepaint\(\);/, '暂停时改设置必须补一帧，否则画面停在旧值');
+  const size = src.slice(src.indexOf('  _updateCanvasSize() {'), src.indexOf('  updateSettings(settings) {'));
+  assert.match(size, /this\._requestRepaint\(\);/, '画布重建后必须补一帧，否则暂停时是一块黑');
+  assert.match(size, /this\._displaySize = \{ width: displayWidth, height: displayHeight \}/);
+  assert.match(src, /_watchDevicePixelRatio\(\)/);
+  // 清理：销毁时要解绑 matchMedia，否则泄漏到下一个页面
+  const destroy = src.slice(src.indexOf('  destroy() {'));
+  assert.match(destroy, /_unwatchDevicePixelRatio\(\)/);
+});
+
+test('1.2.51 行为：源 texel 进 uniform；缺省退回画布 texel（图片与校准探测不变）', () => {
+  const R = loadRenderRuntime();
+  const near = (a, b, label) =>
+    assert.ok(Math.abs(a - b) < 1e-6, label + ' 期望 ' + b + '，实际 ' + a);
+  const settings = S.deepClone(S.DEFAULT_SETTINGS);
+  const out = new Float32Array(R.UNIFORM_FLOATS);
+
+  R.computeUniformData(settings, 1280, 720, 1 / 1280, 1 / 720, 0, null, out, {
+    outputIsHDR: false, hdrMode: 0,
+    sourceTexelWidth: 1 / 3840, sourceTexelHeight: 1 / 2160,
+  });
+  near(out[R.U.sourceTexelWidth], 1 / 3840, 'sourceTexelWidth');
+  near(out[R.U.sourceTexelHeight], 1 / 2160, 'sourceTexelHeight');
+
+  R.computeUniformData(settings, 1280, 720, 1 / 1280, 1 / 720, 0, null, out, {
+    outputIsHDR: false, hdrMode: 0,
+  });
+  near(out[R.U.sourceTexelWidth], 1 / 1280, '缺省应等于画布 texel → 倍率 1，行为与旧版一致');
+  near(out[R.U.sourceTexelHeight], 1 / 720, '缺省应等于画布 texel');
+});
+
+test('1.2.51 契约：缩小倍率分档采样，滤镜半径改用源 texel', () => {
+  const shaders = read('src/content/shaders.js');
+  assert.match(shaders, /fn sampleVideoBase\(uv: vec2<f32>\) -> vec3<f32>/);
+  assert.match(shaders, /let rawColor = sampleVideoBase\(uv\);/,
+    '基础采样必须走缩采样，否则缩小后细纹理闪烁');
+
+  const fn = shaders.slice(shaders.indexOf('fn sampleVideoBase'), shaders.indexOf('fn sampleRingWithStats'));
+  assert.match(fn, /ratio < 1\.5/, '1:1 附近必须只采一次（与旧版逐像素一致）');
+  assert.match(fn, /ratio < 2\.5/, '2× 附近走 2×2');
+  // 3×3 分支要有 9 次采样
+  const taps = (fn.match(/textureSampleBaseClampToEdge/g) || []).length;
+  assert.ok(taps >= 1 + 4 + 9, '2×2 与 3×3 两个分支都要在，实际 tap 数 ' + taps);
+
+  // deband / CAS / 双层半径都必须是源 texel：否则 renderScale 一变滤镜就漂
+  const ring = shaders.slice(shaders.indexOf('fn sampleRingWithStats'),
+    shaders.indexOf('fn sampleRingWithStats') + 400);
+  assert.match(ring, /uniforms\.sourceTexelWidth \* radius/);
+  assert.doesNotMatch(ring, /uniforms\.texelWidth \* radius/);
+  assert.match(shaders, /let tx = uniforms\.sourceTexelWidth;/);
+  assert.match(shaders, /uniforms\.sourceTexelWidth \* r, uniforms\.sourceTexelHeight \* r/);
+});
+
+test('1.2.51 行为：快照路径按「纹理实际尺寸」算倍率，避免二次模糊', () => {
+  const R = loadRenderRuntime();
+  const fake = makeVideoRendererStub(R, {
+    _srcW: 3840,
+    _srcH: 2160,
+    _texUsesTarget: false,
+    _getTargetSize: () => ({ width: 1280, height: 720 }),
+  });
+  let extra = fake._uniformExtra();
+  assert.equal(extra.sourceTexelWidth, 1 / 3840, '直拷/external：纹理就是源尺寸');
+  assert.equal(extra.sourceTexelHeight, 1 / 2160);
+
+  fake._texUsesTarget = true;
+  extra = fake._uniformExtra();
+  assert.equal(extra.sourceTexelWidth, 1 / 1280,
+    '快照纹理已是目标尺寸，按源尺寸算会再叠一次 3×3 模糊');
+  assert.equal(extra.sourceTexelHeight, 1 / 720);
+});

@@ -343,6 +343,13 @@ function computeUniformData(
   out[U.canvasHeight] = canvasHeight;
   out[U.texelWidth] = texelW;
   out[U.texelHeight] = texelH;
+  // ★ 1.2.51：源 texel 供 shader 判断缩小倍率（画布收敛到显示尺寸后必须知道
+  //   一个画布像素跨了几个源像素）。没传就退回画布 texel —— 倍率 1，行为与旧版一致，
+  //   图片管线 / 校准探测都因此不需要改。
+  const srcTexelW = extra?.sourceTexelWidth;
+  const srcTexelH = extra?.sourceTexelHeight;
+  out[U.sourceTexelWidth] = srcTexelW > 0 ? srcTexelW : texelW;
+  out[U.sourceTexelHeight] = srcTexelH > 0 ? srcTexelH : texelH;
   out[U.uvScaleX] = uvParams?.scaleX ?? 1.0;
   out[U.uvScaleY] = uvParams?.scaleY ?? 1.0;
   out[U.uvOffsetX] = uvParams?.offsetX ?? 0.0;
