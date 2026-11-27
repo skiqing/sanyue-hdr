@@ -513,6 +513,10 @@
     // 是「打开视频页 CPU 明显上升」的主因；需要「最兼容」的用户仍可在 UI 里手选。
     capturePath: 'auto',
     cropTopPx: 0,
+    // 1.2.50：画面填充方式。默认 auto = 尊重站点的 object-fit（16:9 画面放进更宽的
+    // 播放器时两侧留边，用页面底色补齐，看不出接缝）；cover = 铺满播放器，
+    // 超出比例的部分裁掉（不留边）。影响几何计算，不改色调映射。
+    fitMode: 'auto',
     outputGain: 1.0,
     // DEPRECATED (P3-3)：1D LUT 回滚开关，无 UI；仅保留用于故障排查
     useToneLut: true,
@@ -689,6 +693,10 @@
       }
       if (['auto', 'import', 'copy', 'snapshot'].includes(raw.capturePath)) {
         merged.capturePath = raw.capturePath;
+      }
+      // 1.2.50：只认两个合法值；导入的旧配置没有这个键就走默认 auto。
+      if (raw.fitMode === 'auto' || raw.fitMode === 'cover') {
+        merged.fitMode = raw.fitMode;
       }
       if (raw.cropTopPx !== undefined) {
         merged.cropTopPx = Math.round(clampField('cropTopPx', raw.cropTopPx, merged.cropTopPx));

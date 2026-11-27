@@ -152,6 +152,7 @@
     capturePathList: document.getElementById('capture-path-list'),
     captureStatus: document.getElementById('capture-status'),
     cropTopPx: document.getElementById('crop-top'),
+    fitMode: document.getElementById('fit-mode'),
     profileName: document.getElementById('profile-name'),
     profileSave: document.getElementById('profile-save'),
     profileList: document.getElementById('profile-list'),
@@ -995,6 +996,7 @@
     updateSdrReadout();
 
     el.cropTopPx.value = settings.cropTopPx;
+    el.fitMode.value = settings.fitMode === 'cover' ? 'cover' : 'auto';
     el.canvasMode.value = settings.canvasMode;
     el.canvasEncoding.value = settings.canvasEncoding;
     el.highlightCeiling.value = settings.highlightCeiling;
@@ -1447,6 +1449,13 @@
         e.preventDefault();
         el.cropTopPx.blur();                 // 走 change：夹紧 + 写盘
       }
+    });
+
+    // 1.2.50：画面填充方式。改的是几何（画布铺满 + UV 裁切），立即写盘并重绘，
+    // 否则要等下一帧上屏才看得到效果（暂停时更是永远不重绘）。
+    el.fitMode.addEventListener('change', () => {
+      settings.fitMode = el.fitMode.value === 'cover' ? 'cover' : 'auto';
+      save();
     });
 
     el.resetBtn.addEventListener('click', () => {

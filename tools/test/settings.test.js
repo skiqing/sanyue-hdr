@@ -3318,7 +3318,8 @@ test('护栏③状态诊断：字段齐全且 GET_STATUS 带回 diag', () => {
   const diagBlock = renderers.slice(d0, d1);
   for (const field of [
     'path', 'reason', 'configured', 'padded', 'coded', 'visible',
-    'greenRows', 'manualCrop', 'padCropRows', 'letterboxPx', 'hdrMode', 'canvas', 'failed', 'destroyed',
+    'greenRows', 'manualCrop', 'padCropRows', 'letterboxPx', 'letterboxFill', 'fitMode',
+    'hdrMode', 'canvas', 'failed', 'destroyed',
     'tainted', 'drm',
   ]) {
     assert.ok(new RegExp('\\b' + field + '\\b').test(diagBlock),
@@ -3693,11 +3694,15 @@ test('绿边检测行：快照/直拷路径不适用，external 未检出只代�
   assert.match(green({ path: 'snapshot', manualCrop: 16 }), /已设 16px · 未生效/);
 });
 
-// ---------- 1.2.49：contain 留边必须由我们补黑，否则隐藏 video 会露出页面背景 ----------
-test('1.2.49 回归：contain 留边补黑衬，铺满时收起，且不能盖住画面', () => {
+// ---------- 1.2.49/1.2.50：contain 留边必须补齐，且补的是页面自己的底色 ----------
+test('1.2.49 回归：contain 留边补衬，铺满时收起，且不能盖住画面', () => {
   const R = loadRenderRuntime();
   const el = { style: {} };
-  const fake = makeVideoRendererStub(R, { _backdrop: el });
+  const fake = makeVideoRendererStub(R, {
+    _backdrop: el,
+    _letterboxFill: 'rgb(9, 12, 17)',   // 已探测到页面底色
+    _letterboxFillApplied: null,
+  });
 
   // 有留边 → 铺满整盒并显示
   fake._syncBackdrop(12, 34, 800, 600, true);
@@ -3719,6 +3724,92 @@ test('1.2.49 回归：contain 留边补黑衬，铺满时收起，且不能盖�
   // 生命周期：画布被清理/销毁时底衬不能留在页面上
   const cleanupCalls = (src.match(/if \(this\._backdrop\) this\._dropBackdrop\(\);/g) || []).length;
   assert.ok(cleanupCalls >= 2, 'destroy 与 _cleanupCanvas 都要清掉底衬');
+});
+
+// ---------- 1.2.50：留边颜色必须跟着页面走，写死 #000 会变成一条更黑的"阴影" ----------
+test('1.2.50 回归：留边刷页面底色而不是写死的 #000，页面透明时干脆不画', () => {
+  const R = loadRenderRuntime();
+  const src = read('src/content/renderers.js');
+
+  // 硬编码 #000 必须消失（这正是 1.2.49 在深色页面上留下的那条更黑的带子）
+  assert.ok(!/background:\s*'#000'/.test(src), '底衬不得再写死 #000');
+  assert.ok(!/background:\s*"#000"/.test(src), '底衬不得再写死 #000');
+
+  // 页面透明（探测结果 null）→ 收起底衬。原本那圈就是透出桌面/窗口的，
+  // 画任何颜色都会比页面更显眼。
+  const el = { style: {} };
+  const fake = makeVideoRendererStub(R, {
+    _backdrop: el,
+    _letterboxFill: null,
+    _letterboxFillApplied: null,
+  });
+  fake._syncBackdrop(0, 0, 800, 600, true);
+  assert.equal(el.style.display, 'none', '页面透明时不该画任何颜色');
+
+  // 探测到颜色 → 原样刷上去，且只刷一次（repeat 时不重复写 style）
+  const el2 = { style: {} };
+  const fake2 = makeVideoRendererStub(R, {
+    _backdrop: el2,
+    _letterboxFill: 'rgb(9, 12, 17)',
+    _letterboxFillApplied: null,
+  });
+  fake2._syncBackdrop(0, 0, 800, 600, true);
+  assert.equal(el2.style.background, 'rgb(9, 12, 17)');
+  assert.equal(fake2._letterboxFillApplied, 'rgb(9, 12, 17)');
+
+  // 探测顺序：video 自己 → 祖先链第一个不透明背景；背景图/渐变一律交回站点
+  const probe = src.slice(src.indexOf('function resolveLetterboxFill'),
+                          src.indexOf('class VideoRenderer'));
+  assert.match(probe, /getComputedStyle\(el\)/, '必须按元素逐层上溯取计算样式');
+  assert.match(probe, /backgroundImage/, '有背景图/渐变的节点不能当纯色处理');
+  assert.match(probe, /color\.a >= 0\.98/, '只有不透明背景才能拿来铺');
+  assert.match(probe, /el\.parentElement/, '必须沿祖先链继续上溯');
+
+  // 诊断要能自报"刷了什么色"，否则下次再出"阴影"只能靠猜
+  assert.match(src, /letterboxFill:\s*this\._letterboxFillApplied \|\| null/);
+});
+
+// ---------- 1.2.50：画面填充（跟随播放器 / 裁切铺满） ----------
+test('1.2.50 新增 fitMode：默认跟随播放器，cover 时画布铺满元素盒并 UV 裁切', () => {
+  // 默认值 + 归一化
+  assert.equal(S.DEFAULT_SETTINGS.fitMode, 'auto');
+  assert.equal(S.normalizeSettings({}).fitMode, 'auto');
+  assert.equal(S.normalizeSettings({ fitMode: 'cover' }).fitMode, 'cover');
+  assert.equal(S.normalizeSettings({ fitMode: 'coverX' }).fitMode, 'auto',
+    '非法值必须回退默认，不能进渲染');
+
+  const src = read('src/content/renderers.js');
+  // 几何：cover 覆盖站点的 object-fit，走已有的 cover 分支（铺满 + UV 裁切）
+  assert.match(src, /this\.settings\?\.fitMode === 'cover'\) objectFit = 'cover'/);
+
+  // cover 的裁切方向：元素比画面更宽时溢出的是高度，必须裁上下（uvScaleY）。
+  // 1.2.50 之前两个分支写反，16:9 画面放进 2:1 窗口会被横向拉长。
+  const coverStart = src.indexOf("if (objectFit === 'cover') {");
+  const coverEnd = src.indexOf("} else if (objectFit === 'none'", coverStart);
+  assert.ok(coverStart > 0 && coverEnd > coverStart);
+  const coverBlock = src.slice(coverStart, coverEnd);
+  const gtAt = coverBlock.indexOf('if (elemAspect > videoAspect) {');
+  const elseAt = coverBlock.indexOf('} else {', gtAt);
+  assert.ok(gtAt > 0 && elseAt > gtAt);
+  const wideBranch = coverBlock.slice(gtAt, elseAt);
+  const narrowBranch = coverBlock.slice(elseAt);
+  assert.match(wideBranch, /uvScaleY = videoAspect \/ elemAspect/,
+    '更宽的盒子要裁上下（uvScaleY）');
+  assert.ok(!/uvScaleX\s*=/.test(wideBranch), '更宽的盒子不该动横向取样');
+  assert.match(narrowBranch, /uvScaleX = elemAspect \/ videoAspect/,
+    '更窄的盒子要裁左右（uvScaleX）');
+
+  // 改设置必须重算几何，否则要等下一次 resize 才生效
+  assert.match(src, /const fitChanged = \(prev\.fitMode \|\| 'auto'\) !== \(settings\.fitMode \|\| 'auto'\)/);
+  assert.match(src, /scaleChanged \|\| canvasChanged \|\| captureChanged \|\| cropChanged \|\| fitChanged/);
+
+  // UI：高级设置里的下拉框 + 变更即写盘
+  assert.match(popupHtml, /id="fit-mode"/);
+  assert.match(popupHtml, /<option value="auto">/);
+  assert.match(popupHtml, /<option value="cover">/);
+  assert.match(popup, /fitMode: document\.getElementById\('fit-mode'\)/);
+  assert.match(popup, /el\.fitMode\.value = settings\.fitMode === 'cover' \? 'cover' : 'auto'/);
+  assert.match(popup, /settings\.fitMode = el\.fitMode\.value === 'cover' \? 'cover' : 'auto'/);
 });
 
 // ---------- 1.2.41：取帧卡片的三种结果都必须有可见反馈 ----------

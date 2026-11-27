@@ -20,6 +20,49 @@ const PAD_UV_IDENTITY = Object.freeze({ scaleY: 1, offsetY: 0, rows: 0 });
 const GREEN_SCAN_INTERVAL_MS = 200;
 const GREEN_SCAN_MAX_TRIES = 40;
 
+// ★ 1.2.50：留边（object-fit: contain 的留白）该刷什么颜色。
+//   事实核对：<video> **不会**给留边刷黑 —— 那圈像素画的是元素自己的背景色，
+//   元素透明时继续沿祖先链往上透。我们为了盖住原画面把 video 设成 opacity:0，
+//   这层「透上来」的底也就一起断了。1.2.49 用 #000 硬补，在深色页面上反而成了
+//   一条比页面更黑的带子（看起来就是"阴影"）。
+//   这里按浏览器原本的规则把那层底找回来：
+//     video 自己的背景 → 祖先链第一个不透明背景
+//   找不到（整条链都透明）返回 null：原本那圈就是透出桌面/窗口的，我们不该画。
+function parseCssColor(value) {
+  if (typeof value !== 'string' || !value) return null;
+  const m = value.match(/^rgba?\(([^)]+)\)$/i);
+  if (!m) return null;
+  const parts = m[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+  if (parts.length < 3 || parts.some((n) => !Number.isFinite(n))) return null;
+  return {
+    r: parts[0],
+    g: parts[1],
+    b: parts[2],
+    a: parts.length > 3 ? parts[3] : 1,
+  };
+}
+
+function resolveLetterboxFill(video) {
+  if (!video) return null;
+  let el = video;
+  let guard = 0;
+  while (el && guard < 32) {
+    guard += 1;
+    let cs = null;
+    try { cs = getComputedStyle(el); } catch { return null; }
+    if (!cs) return null;
+    // 背景图 / 渐变会盖在背景色之上：那圈不是纯色，交给站点自己显示
+    if (cs.backgroundImage && cs.backgroundImage !== 'none') return null;
+    const color = parseCssColor(cs.backgroundColor);
+    if (color && color.a >= 0.98) {
+      return `rgb(${Math.round(color.r)}, ${Math.round(color.g)}, ${Math.round(color.b)})`;
+    }
+    if (el === document.documentElement) break;
+    el = el.parentElement;
+  }
+  return null;
+}
+
 class VideoRenderer {
   constructor(shared, video, settings) {
     this.shared = shared;
@@ -107,8 +150,11 @@ class VideoRenderer {
     this._detectCanvas = null;
     this._detectCtx = null;
     this._uvParams = null;
-    this._backdrop = null;      // 黑边底衬（contain 留边时补一块纯黑，见 _syncBackdrop）
+    this._backdrop = null;      // 留边底衬（contain 留边处按页面底色补齐，见 _syncBackdrop）
     this._letterboxPx = 0;      // 上面那条边有多厚（诊断自报）
+    this._letterboxFill = undefined;  // 留边底色：undefined=未探测，null=应保持透明
+    this._letterboxFillApplied = null;
+    this._letterboxFillAt = 0;        // 上次探测时间（null 结果要限频重试）
     this.nijiLucidCanvas = null;
     // ★ 默认走 import（Intel/NVIDIA 真零拷贝，AMD 无额外成本）
     this.useExternalTexture = true;
@@ -174,22 +220,25 @@ class VideoRenderer {
       zIndex: '0',
     });
 
-    // ★ 1.2.49：黑边底衬。
-    //   原因：contain 时画布只覆盖画面矩形，元素盒里的上下黑边没人画；而我们把
-    //   video 设成 opacity:0 之后，video 自己那层「黑边 + 画面」也一起消失了，
-    //   露出页面/窗口背景（半透明窗口会透出桌面）。表现就是画面上下挂了一条
-    //   「阴影」带，且带里能隐约看到壁纸的花纹。
+    // ★ 1.2.49：留边底衬。
+    //   把 video 隐藏（opacity:0）之后，元素盒里那圈留白就没人画了：<video> 自己
+    //   不刷黑，那圈像素本来是元素/祖先链的背景。于是要么露出更底层的页面背景
+    //   （半透明窗口还会透出桌面），要么硬补 #000 变成一条更黑的带子——两种都不对。
     //   底衬插在 video 之前（DOM 顺序更靠前 = 画在下面）：video 可见时它被完全
-    //   盖住，video 被隐藏时它就充当原本的黑边，两种情况都不会遮住画面。
+    //   盖住，video 被隐藏时它就充当原本的留边，两种情况都不会遮住画面。
+    //   ★ 1.2.50：颜色不再写死，改为按浏览器原本的规则探测（resolveLetterboxFill）：
+    //   video 自己的背景 → 祖先链第一个不透明背景 → 都没有就干脆不画。
     this._backdrop = document.createElement('div');
     this._backdrop.className = '__extension_hdrvideobackdrop';
     Object.assign(this._backdrop.style, {
       position: 'absolute',
       pointerEvents: 'none',
       zIndex: '0',
-      background: '#000',
       display: 'none',
     });
+    this._letterboxFill = undefined;
+    this._letterboxFillApplied = null;
+    this._letterboxFillAt = 0;
 
     this._positionAcquired = acquireRelativeContainer(container);
 
@@ -300,20 +349,41 @@ class VideoRenderer {
     };
   }
 
-  // 黑边底衬定位。坐标与画布同源（相对 this.container），所以只差「整盒」和
+  // 留边底衬定位。坐标与画布同源（相对 this.container），所以只差「整盒」和
   // 「画面矩形」这一层：画布取画面矩形，底衬取整盒。
+  // 颜色由 _refreshLetterboxFill 探测：探测结果为 null 表示那一圈本来就是透明的，
+  // 这时直接收起底衬 —— 画任何颜色都会比页面更显眼。
   _syncBackdrop(left, top, width, height, want) {
     const el = this._backdrop;
     if (!el) return;
-    if (!want) {
+    if (want) this._refreshLetterboxFill();
+    const fill = this._letterboxFill;
+    if (!want || !fill) {
       if (el.style.display !== 'none') el.style.display = 'none';
       return;
+    }
+    if (this._letterboxFillApplied !== fill) {
+      el.style.background = fill;
+      this._letterboxFillApplied = fill;
     }
     el.style.display = 'block';
     el.style.left = `${left.toFixed(2)}px`;
     el.style.top = `${top.toFixed(2)}px`;
     el.style.width = `${width.toFixed(2)}px`;
     el.style.height = `${height.toFixed(2)}px`;
+  }
+
+  // 拿到页面底色就长期缓存；一直探不到（页面确实透明）时隔 2s 再试一次 ——
+  // 拖窗口时 ResizeObserver 每秒能触发几十次，每次沿祖先链 getComputedStyle
+  // 是白扔预算；而只探一次又可能撞上样式还没就绪。
+  _refreshLetterboxFill() {
+    if (this._letterboxFill) return;
+    const now = (typeof performance !== 'undefined' && performance.now)
+      ? performance.now()
+      : Date.now();
+    if (this._letterboxFill !== undefined && now - (this._letterboxFillAt || 0) < 2000) return;
+    this._letterboxFill = resolveLetterboxFill(this.video);
+    this._letterboxFillAt = now;
   }
 
   _dropBackdrop() {
@@ -345,6 +415,10 @@ class VideoRenderer {
 
     let objectFit = 'contain';
     try { objectFit = getComputedStyle(video).objectFit || 'contain'; } catch {}
+    // ★ 1.2.50：用户显式要求「裁切铺满」时覆盖站点的 contain。
+    //   cover 分支会让画布铺满元素盒、再用 UV 把超出比例的部分裁掉，
+    //   留边归零 → 底衬自动收起，页面上不再有那两条带子。
+    if (this.settings?.fitMode === 'cover') objectFit = 'cover';
 
     const videoAspect = srcW / srcH;
     const elemAspect = elemWidth / elemHeight;
@@ -358,13 +432,17 @@ class VideoRenderer {
 
     if (videoAspect && isFinite(videoAspect)) {
       if (objectFit === 'cover') {
-        // 画面被裁切填满元素：画布铺满，靠 UV 裁掉超出部分
+        // 画面被裁切填满元素：画布铺满，靠 UV 裁掉超出部分。
+        // ★ 1.2.50 修正：要裁的是「比例多出来的那条边」，不是长边。
+        //   元素比画面更宽（2.06:1 窗口放 16:9）→ 高度方向溢出，裁上下；
+        //   元素比画面更窄 → 宽度方向溢出，裁左右。
+        //   旧实现两个分支写反了，取样窗口和元素比例对不上，画面会被横向拉伸。
         if (elemAspect > videoAspect) {
-          uvScaleX = videoAspect / elemAspect;      // 左右被裁
-          uvOffsetX = (1 - uvScaleX) / 2;
-        } else {
-          uvScaleY = elemAspect / videoAspect;      // 上下被裁
+          uvScaleY = videoAspect / elemAspect;      // 上下被裁
           uvOffsetY = (1 - uvScaleY) / 2;
+        } else {
+          uvScaleX = elemAspect / videoAspect;      // 左右被裁
+          uvOffsetX = (1 - uvScaleX) / 2;
         }
       } else if (objectFit === 'none') {
         displayWidth = srcW;
@@ -429,6 +507,8 @@ class VideoRenderer {
       (prev.capturePath || 'auto') !== (settings.capturePath || 'auto');
     const cropChanged = Math.round(prev.cropTopPx || 0) !== Math.round(settings.cropTopPx || 0);
     const scaleChanged = prev.renderScale !== settings.renderScale;
+    // 1.2.50：填充方式改的是几何（画布铺满元素盒 + UV 裁切），必须重算一次
+    const fitChanged = (prev.fitMode || 'auto') !== (settings.fitMode || 'auto');
 
     this.settings = settings;
     this.probe = probeSource(this.video);
@@ -466,7 +546,7 @@ class VideoRenderer {
       this._configureCanvas();
     }
     // 缩放 / 画布 / 取帧路径变化都要按新的目标尺寸重排 canvas
-    if (scaleChanged || canvasChanged || captureChanged || cropChanged) {
+    if (scaleChanged || canvasChanged || captureChanged || cropChanged || fitChanged) {
       this._updateCanvasSize();
     }
     this._updateUniformBuffer(true);
@@ -1020,6 +1100,10 @@ class VideoRenderer {
       // 1.2.49：元素盒里画面没铺满的那条边有多厚（0 = 铺满，无需底衬）。
       //   诊断里能区分「上下黑边是播放器自己的」和「我们补的底衬」。
       letterboxPx: Math.round(this._letterboxPx || 0),
+      // 1.2.50：留边实际刷了什么颜色（null = 页面那圈本来就是透的，我们不画）。
+      //   「阴影」再出现时，先看这里：是页面底色（正常）还是 #000（我们画重了）。
+      letterboxFill: this._letterboxFillApplied || null,
+      fitMode: this.settings?.fitMode === 'cover' ? 'cover' : 'auto',
       hdrMode: this.hdrMode,
       canvas: this.canvasFormat || '',
       failed: !!this.failed,
