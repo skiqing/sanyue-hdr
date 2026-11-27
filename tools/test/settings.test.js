@@ -3467,7 +3467,8 @@ test('1.2.46 行为：手动裁切走 UV 补偿，external 不再被降级成快
   });
   const uv = r._effectiveUV();
   assert.equal(r._computePadUV().rows, 16, '应自报裁了 16 行');
-  assert.ok(Math.abs(uv.offsetY - 16 / 1080) < 1e-12, '只缩放不偏移等于把画面压扁');
+  // 1.2.48：起点额外让开半个纹素（线性采样会跨到相邻纹素，否则剩 1px 绿线）
+  assert.ok(Math.abs(uv.offsetY - 16.5 / 1080) < 1e-12, '只缩放不偏移等于把画面压扁');
   assert.ok(Math.abs(uv.scaleY - (1080 - 16) / 1080) < 1e-12);
 
   // ⑤ 与 object-fit: cover 叠加：先按元素裁，再按手动裁
@@ -3477,11 +3478,15 @@ test('1.2.46 行为：手动裁切走 UV 补偿，external 不再被降级成快
   });
   const uv2 = r._effectiveUV();
   assert.ok(Math.abs(uv2.scaleY - 0.8 * ((1080 - 16) / 1080)) < 1e-12);
-  assert.ok(Math.abs(uv2.offsetY - (0.1 * ((1080 - 16) / 1080) + 16 / 1080)) < 1e-12);
+  assert.ok(Math.abs(uv2.offsetY - (0.1 * ((1080 - 16) / 1080) + 16.5 / 1080)) < 1e-12);
 
-  // ⑥ copy / snapshot 的纹理本来就是可见尺寸，UV 不能再补
+  // ⑥ 1.2.48：直拷/快照路径同样要裁 —— 之前这里 return identity，
+  //   导致「直拷纹理」下用户填 16 画面纹丝不动（copy 恰恰是填充行最容易漏进来的路径）
   r = makeVideoRendererStub(R, { _manualCrop: 16, useExternalTexture: false });
-  assert.equal(r._computePadUV().rows, 0);
+  const copyUV = r._computePadUV();
+  assert.equal(copyUV.rows, 16, '直拷路径也必须裁');
+  assert.equal(r._padCropApplied, 16, '诊断要报实际生效的行数');
+  assert.ok(Math.abs(copyUV.offsetY - 16.5 / 1080) < 1e-12, '半纹素内缩，避免边缘残留 1px');
 });
 
 // ---------- 1.2.47：顶部裁切输入必须能落盘 ----------
@@ -3509,6 +3514,44 @@ test('1.2.47 回归：顶部裁切输入必须置脏，否则保存按钮停在 
   const barBlock = css.slice(barStart, css.indexOf('}', barStart));
   assert.match(barBlock, /position:\s*sticky/, '保存条吸顶，否则底部参数改完找不到保存入口');
   assert.match(barBlock, /z-index:\s*\d+/, '吸顶需要层级，否则被后续卡片盖住');
+});
+
+// ---------- 1.2.48：顶部裁切必须在所有路径生效，且暂停时也能看见 ----------
+test('1.2.48 回归：直拷路径也裁、诊断报实际生效行数、暂停也能立刻重绘', () => {
+  const R = loadRenderRuntime();
+
+  // ① 1.2.46 的 _computePadUV 第一行就按 useExternalTexture 提前 return，
+  //   直拷纹理下用户填 16 一行都没裁。copy 恰恰是填充行最容易漏进来的路径。
+  let r = makeVideoRendererStub(R, { _manualCrop: 16, useExternalTexture: false, _uvParams: null });
+  let uv = r._computePadUV();
+  assert.equal(uv.rows, 16, 'copy 路径必须裁');
+  assert.ok(uv.scaleY < 1 && uv.offsetY > 0, '必须是「起点下移 + 纵向收缩」');
+  assert.equal(r._padCropApplied, 16, '诊断要拿到实际生效行数');
+
+  // ② 半纹素内缩：否则线性采样第一条线会舔到填充行，剩 1px 绿边
+  assert.ok(Math.abs(uv.offsetY - 16.5 / 1080) < 1e-12);
+
+  // ③ snapshot 路径同样按用户填的值裁（画布 = 可见区，裁多少就是多少）
+  r = makeVideoRendererStub(R, { _manualCrop: 24, useExternalTexture: false, _uvParams: null });
+  assert.equal(r._computePadUV().rows, 24);
+
+  // ④ 未设置裁切时，非 external 路径必须保持恒等（不能平白缩放 0.7%）
+  r = makeVideoRendererStub(R, { useExternalTexture: false, _uvParams: null });
+  assert.equal(r._computePadUV().rows, 0);
+  assert.equal(r._effectiveUV(), null);
+
+  const src = read('src/content/renderers.js');
+
+  // ⑤ 诊断报的是写进 uniform 的值，不是输入框回显
+  assert.match(src, /padCropRows:\s*Number\.isFinite\(this\._padCropApplied\)/);
+  assert.match(src, /this\._padCropApplied = 0;/, '构造期要初始化，避免 undefined 混进诊断');
+
+  // ⑥ 暂停时 requestVideoFrameCallback 不再回调，改设置必须补一次单帧重绘
+  const updStart = src.indexOf('  updateSettings(settings) {');
+  const updEnd = src.indexOf('  _uniformExtra() {', updStart);
+  assert.ok(updStart > 0 && updEnd > updStart);
+  assert.match(src.slice(updStart, updEnd), /this\._requestRepaint\(\)/,
+    '设置生效后必须补绘，否则暂停画面上「改了看不出变化」');
 });
 
 // ---------- 1.2.39：诊断块空态必须自证 ----------
@@ -3644,8 +3687,10 @@ test('绿边检测行：快照/直拷路径不适用，external 未检出只代�
   // 补齐行的 UV 补偿优先于「未检出」结论
   assert.match(green({ path: 'external', greenRows: 0, padCropRows: 8 }), /UV 补偿/);
 
-  // 用户手裁优先于路径判断
-  assert.match(green({ path: 'snapshot', manualCrop: 16 }), /手工裁切 16px/);
+  // 1.2.48：报的是「实际生效行数」。填了值但一行都没进 uniform 时必须说「未生效」，
+  //   否则用户只能靠盯画面判断，而这正是这一轮反复「以为没保存」的根源。
+  assert.match(green({ path: 'copy', manualCrop: 16, padCropRows: 16 }), /已裁切 16 行/);
+  assert.match(green({ path: 'snapshot', manualCrop: 16 }), /已设 16px · 未生效/);
 });
 
 // ---------- 1.2.41：取帧卡片的三种结果都必须有可见反馈 ----------

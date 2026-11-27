@@ -623,6 +623,10 @@
       "description": "Green band cropped by shader UV compensation (1.2.44)",
       "message": "{n} px cropped · UV compensation"
    },
+   "diagGreenManualPending": {
+      "description": "Crop value set but no row reached the GPU uniform (1.2.48)",
+      "message": "{n} px set · not applied"
+   },
    "captureSame": {
       "description": "Capture path feedback (1.2.41)",
       "message": "Already selected: {name}"

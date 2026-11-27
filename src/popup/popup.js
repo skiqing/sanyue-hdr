@@ -1753,17 +1753,17 @@
     //   再报路径差异（这正是真机上分不清「没检出」和「裁掉了」的根源）。
     let greenText = '';
     if (v) {
-      if (v.manualCrop > 0) {
-        // 1.2.46：手动裁切在 external 上走 UV 补偿，不再是「换快照」，
-        // 所以这里要按路径说清楚裁切是怎么完成的。
-        greenText = v.path === 'external'
-          ? diagFill(tr('diagGreenPadCrop', '已裁切 {n} 行 · UV 补偿'), { n: v.manualCrop })
-          : diagFill(tr('diagGreenManual', '手工裁切 {n}px'), { n: v.manualCrop });
-      } else if (v.padCropRows > 0) {
-        // 1.2.44：external 零拷贝下用 UV 把补齐行裁在采样阶段，画面里没有绿边，
+      if (v.padCropRows > 0) {
+        // 1.2.44：用 UV 把顶部若干行裁在采样阶段，画面里没有绿边，
         // 但 drawImage 也看不见填充行，所以必须自报「裁了几行」，否则又是黑箱。
+        // 1.2.48：这里报的是**实际写进 uniform 的行数**（渲染器算出来的），
+        // 不是输入框里的值 —— 路径不生效时它会显示 0，不再假装裁过。
         greenText = diagFill(tr('diagGreenPadCrop', '已裁切 {n} 行 · UV 补偿'),
           { n: v.padCropRows });
+      } else if (v.manualCrop > 0) {
+        // 填了值但没有一行生效：说明渲染器没拿到这个设置（路径/尺寸被拒）
+        greenText = diagFill(tr('diagGreenManualPending', '已设 {n}px · 未生效'),
+          { n: v.manualCrop });
       } else if (v.greenRows === null) {
         // 1.2.45：检测会重试，null 是「还在采样」而不是「没查」
         greenText = tr('diagGreenPending', '检测中 · 尚无结论');

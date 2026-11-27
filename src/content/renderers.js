@@ -103,6 +103,7 @@ class VideoRenderer {
     this._cropScanAt = 0;
     this._cropScanTries = 0;
     this._manualCrop = 0;
+    this._padCropApplied = 0;   // 真正写进 uniform 的裁切行数（诊断自报，区别于输入框的值）
     this._detectCanvas = null;
     this._detectCtx = null;
     this._uvParams = null;
@@ -413,6 +414,24 @@ class VideoRenderer {
       this._updateCanvasSize();
     }
     this._updateUniformBuffer(true);
+    // ★ 1.2.48：requestVideoFrameCallback 只在「有新帧上屏」时触发。暂停状态改
+    //   裁切/曲线，画面不会重绘，用户看到的就是「填了数字没反应」。补一次单帧重绘。
+    this._requestRepaint();
+  }
+
+  // 单帧补绘：让 uniform 的变化在暂停画面上也立刻可见。
+  // 与两个渲染循环共用 _isFramePending，避免和正在进行的帧互相踩。
+  _requestRepaint() {
+    if (this.destroyed || this.failed || !this.isRendering) return;
+    if (this._isFramePending) return;
+    this._isFramePending = true;
+    requestAnimationFrame(() => {
+      try {
+        if (!this.destroyed && !this.failed) this._renderFrame();
+      } finally {
+        this._isFramePending = false;
+      }
+    });
   }
 
   _uniformExtra() {
@@ -435,30 +454,44 @@ class VideoRenderer {
   //   只处理纵向：补齐几乎只发生在高度（1080 不是 16 的倍数），
   //   横向补齐需要 visibleLeft，当前 probe 没采。
   _computePadUV() {
-    if (!this.useExternalTexture) return PAD_UV_IDENTITY;
     const p = this.probe || {};
     const coded = p.codedHeight || 0;
     const visible = p.visibleHeight || 0;
     // 分母优先用解码帧的 coded 高度；探不到时退回元素可见高度。两者差 <1%，
     // 对「裁掉 16 行」这种量级的换算没有可见影响。
     const denom = coded || this.video?.videoHeight || 0;
-    if (!denom || denom < 32) return PAD_UV_IDENTITY;
+    if (!denom || denom < 32) {
+      this._padCropApplied = 0;
+      return PAD_UV_IDENTITY;
+    }
 
-    // ① 用户显式裁切优先：把采样起点下移 N 行。
-    //    这是「顶部绿边」唯一可靠的开关 —— external 纹理里的填充行，
-    //    drawImage 和 VideoFrame.visibleRect 都看不见（前者只取可见区，
-    //    后者在硬解路径上常常不报 coded 尺寸），所以自动检测在这里是瞎的。
+    // ① 用户显式裁切优先，且**不分取帧路径**。
+    //    1.2.46 之前这里先判 useExternalTexture，导致直拷纹理（copy）下
+    //    「顶部裁切」整个失效 —— 用户填了 16 画面纹丝不动。而 copy 恰恰是
+    //    填充行最容易漏进来的路径：copyExternalImageToTexture 以 videoWidth ×
+    //    videoHeight 为目标尺寸、从源图左上角开始拷，coded 帧顶部那几行填充
+    //    被原样搬进纹理第 0 行，所以那里的绿边只能靠 UV 从顶部让开。
     const manual = Math.round(this._manualCrop || 0);
     if (manual > 0) {
       const rows = Math.min(manual, denom - 16);
-      if (rows <= 0) return PAD_UV_IDENTITY;
-      return { scaleY: (denom - rows) / denom, offsetY: rows / denom, rows };
+      if (rows <= 0) {
+        this._padCropApplied = 0;
+        return PAD_UV_IDENTITY;
+      }
+      this._padCropApplied = rows;
+      // 半纹素内缩：线性采样时第一条采样线会跨到相邻纹素，正好舔到填充行的
+      // 最后一列，剩一条 1px 的绿线 —— 看起来就像「裁了没用」。
+      return { scaleY: (denom - rows) / denom, offsetY: (rows + 0.5) / denom, rows };
     }
+    this._padCropApplied = 0;
 
-    // ② 解码补齐：探到 coded > visible 时收缩到可见区
+    // ② 解码补齐：只有 external 纹理覆盖 coded 尺寸，才需要自动收缩
+    if (!this.useExternalTexture) return PAD_UV_IDENTITY;
     if (!p.padded || !coded || !visible || coded <= visible) return PAD_UV_IDENTITY;
     const top = Math.min(Math.max(p.visibleTop || 0, 0), coded - visible);
-    return { scaleY: visible / coded, offsetY: top / coded, rows: coded - visible };
+    const rows = coded - visible;
+    this._padCropApplied = rows;
+    return { scaleY: visible / coded, offsetY: top / coded, rows };
   }
 
   // ★ 采样 UV = 元素映射（object-fit）× 补齐补偿。
@@ -918,16 +951,16 @@ class VideoRenderer {
       visible: probe.visibleWidth ? probe.visibleWidth + 'x' + probe.visibleHeight : '',
       greenRows: this._cropDetected ? (this._cropTopPx || 0) : null,
       manualCrop: Math.round(this.settings?.cropTopPx || 0),
-      // 1.2.44：UV 补偿实际裁掉的填充行数（0 = 没裁）。真机上用来区分
-      // 「本来就没有填充行」和「裁掉了所以看不见」。这里与 _computePadUV 同源，
-      // 但写成自包含表达式：readDiagnostics 要被单测脱离类实例执行。
-      // 1.2.46：手动裁切现在也在 external 上生效，同样要自报。
-      padCropRows: this.useExternalTexture
-        ? (Math.round(this._manualCrop || 0) ||
-           (probe.padded
+      // 1.2.44：UV 补偿实际裁掉的行数（0 = 没裁）。真机上用来区分
+      // 「本来就没有填充行」和「裁掉了所以看不见」。
+      // 1.2.48：优先报 _computePadUV() 真正写进 uniform 的值 —— 用户填了 16
+      //   但路径不生效时，这里会诚实地显示 0，而不是把输入框的值复读一遍。
+      padCropRows: Number.isFinite(this._padCropApplied)
+        ? this._padCropApplied
+        : (Math.round(this._manualCrop || 0) ||
+           (this.useExternalTexture && probe.padded
              ? Math.max(0, (probe.codedHeight || 0) - (probe.visibleHeight || 0))
-             : 0))
-        : 0,
+             : 0)),
       hdrMode: this.hdrMode,
       canvas: this.canvasFormat || '',
       failed: !!this.failed,
