@@ -3438,8 +3438,53 @@ test('1.2.44 行为：external 补齐源用 UV 收缩到 visibleRect，绿边不
   assert.match(read('src/popup/popup.js'), /v\.padCropRows > 0/);
 });
 
-// ---------- 1.2.39：诊断块空态必须自证 ----------
+test('1.2.46 行为：手动裁切走 UV 补偿，external 不再被降级成快照', () => {
+  const R = loadRenderRuntime();
+  const identity = { scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0 };
 
+  // ① 路径解析：auto + 裁 16 行 → 仍然 external，裁切量保留
+  let r = makeVideoRendererStub(R, { settings: { capturePath: 'auto', cropTopPx: 16 }, hdrMode: 0 });
+  let cap = r._resolveCaptureMode();
+  assert.equal(cap.useExternal, true, '手动裁切不再强制快照');
+  assert.equal(cap.cropTopPx, 16);
+  assert.equal(cap.autoSnapshot, false);
+
+  // ② HDR 源同样能裁（旧实现在 hdrMode > 0 时把裁切整个关掉，等于没有这个功能）
+  r = makeVideoRendererStub(R, { settings: { capturePath: 'auto', cropTopPx: 16 }, hdrMode: 2 });
+  cap = r._resolveCaptureMode();
+  assert.equal(cap.useExternal, true);
+  assert.equal(cap.cropTopPx, 16, 'HDR 源不再丢失裁切能力');
+
+  // ③ 用户显式选快照时仍按快照走，裁切交给 drawImage
+  r = makeVideoRendererStub(R, { settings: { capturePath: 'snapshot', cropTopPx: 16 } });
+  cap = r._resolveCaptureMode();
+  assert.equal(cap.useExternal, false);
+  assert.equal(cap.cropTopPx, 16);
+
+  // ④ UV：探不到 coded 尺寸时用元素可见高度当分母，起点必须下移
+  r = makeVideoRendererStub(R, {
+    probe: { padded: false }, _manualCrop: 16, _uvParams: identity,
+  });
+  const uv = r._effectiveUV();
+  assert.equal(r._computePadUV().rows, 16, '应自报裁了 16 行');
+  assert.ok(Math.abs(uv.offsetY - 16 / 1080) < 1e-12, '只缩放不偏移等于把画面压扁');
+  assert.ok(Math.abs(uv.scaleY - (1080 - 16) / 1080) < 1e-12);
+
+  // ⑤ 与 object-fit: cover 叠加：先按元素裁，再按手动裁
+  r = makeVideoRendererStub(R, {
+    probe: { padded: false }, _manualCrop: 16,
+    _uvParams: { scaleX: 1, scaleY: 0.8, offsetX: 0, offsetY: 0.1 },
+  });
+  const uv2 = r._effectiveUV();
+  assert.ok(Math.abs(uv2.scaleY - 0.8 * ((1080 - 16) / 1080)) < 1e-12);
+  assert.ok(Math.abs(uv2.offsetY - (0.1 * ((1080 - 16) / 1080) + 16 / 1080)) < 1e-12);
+
+  // ⑥ copy / snapshot 的纹理本来就是可见尺寸，UV 不能再补
+  r = makeVideoRendererStub(R, { _manualCrop: 16, useExternalTexture: false });
+  assert.equal(r._computePadUV().rows, 0);
+});
+
+// ---------- 1.2.39：诊断块空态必须自证 ----------
 test('诊断块空态自证：连接状态逐种情况给出原因，而不是一排「—」', () => {
   const src = read('src/popup/popup.js');
   const s = src.indexOf('  function diagFill(');

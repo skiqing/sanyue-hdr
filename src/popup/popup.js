@@ -1736,7 +1736,11 @@
     let greenText = '';
     if (v) {
       if (v.manualCrop > 0) {
-        greenText = diagFill(tr('diagGreenManual', '手工裁切 {n}px'), { n: v.manualCrop });
+        // 1.2.46：手动裁切在 external 上走 UV 补偿，不再是「换快照」，
+        // 所以这里要按路径说清楚裁切是怎么完成的。
+        greenText = v.path === 'external'
+          ? diagFill(tr('diagGreenPadCrop', '已裁切 {n} 行 · UV 补偿'), { n: v.manualCrop })
+          : diagFill(tr('diagGreenManual', '手工裁切 {n}px'), { n: v.manualCrop });
       } else if (v.padCropRows > 0) {
         // 1.2.44：external 零拷贝下用 UV 把补齐行裁在采样阶段，画面里没有绿边，
         // 但 drawImage 也看不见填充行，所以必须自报「裁了几行」，否则又是黑箱。

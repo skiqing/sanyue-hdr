@@ -436,12 +436,27 @@ class VideoRenderer {
   //   横向补齐需要 visibleLeft，当前 probe 没采。
   _computePadUV() {
     if (!this.useExternalTexture) return PAD_UV_IDENTITY;
-    const p = this.probe;
-    if (!p || !p.padded) return PAD_UV_IDENTITY;
+    const p = this.probe || {};
     const coded = p.codedHeight || 0;
     const visible = p.visibleHeight || 0;
-    if (!coded || !visible || coded <= visible) return PAD_UV_IDENTITY;
-    // visibleTop 是可见区在 coded 坐标里的起点；外部纹理未翻转，v 轴向下
+    // 分母优先用解码帧的 coded 高度；探不到时退回元素可见高度。两者差 <1%，
+    // 对「裁掉 16 行」这种量级的换算没有可见影响。
+    const denom = coded || this.video?.videoHeight || 0;
+    if (!denom || denom < 32) return PAD_UV_IDENTITY;
+
+    // ① 用户显式裁切优先：把采样起点下移 N 行。
+    //    这是「顶部绿边」唯一可靠的开关 —— external 纹理里的填充行，
+    //    drawImage 和 VideoFrame.visibleRect 都看不见（前者只取可见区，
+    //    后者在硬解路径上常常不报 coded 尺寸），所以自动检测在这里是瞎的。
+    const manual = Math.round(this._manualCrop || 0);
+    if (manual > 0) {
+      const rows = Math.min(manual, denom - 16);
+      if (rows <= 0) return PAD_UV_IDENTITY;
+      return { scaleY: (denom - rows) / denom, offsetY: rows / denom, rows };
+    }
+
+    // ② 解码补齐：探到 coded > visible 时收缩到可见区
+    if (!p.padded || !coded || !visible || coded <= visible) return PAD_UV_IDENTITY;
     const top = Math.min(Math.max(p.visibleTop || 0, 0), coded - visible);
     return { scaleY: visible / coded, offsetY: top / coded, rows: coded - visible };
   }
@@ -906,8 +921,12 @@ class VideoRenderer {
       // 1.2.44：UV 补偿实际裁掉的填充行数（0 = 没裁）。真机上用来区分
       // 「本来就没有填充行」和「裁掉了所以看不见」。这里与 _computePadUV 同源，
       // 但写成自包含表达式：readDiagnostics 要被单测脱离类实例执行。
-      padCropRows: this.useExternalTexture && probe.padded
-        ? Math.max(0, (probe.codedHeight || 0) - (probe.visibleHeight || 0))
+      // 1.2.46：手动裁切现在也在 external 上生效，同样要自报。
+      padCropRows: this.useExternalTexture
+        ? (Math.round(this._manualCrop || 0) ||
+           (probe.padded
+             ? Math.max(0, (probe.codedHeight || 0) - (probe.visibleHeight || 0))
+             : 0))
         : 0,
       hdrMode: this.hdrMode,
       canvas: this.canvasFormat || '',
@@ -1017,13 +1036,18 @@ class VideoRenderer {
   //   _setup / updateSettings / _onSourceChanged 三处共用，避免条件各写一份后漂移。
   _resolveCaptureMode() {
     const capturePath = this.settings?.capturePath || 'auto';
-    const manualCrop = Math.round(this.settings?.cropTopPx || 0);
-    // 裁切只在 SDR 路径做：HDR 源要保持 external + 16float 的 10bit 精度
-    const cropTopPx = (manualCrop > 0 && this.hdrMode === 0) ? manualCrop : 0;
+    const manualCrop = Math.max(0, Math.round(this.settings?.cropTopPx || 0));
+    // ★ 1.2.46：手动裁切不再把取帧路径降级成快照。
+    //   旧实现在 cropTopPx > 0 时强制 useExternal=false + autoSnapshot=true，理由是
+    //   「只有 drawImage 能裁」。但 external 纹理同样能裁 —— 在 UV 上把采样起点下移
+    //   即可（见 _computePadUV），零拷贝、不占显存、10bit 精度不丢。
+    //   代价对比：快照路径要多一次 CPU 侧 8bit 画布往返，HDR 源更是直接把 10bit 砍成
+    //   8bit，所以旧代码在 hdrMode > 0 时干脆把裁切整个关掉 —— 等于 HDR 源没有这个功能。
+    const cropTopPx = manualCrop;
     this._manualCrop = cropTopPx;
 
-    let useExternal = !(capturePath === 'copy' || capturePath === 'snapshot' || cropTopPx > 0);
-    let autoSnapshot = cropTopPx > 0;
+    let useExternal = !(capturePath === 'copy' || capturePath === 'snapshot');
+    let autoSnapshot = false;
     // ★ 自动模式：解码帧带补齐（AV1/HEVC 常见，1080→1088）时，external 纹理会把填充条读进来
     //   （顶部/底部一条绿边）。这种情况改用 2D 快照，由 Chrome 自己处理 visibleRect。
     if (capturePath === 'auto' && cropTopPx === 0 &&
