@@ -2226,6 +2226,35 @@ test('P3-9 行为：依赖断言在齐全时通过，缺文件时点名', () => 
   assert.equal(missing[0], 'VideoRenderer', '缺哪个就报哪个');
 });
 
+test('P4-2 行为：合法取值为 undefined 的符号不得被判为依赖缺失（Windows 真机）', () => {
+  const start = content.indexOf('function assertContentDependencies() {');
+  const end = content.indexOf('const CONTENT_DEPS_MISSING', start);
+  assert.ok(start > 0 && end > start, '依赖断言函数应存在');
+  const block = content.slice(start, end);
+  const names = [...block.matchAll(/^\s{4}(\w+): typeof/gm)].map((m) => m[1]);
+
+  // 真机回归：1.2.42 把 ADAPTER_OPTIONS 放进表里，Windows 上该常量合法为
+  // undefined，typeof 无法区分「声明为 undefined」与「未声明」，于是每台
+  // Windows 机器都报「依赖缺失 · ADAPTER_OPTIONS」。这里直接复现该取值。
+  assert.ok(!names.includes('ADAPTER_OPTIONS'),
+    'ADAPTER_OPTIONS 在 Windows 上合法为 undefined，不能用 typeof 做存在性探针');
+  const utilsSrc = read('src/content/utils.js');
+  assert.match(utilsSrc, /const ADAPTER_OPTIONS = \(\(\) => \{/);
+  assert.match(utilsSrc, /return undefined;/, 'utils.js 必须保留 Windows 分支返回 undefined');
+
+  const ctx = { console: { error() {} } };
+  for (const name of names) ctx[name] = {};
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext('const ADAPTER_OPTIONS = undefined;', ctx);
+  vm.runInContext(block + '\nthis.fn = assertContentDependencies;', ctx);
+  assert.equal(ctx.fn().length, 0, 'Windows 取值下不应报任何依赖缺失');
+
+  // 探针本身不能失效：真正缺文件时仍要能点名
+  delete ctx.VideoRenderer;
+  assert.deepEqual([...ctx.fn()], ['VideoRenderer']);
+});
+
 test('P3-6：package.json 提供 lint/test/check 三个入口', () => {
   const pkg = JSON.parse(read('package.json'));
   assert.equal(pkg.scripts.lint, 'eslint src tools');

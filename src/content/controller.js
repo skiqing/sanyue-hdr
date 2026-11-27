@@ -33,7 +33,12 @@ function assertContentDependencies() {
     GPU_ERROR_LIMIT: typeof GPU_ERROR_LIMIT !== 'undefined',
     GPU_ERROR_WINDOW_MS: typeof GPU_ERROR_WINDOW_MS !== 'undefined',
     GPU_ERROR_RECOVERY_DELAY_MS: typeof GPU_ERROR_RECOVERY_DELAY_MS !== 'undefined',
-    ADAPTER_OPTIONS: typeof ADAPTER_OPTIONS !== 'undefined',
+    // 注意：这里**不能**放 ADAPTER_OPTIONS。它在 Windows 上合法地取值为
+    // undefined（utils.js 用它抑制 powerPreference 告警），而 typeof 对
+    // 「声明为 undefined」和「根本没有声明」返回同一个值，会把正常平台
+    // 误报成依赖缺失。存在性探针只适用于「一定有值」的符号；utils.js 的
+    // 覆盖由 isSameOriginUrl / probeSource / isDRMProtected 保证。
+    isSameOriginUrl: typeof isSameOriginUrl !== 'undefined',
     UNIFORM_FLOATS: typeof UNIFORM_FLOATS !== 'undefined',
     LUT_SIZE: typeof LUT_SIZE !== 'undefined',
     ToneLutManager: typeof ToneLutManager !== 'undefined',
