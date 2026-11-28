@@ -151,7 +151,6 @@ class VideoRenderer {
     this._srcFps = 0;
     this._mediaDtMin = 0;
     this._lastMediaTime = -1;
-    this._playbackRate = 1;
     // ★ 1.2.56：单帧提交耗时（CPU 侧，含 getCurrentTexture 的背压等待）。
     //   processingDuration 是媒体管线延迟，不是我们的开销：48ms 可能只是 2 帧在途，
     //   也可能是 GPU 队列被我们堵住。要分清只能自己掐表。
@@ -1274,10 +1273,6 @@ class VideoRenderer {
         this._lastMediaTime = mt;
       }
     }
-
-    // 倍速每帧读一次属性即可（同一个数是 C++ 侧字段，不是查询）
-    const rate = this.video?.playbackRate;
-    if (typeof rate === 'number' && rate > 0) this._playbackRate = rate;
 
     const t = typeof now === 'number' ? now : 0;
     if (t <= 0) return;
