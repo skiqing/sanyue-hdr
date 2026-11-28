@@ -888,11 +888,12 @@ return acc / wsum;
 fn cascadeExtraDetail(uv: vec2<f32>, fineBase: f32, layers: f32) -> f32 {
 var extra = 0.0;
 if (layers > 2.5) {
-  let mid = computeLocalBase(uv, 2.0);
-  extra += (fineBase - mid) * 0.5;
+  // 与视频金字塔同尺度（1.5r / 3r）、同增益，避免同一设置在图片和视频上表现不一致
+  let mid = computeLocalBase(uv, 1.5);
+  extra += (fineBase - mid) * 1.0;
   if (layers > 3.5) {
-    let coarse = computeLocalBase(uv, 4.0);
-    extra += (mid - coarse) * 0.25;
+    let coarse = computeLocalBase(uv, 3.0);
+    extra += (mid - coarse) * 0.6;
   }
 }
 return extra;
@@ -962,24 +963,23 @@ const pyramidShaderTexture = makePyramidShader(
   (uv) => `textureSampleLevel(srcTex, pSampler, ${uv}, 0.0).rgb`
 );
 
-// 视频侧从金字塔取中频/低频；2 层时 mid/coarse 分支不执行，输出与旧实现逐位一致。
+// 视频侧从金字塔取中频/低频，叠加在 2 层已有的 base/detail 之上。
+// 关键：色调映射用的 base 在所有层数下都是同一个（dualBase），
+// 层数只决定多叠几个带通频段 —— 这样选 2/3/4 层，整体对比与亮度口径一致，
+// 加层是「多一层层次」而不是「换一个尺度重算整幅画面」。
 const pyramidExtraFn = `
-// 返回 x = 带通残差，y = 色调映射用的低频（层数越多，低频尺度越粗）。
-fn pyramidExtraDetail(uv: vec2<f32>, fineBase: f32, layers: f32) -> vec2<f32> {
+fn pyramidExtraDetail(uv: vec2<f32>, fineBase: f32, layers: f32) -> f32 {
   var extra = 0.0;
-  var toneBase = fineBase;
   if (layers > 2.5) {
+    // L1 步长 1.5r、L2 步长 3r，与 base 的 1r 基本不重叠；带宽之间也留了间隔。
     let mid = textureSampleLevel(pyramidL1, pyramidSampler, uv, 0.0).r * uniforms.exposureMultiplier;
-    extra += (fineBase - mid) * 1.2;
-    // 粗低频查表会让暗部按邻域抬升；+0.015 补偿 detail 的负向偏置（实测见 check-dual-output D 段）
-    toneBase = min(mid + 0.015, 1.0);
+    extra += (fineBase - mid) * 1.0;
     if (layers > 3.5) {
       let coarse = textureSampleLevel(pyramidL2, pyramidSampler, uv, 0.0).r * uniforms.exposureMultiplier;
-      extra += (mid - coarse) * 0.8;
-      toneBase = min(coarse + 0.015, 1.0);
+      extra += (mid - coarse) * 0.6;
     }
   }
-  return vec2<f32>(extra, toneBase);
+  return extra;
 }
 `;
 
@@ -1028,28 +1028,26 @@ if (uniforms.sharpenEnabled > 0.5) {
 // 默认配置（双层关闭）每像素白付这 9 次，占默认路径 43 次采样的 21%。
 // 条件是 uniform，整个 draw 的控制流一致，可安全放入分支。
 var dualBase = 0.0;
-var pyramid = vec2<f32>(0.0, 0.0);
+var cascadeDetail = 0.0;
 var origLuma = 0.0;
 if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   // P0-2：只有半径恰好 12 时 deband 的 r12 环才与原 9-tap 采样坐标一致；
   // 两个条件都是 uniform，整 draw 一致，不会造成 WGSL 非均匀控制流。
-  // 1.3.1：2 层用 1.25r 的低频 base，与逐像素 LUT 拉开差距但不抹平细节；
-  //        3/4 层的中低频交给金字塔。
-  let useCoarseBase = uniforms.dualLayerCount > 1.5 && uniforms.dualLayerCount < 2.5;
-  let canFuse = FUSED_BASE_ENABLED && !useCoarseBase && uniforms.debandEnabled > 0.5 &&
+  // 1.3.2：base 尺度固定 1r，2/3/4 层共用 —— 层数不参与色调映射，只往末端叠带通。
+  let canFuse = FUSED_BASE_ENABLED && uniforms.debandEnabled > 0.5 &&
                 hasRing12 > 0.5 && abs(uniforms.dualLayerRadius - 12.0) < 0.01;
   if (canFuse) {
     dualBase = baseFromRing12(ring12Samples, rawColor);
   } else {
-    dualBase = computeLocalBase(uv, select(1.0, 1.25, useCoarseBase));
+    dualBase = computeLocalBase(uv, 1.0);
   }
-  pyramid = pyramidExtraDetail(uv, dualBase, uniforms.dualLayerCount);
+  cascadeDetail = pyramidExtraDetail(uv, dualBase, uniforms.dualLayerCount);
   origLuma = luminance(color * uniforms.exposureMultiplier);
 }
-color = applyColorPipeline(color, position.xy, dualBase, pyramid.y);
+color = applyColorPipeline(color, position.xy, dualBase, dualBase);
 
 // ★ P1-1：与图片共用同一末端阶段（软膝/高光上限/detail/线性编码/整体增益）
-color = applyOutputStage(color, dualBase, origLuma, pyramid.x);
+color = applyOutputStage(color, dualBase, origLuma, cascadeDetail);
 return vec4<f32>(color, 1.0);
 }
 
@@ -1121,8 +1119,7 @@ var imgBase = 0.0;
 var imgCascade = 0.0;
 var imgOrigLuma = 0.0;
 if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
-  let useCoarseBase = uniforms.dualLayerCount > 1.5 && uniforms.dualLayerCount < 2.5;
-  imgBase = computeLocalBase(sampleUV, select(1.0, 1.25, useCoarseBase));
+  imgBase = computeLocalBase(sampleUV, 1.0);
   imgCascade = cascadeExtraDetail(sampleUV, imgBase, uniforms.dualLayerCount);
   imgOrigLuma = luminance(sampled.rgb * uniforms.exposureMultiplier);
 }

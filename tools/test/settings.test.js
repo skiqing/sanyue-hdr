@@ -406,7 +406,7 @@ test('P1-2：computeLocalBase 只在双层分支内，视频侧是融合失败�
   // 图片 shader 没有 deband，仍直接在双层分支里算 9-tap
   assert.ok(/if \(uniforms\.dualLayerEnabled > 0\.5 && uniforms\.dualLayerMode > 0\.5\) \{[\s\S]{0,160}?computeLocalBase\(/.test(content));
   // P0-2：视频侧优先复用 deband 的 r12 环，只有不能融合时才补 9-tap
-  assert.match(content, /if \(canFuse\) \{\s*\n\s*dualBase = baseFromRing12\([^)]*\);\s*\n\s*\} else \{\s*\n\s*dualBase = computeLocalBase\(uv, select\(1\.0, 1\.25, useCoarseBase\)\);/);
+  assert.match(content, /if \(canFuse\) \{\s*\n\s*dualBase = baseFromRing12\([^)]*\);\s*\n\s*\} else \{\s*\n\s*dualBase = computeLocalBase\(uv, 1\.0\);/);
   assert.ok(!content.includes('let dualBase = computeLocalBase('));
   assert.ok(!content.includes('let imgBase = computeLocalBase('));
 });
@@ -2420,7 +2420,7 @@ test('P0-2：deband/双边 base 复用仅在半径 12 且两条链都开启时�
   assert.match(content, /hasRing12 > 0\.5 && abs\(uniforms\.dualLayerRadius - 12\.0\) < 0\.01/);
   assert.match(content, /baseFromRing12\(ring12Samples, rawColor\)/);
   // 早退分支不带 r12 样本，必须保留原来的 9-tap 回退
-  assert.match(content, /else \{\s*\n\s*dualBase = computeLocalBase\(uv, select\(1\.0, 1\.25, useCoarseBase\)\);/);
+  assert.match(content, /else \{\s*\n\s*dualBase = computeLocalBase\(uv, 1\.0\);/);
 });
 
 test('回归：HDR 开关等即时路径在未标脏时也必须真正写盘', async () => {
@@ -4926,10 +4926,25 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
   assert.match(shader, /bt2446aByBase\(c, toneBase\)/);
   assert.match(shader, /@group\(0\) @binding\(5\) var pyramidL1/);
   assert.match(shader, /applyOutputStage\(color, imgBase, imgOrigLuma, imgCascade\)/);
+  // 1.3.1：2/3/4 层共用同一个 base —— 层数不参与色调映射，只决定叠加几个带通频段
+  assert.match(shader, /dualBase = computeLocalBase\(uv, 1\.0\)/);
   const sharedRes = read('src/content/shared-resources.js');
   assert.match(sharedRes, /getPyramidPipeline\(kind\)/);
+  const renderers = read('src/content/renderers.js');
+  // 从 2 层切回 3/4 层时金字塔纹理是复用的：这条路径也必须把 ready 置回 true，
+  // 否则 uniform 里的层数被压回 2，界面选了 3/4 层却一直是 2 层的画面。
+  const ensureStart = renderers.indexOf('_ensurePyramidResources(w, h)');
+  const ensureEnd = renderers.indexOf('_pyramidBindEntries()', ensureStart);
+  const ensureBlock = renderers.slice(ensureStart, ensureEnd);
+  assert.ok(ensureStart > 0 && ensureEnd > ensureStart, '必须存在金字塔资源入口');
+  assert.doesNotMatch(ensureBlock, /_pyramidReady = false;[\s\S]*?return true;/,
+    '复用路径不能把 ready 留在 false 就 return true');
+  assert.match(ensureBlock, /this\._pyramidReady = true;/);
+  // 诊断必须能看出「选了 3 层但只跑了 2 层」
+  assert.match(renderers, /layersActive:/);
   const html = read('src/popup/popup.html');
   assert.equal((html.match(/id="dual-layer-count"/g) || []).length, 1);
+  assert.equal((html.match(/id="diag-layers"/g) || []).length, 1);
 });
 
 test('回归：高级设置保存条吸顶，裁切框输入立即置脏', () => {

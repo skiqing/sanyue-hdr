@@ -39,6 +39,7 @@
         <div class="diag-row"><span data-i18n="diagSkip">跳帧原因</span><b id="diag-skip">—</b></div>
         <div class="diag-row"><span data-i18n="diagPadded">解码补齐</span><b id="diag-padded">—</b></div>
         <div class="diag-row"><span data-i18n="diagGreen">绿边检测</span><b id="diag-green">—</b></div>
+        <div class="diag-row"><span data-i18n="diagLayers">分层合成</span><b id="diag-layers">—</b></div>
         <div class="diag-row"><span data-i18n="diagHdr">HDR 路径</span><b id="diag-hdr">—</b></div>
         <div class="diag-row"><span data-i18n="diagCounts">页面计数</span><b id="diag-counts">—</b></div>
         <div class="diag-row diag-row-error hidden" id="diag-error-row">
@@ -293,7 +294,7 @@
             <span class="setting-value" id="dual-layer-count-value">2</span>
           </div>
           <input type="range" id="dual-layer-count" value="2" data-range="dualLayers">
-          <p class="setting-desc">1 = 单层（关闭）；2 = base/detail，低频走完整色调映射、细节在末端压缩后叠加；3/4 = 两级可分离双边金字塔补中频与低频层次，亮度也会略微抬升。仅 BT.2446a + LUT 路径生效，HDR 源接管（PQ / HLG）时整段跳过；旧分区模式固定 2 层</p>
+          <p class="setting-desc">1 = 单层（关闭）；2 = base/detail，低频走完整色调映射、细节在末端压缩后叠加；3 = 再叠加中频带（约 1.5r）；4 = 再叠加低频带（约 3r，两级可分离双边金字塔）。2/3/4 层共用同一个 base，色调映射与整体亮度不变，层数只决定叠加几层带通，所以加层只会更通透、不会整体变亮或变糊。仅 BT.2446a + LUT 路径生效，HDR 源接管（PQ / HLG）时整段跳过；旧分区模式固定 2 层</p>
         </div>
         <div class="setting-item" id="dual-radius-item">
           <div class="setting-header">

@@ -1288,42 +1288,51 @@ class VideoRenderer {
     const h1 = Math.max(1, Math.floor(h / 2));
     const w2 = Math.max(1, Math.floor(w / 4));
     const h2 = Math.max(1, Math.floor(h / 4));
-    if (this._pyramidKey === w + 'x' + h && this.pyramidL1) return true;
+    const key = w + 'x' + h;
     try {
-      for (const t of [this.pyramidL1, this.pyramidL2, this.pyramidT1, this.pyramidT2]) {
-        if (t) t.destroy();
+      if (this._pyramidKey !== key || !this.pyramidL1) {
+        for (const t of [this.pyramidL1, this.pyramidL2, this.pyramidT1, this.pyramidT2]) {
+          if (t) t.destroy();
+        }
+        const make = (tw, th) => this.device.createTexture({
+          size: [tw, th, 1],
+          format: 'rgba16float',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+        });
+        this.pyramidL1 = make(w1, h1);
+        this.pyramidL2 = make(w2, h2);
+        this.pyramidT1 = make(w1, h1);
+        this.pyramidT2 = make(w2, h2);
+        this._pyramidKey = key;
+        this._copyBindGroup = null;   // 绑定的纹理视图变了，缓存必须失效
       }
-      const make = (tw, th) => this.device.createTexture({
-        size: [tw, th, 1],
-        format: 'rgba16float',
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
-      });
-      this.pyramidL1 = make(w1, h1);
-      this.pyramidL2 = make(w2, h2);
-      this.pyramidT1 = make(w1, h1);
-      this.pyramidT2 = make(w2, h2);
       // 4 个 pass 各自一个 uniform；step 以源像素为单位换算成 UV。
+      // 1.3.2：中频/低频层要明显粗于 1r 的 base，否则 3/4 层与 2 层是同一尺度、
+      //   切换后看不出差别。L1 取 1.5r、L2 取 3r（两次一维级联后再放大 ~√2 倍）。
       const r = Math.max(1, Number(this.settings?.dualLayer?.radius) || 12);
       const srcW = this.videoTexture?.width || this.video?.videoWidth || w;
       const srcH = this.videoTexture?.height || this.video?.videoHeight || h;
       const uv = this._uvParams || { scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0 };
       const bufs = [
-        [r / srcW, 0, 1 / w1, 1 / h1, uv.scaleX, uv.scaleY, uv.offsetX, uv.offsetY],
-        [0, r / srcH, 1 / w1, 1 / h1, uv.scaleX, uv.scaleY, uv.offsetX, uv.offsetY],
-        [(2 * r) / srcW, 0, 1 / w2, 1 / h2, uv.scaleX, uv.scaleY, uv.offsetX, uv.offsetY],
-        [0, (2 * r) / srcH, 1 / w2, 1 / h2, uv.scaleX, uv.scaleY, uv.offsetX, uv.offsetY],
+        [(1.5 * r) / srcW, 0, 1 / w1, 1 / h1, uv.scaleX, uv.scaleY, uv.offsetX, uv.offsetY],
+        [0, (1.5 * r) / srcH, 1 / w1, 1 / h1, uv.scaleX, uv.scaleY, uv.offsetX, uv.offsetY],
+        [(3 * r) / srcW, 0, 1 / w2, 1 / h2, uv.scaleX, uv.scaleY, uv.offsetX, uv.offsetY],
+        [0, (3 * r) / srcH, 1 / w2, 1 / h2, uv.scaleX, uv.scaleY, uv.offsetX, uv.offsetY],
       ];
-      this._pyramidUniforms = bufs.map((vals) => {
-        const buf = this.device.createBuffer({
+      if (!this._pyramidUniforms) {
+        this._pyramidUniforms = bufs.map(() => this.device.createBuffer({
           size: 32,
           usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-        });
-        this.device.queue.writeBuffer(buf, 0, new Float32Array(vals));
-        return buf;
+        }));
+      }
+      // 半径与源尺寸随时会变（滑块、换集），基准数据每次进入都重算并写回，
+      // 否则纹理尺寸没变时会把旧的 step 一直用下去。
+      bufs.forEach((vals, i) => {
+        this.device.queue.writeBuffer(this._pyramidUniforms[i], 0, new Float32Array(vals));
       });
       this._pyramidBaseData = bufs;
-      this._pyramidKey = w + 'x' + h;
-      this._copyBindGroup = null;   // 绑定的纹理视图变了，缓存必须失效
+      // 关键：从 2 层切回 3/4 层时纹理是复用的，这条路径也必须是 ready，
+      // 否则 uniform 里的层数被压回 2，界面上选了 3/4 层却一直是 2 层的画面。
       this._pyramidReady = true;
       return true;
     } catch (e) {
@@ -1541,6 +1550,13 @@ class VideoRenderer {
       manualCrop: Math.round(this._manualCrop || 0),
       hdrMode: this.hdrMode,
       canvas: this.canvasFormat || '',
+      // 1.3.2：分层合成的生效层数。配置里选了 3/4 层但金字塔不可用时会压回 2 层，
+      //   必须能看出来，否则「选了 3 层没变化」无从判断是没生效还是效果太弱。
+      layers: Math.round(Number(this.settings?.dualLayer?.layers) || 1),
+      layersActive: this.lastUniformDataArray
+        ? Math.round(this.lastUniformDataArray[U.dualLayerCount])
+        : Math.round(Number(this.settings?.dualLayer?.layers) || 1),
+      pyramid: this._pyramidReady ? 'ready' : 'off',
       // ★ 1.2.51：三个尺寸放在一起就能一眼看出「画布是不是白算了」——
       //   正常应该 canvasSize ≈ displaySize × DPR，明显大于 displaySize 就是没收敛。
       srcSize: this.video?.videoWidth ? `${this.video.videoWidth}x${this.video.videoHeight}` : '',

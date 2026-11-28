@@ -46,6 +46,7 @@
     diagSkip: document.getElementById('diag-skip'),
     diagPadded: document.getElementById('diag-padded'),
     diagGreen: document.getElementById('diag-green'),
+    diagLayers: document.getElementById('diag-layers'),
     diagHdr: document.getElementById('diag-hdr'),
     diagSource: document.getElementById('diag-source'),
     diagCounts: document.getElementById('diag-counts'),
@@ -1913,6 +1914,29 @@
       }
     }
     add('diagGreen', tr('diagGreen', '绿边检测'), greenText);
+
+    // ④b 分层合成：层数滑块到底有没有生效。
+    //   金字塔资源/管线不可用时会被静默压回 2 层，没有这一行就分不清
+    //   「选了 3 层但只有 2 层的效果」和「3 层本来就看不出差别」。
+    let layersText = '';
+    if (v) {
+      // 内容脚本可能是旧版（还没上报 layers），退回本地设置，至少不显示「1 层」
+      const localLayers = typeof settings !== 'undefined' && settings.dualLayer
+        ? settings.dualLayer.layers : 0;
+      const want = v.layers || localLayers || 1;
+      const got = v.layersActive || want;
+      if (got > 2) {
+        layersText = diagFill(tr('diagLayersPyramid', '{n} 层 · 两级金字塔'), { n: got });
+      } else if (want > 2) {
+        layersText = diagFill(tr('diagLayersFallback', '{n} 层 → 回退 2 层（金字塔不可用）'),
+          { n: want });
+      } else if (want === 2) {
+        layersText = tr('diagLayersBase', '2 层 · base/detail');
+      } else {
+        layersText = tr('diagLayersOff', '1 层（关闭）');
+      }
+    }
+    add('diagLayers', tr('diagLayers', '分层合成'), layersText);
 
     // ⑤ HDR 路径
     let hdrText = '';

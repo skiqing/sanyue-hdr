@@ -209,12 +209,13 @@ window.__run = async function () {
       }
       device.queue.writeTexture({ texture: srcTex }, pixels,
         { bytesPerRow: W * 4, rowsPerImage: H }, { width: W, height: H });
-      const r = 6;
+      // 与运行时同比例：L1 步长 1.5r、L2 步长 3r（32px 场景取 r=3 避免越界）
+      const r = 3;
       const bases = [
-        [r / W, 0, 1 / 24, 1 / 24, 1, 1, 0, 0],
-        [0, r / H, 1 / 24, 1 / 24, 1, 1, 0, 0],
-        [2 * r / W, 0, 1 / 12, 1 / 12, 1, 1, 0, 0],
-        [0, 2 * r / H, 1 / 12, 1 / 12, 1, 1, 0, 0],
+        [1.5 * r / W, 0, 1 / 24, 1 / 24, 1, 1, 0, 0],
+        [0, 1.5 * r / H, 1 / 24, 1 / 24, 1, 1, 0, 0],
+        [3 * r / W, 0, 1 / 12, 1 / 12, 1, 1, 0, 0],
+        [0, 3 * r / H, 1 / 12, 1 / 12, 1, 1, 0, 0],
       ];
       bases.forEach((b, i) => device.queue.writeBuffer(pU[i], 0, new Float32Array(b)));
       const jobs = [
@@ -381,13 +382,164 @@ window.__run = async function () {
     let d12 = 0;
     for (let i = 0; i < s1.out.length; i++) d12 = Math.max(d12, Math.abs(s1.out[i] - s2.out[i]));
     log.push('1→2 逐像素最大差: ' + d12.toExponential(3));
+    let d23 = 0, d34 = 0;
+    for (let i = 0; i < s2.out.length; i++) {
+      d23 = Math.max(d23, Math.abs(s3.out[i] - s2.out[i]));
+      d34 = Math.max(d34, Math.abs(s4.out[i] - s3.out[i]));
+    }
+    log.push('2→3 逐像素最大差: ' + d23.toExponential(3) + '  3→4: ' + d34.toExponential(3));
     const oneToTwo = Math.abs(s2.amp - s1.amp) / s1.amp > 0.05 ||
                      Math.abs(s2.mean - s1.mean) > 0.002;
     log.push(oneToTwo ? '1→2 层有可感知差异（PASS）' : '1→2 层几乎无差异（FAIL）');
-    const layerOk = oneToTwo && (s3.amp > s2.amp * 1.02 || s4.amp > s2.amp * 1.02);
-    log.push(layerOk ? '多尺度带通生效（PASS）' : '多尺度带通未生效（FAIL）');
+    // 32px 小场景里 r 相对画面过大，3/4 层的振幅不可当作判据；
+    // 这里只要求「确实改变了输出」，真实尺度的判据在下面的 E 段。
+    const layerOk = oneToTwo && d23 > 0.01 && d34 > 0.005;
+    log.push(layerOk ? '3/4 层改变了输出（PASS）' : '3/4 层没有改变输出（FAIL）');
 
-    const ok = maxDiff <= 0.003 && whiteOn >= 0.985 && detailOk && fusedOk && layerOk;
+    // E. 真实尺度：512x288 + r=4，相对半径 ≈ 1080p + r=12。
+    //    32px 小场景里 r 相对画面过大，层间差异会被放大到不具代表性；
+    //    这一段用同比例的半径量「2/3/4 层在真实画面尺寸下到底差多少」。
+    const BW = 512, BH = 288, BR = 4;
+    const bW1 = BW / 2, bH1 = BH / 2, bW2 = BW / 4, bH2 = BH / 4;
+    const bSrc = device.createTexture({
+      size: [BW, BH, 1], format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    const bOut = device.createTexture({
+      size: [BW, BH, 1], format: 'rgba16float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    });
+    const bL1 = mkPyr(bW1, bH1), bL2 = mkPyr(bW2, bH2);
+    const bT1 = mkPyr(bW1, bH1), bT2 = mkPyr(bW2, bH2);
+    const bBuf = device.createBuffer({
+      size: BW * 8 * BH, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    const bPix = new Uint8Array(BW * BH * 4);
+    const bgBig = device.createBindGroup({ layout: bgl, entries: [
+      { binding: 0, resource: bSrc.createView() },
+      { binding: 1, resource: sampler },
+      { binding: 2, resource: { buffer: ub } },
+      { binding: 3, resource: lutTex.createView() },
+      { binding: 4, resource: sampler },
+      { binding: 5, resource: bL1.createView() },
+      { binding: 6, resource: bL2.createView() },
+      { binding: 7, resource: sampler },
+    ] });
+
+    async function buildBigPyramid(values, r) {
+      for (let i = 0; i < BW * BH; i++) {
+        bPix[i * 4] = bPix[i * 4 + 1] = bPix[i * 4 + 2] = values[i];
+        bPix[i * 4 + 3] = 255;
+      }
+      device.queue.writeTexture({ texture: bSrc }, bPix,
+        { bytesPerRow: BW * 4, rowsPerImage: BH }, { width: BW, height: BH });
+      const steps = [
+        [1.5 * r / BW, 0, 1 / bW1, 1 / bH1, 1, 1, 0, 0],
+        [0, 1.5 * r / BH, 1 / bW1, 1 / bH1, 1, 1, 0, 0],
+        [3 * r / BW, 0, 1 / bW2, 1 / bH2, 1, 1, 0, 0],
+        [0, 3 * r / BH, 1 / bW2, 1 / bH2, 1, 1, 0, 0],
+      ];
+      steps.forEach((b, i) => device.queue.writeBuffer(pU[i], 0, new Float32Array(b)));
+      const jobs = [
+        [bSrc.createView(), 0, bT1], [bT1.createView(), 1, bL1],
+        [bL1.createView(), 2, bT2], [bT2.createView(), 3, bL2],
+      ];
+      const enc = device.createCommandEncoder();
+      for (const [src, ui, target] of jobs) {
+        const bgp = device.createBindGroup({ layout: pBgl, entries: [
+          { binding: 0, resource: src },
+          { binding: 1, resource: sampler },
+          { binding: 2, resource: { buffer: pU[ui] } },
+        ] });
+        const pass = enc.beginRenderPass({ colorAttachments: [{
+          view: target.createView(), loadOp: 'clear', storeOp: 'store',
+          clearValue: { r: 0, g: 0, b: 0, a: 1 },
+        }] });
+        pass.setPipeline(pPipe);
+        pass.setBindGroup(0, bgp);
+        pass.draw(3);
+        pass.end();
+      }
+      device.queue.submit([enc.finish()]);
+    }
+
+    async function renderBig(layers) {
+      u[U.canvasWidth] = BW;
+      u[U.canvasHeight] = BH;
+      u[U.texelWidth] = 1 / BW;
+      u[U.texelHeight] = 1 / BH;
+      u[U.sourceTexelWidth] = 1 / BW;
+      u[U.sourceTexelHeight] = 1 / BH;
+      u[U.dualLayerRadius] = BR;
+      u[U.dualLayerCount] = layers;
+      u[U.dualLayerEnabled] = layers > 1 ? 1 : 0;
+      device.queue.writeBuffer(ub, 0, u);
+      const enc = device.createCommandEncoder();
+      const pass = enc.beginRenderPass({ colorAttachments: [{
+        view: bOut.createView(), loadOp: 'clear', storeOp: 'store',
+        clearValue: { r: 0, g: 0, b: 0, a: 0 },
+      }] });
+      pass.setPipeline(pipe);
+      pass.setBindGroup(0, bgBig);
+      pass.draw(3);
+      pass.end();
+      enc.copyTextureToBuffer({ texture: bOut }, { buffer: bBuf, bytesPerRow: BW * 8 },
+        { width: BW, height: BH, depthOrArrayLayers: 1 });
+      device.queue.submit([enc.finish()]);
+      await bBuf.mapAsync(GPUMapMode.READ);
+      const u16 = new Uint16Array(bBuf.getMappedRange().slice(0, BW * BH * 8));
+      bBuf.unmap();
+      const out = new Float64Array(BW * BH);
+      for (let i = 0; i < BW * BH; i++) {
+        const j = i * 4;
+        out[i] = 0.2126 * half(u16[j]) + 0.7152 * half(u16[j + 1]) + 0.0722 * half(u16[j + 2]);
+      }
+      return out;
+    }
+
+    // 三个尺度：8px（小于 base 尺度）、32px（中频带）、96px（低频带）
+    const bandStats = [];
+    for (const period of [8, 32, 96]) {
+      const vals = [];
+      for (let y = 0; y < BH; y++) {
+        for (let x = 0; x < BW; x++) {
+          vals.push(Math.max(0, Math.min(255,
+            Math.round(160 + 45 * Math.sin(2 * Math.PI * x / period)))));
+        }
+      }
+      await buildBigPyramid(vals, BR);
+      const o1 = await renderBig(1);
+      const o2 = await renderBig(2);
+      const o3 = await renderBig(3);
+      const o4 = await renderBig(4);
+      const amp = (o) => {
+        let lo = 1, hi = 0;
+        const rowOff = Math.floor(BH / 2) * BW;
+        for (let x = 40; x < BW - 40; x++) { lo = Math.min(lo, o[rowOff + x]); hi = Math.max(hi, o[rowOff + x]); }
+        return (hi - lo) / 2;
+      };
+      let md12 = 0, md23 = 0, md34 = 0;
+      for (let i = 0; i < o2.length; i++) {
+        md12 = Math.max(md12, Math.abs(o2[i] - o1[i]));
+        md23 = Math.max(md23, Math.abs(o3[i] - o2[i]));
+        md34 = Math.max(md34, Math.abs(o4[i] - o3[i]));
+      }
+      const a1 = amp(o1), a2 = amp(o2), a3 = amp(o3), a4 = amp(o4);
+      bandStats.push({ period, a1, a2, a3, a4, md12, md23, md34 });
+      log.push('  [' + period + 'px] 振幅 1层=' + a1.toFixed(5) + ' 2层=' + a2.toFixed(5) +
+        ' 3层=' + a3.toFixed(5) + ' 4层=' + a4.toFixed(5));
+      log.push('        逐像素最大差 1→2=' + md12.toExponential(2) +
+        ' 2→3=' + md23.toExponential(2) + ' 3→4=' + md34.toExponential(2));
+    }
+    const midBand = bandStats.find((b) => b.period === 32);
+    const lowBand = bandStats.find((b) => b.period === 96);
+    const scaleOk = midBand.md12 > 0.01 && midBand.md23 > 0.01 &&
+                    midBand.a3 > midBand.a2 * 1.05 && lowBand.a4 > lowBand.a2 * 1.05;
+    log.push(scaleOk ? '真实尺度层间差异可感知（PASS）' : '真实尺度层间差异过小（FAIL）');
+    bSrc.destroy(); bOut.destroy(); bL1.destroy(); bL2.destroy();
+    bT1.destroy(); bT2.destroy(); bBuf.destroy();
+
+    const ok = maxDiff <= 0.003 && whiteOn >= 0.985 && detailOk && fusedOk && layerOk && scaleOk;
     log.push(ok ? '亮度一致（PASS）' : '亮度不一致（FAIL）');
     return log.join('\\n');
   } catch (e) {
