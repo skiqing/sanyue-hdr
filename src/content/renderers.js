@@ -407,20 +407,11 @@ class VideoRenderer {
     };
   }
 
-  // ★ 1.2.62：external 纹理里的解码补齐行。
-  //   1080p 的 coded 高度是 1088（16 对齐），Chrome 的 importExternalTexture 会把
-  //   多出来的行一起给出来，而这些行在 YUV 里是「chroma 被清零」→ 纯绿。
-  //   drawImage 与 new VideoFrame() 都只暴露 visibleRect，所以 _detectTopGreenBand
-  //   看不见它：B 站 1080p 实测正是「绿边检测：未检出」，画面上沿却有一条纯绿。
-  //   多出的行落在哪一侧，API 不会说，也不肯说（见下）。
-  // ★ 1.2.65：补齐行「在哪一侧」只能由像素说了算。
-  //   1.2.64 让解码器元数据（VideoFrame.codedHeight / visibleRect.top）优先，这个顺序是错的：
-  //   Chrome 的 visibleRect 恒定报 top = 0，它只说得出「coded 比可见高 8 行」，
-  //   说不出这 8 行在头上还是脚下。B 站 1080p 恰好是「补齐在顶部」——
-  //   于是 1.2.64 把底部 8 行当补齐裁掉、顶部那条绿线原样留着，
-  //   还顺带把整幅画面上移了 8 行（这就是「分层」）。
-  //   像素实测是唯一同时给出「几行」和「哪一侧」的来源，因此它必须优先。
-  //   其次才轮到「16 对齐 → 一定没有补齐」这种可证明的推算；探针没结果就不裁。
+  // external 纹理里的解码补齐行：1080p 的 coded 高度是 1088（16 对齐），
+  // importExternalTexture 会把多出来的行一并给出，而这些行色度被清零 → 纯绿。
+  // drawImage / VideoFrame 只暴露 visibleRect，看不到它们；API 也只说得出「多了几行」，
+  // 说不出「在哪一侧」（Chrome 的 visibleRect 恒报 top = 0），所以只能由像素实测决定。
+  // 顺序：16 对齐的可证明推算 → GPU 实测 → 探针确认 0 行 → 未知则不裁。
   _externalPad() {
     const h = this.video?.videoHeight || this._srcH || 0;
     const none = { texH: 0, top: 0, bottom: 0, topUV: 0, bottomUV: 0, measured: false };
@@ -454,8 +445,8 @@ class VideoRenderer {
     return { texH: h, top: 0, bottom: 0, topUV: 0, bottomUV: 0, measured: false };
   }
 
-  // ★ 1.2.64：探一次补齐行。只在「外部纹理 + 高度非 16 对齐」时可能发生，
-  //   每次源尺寸变化跑一遍（32×32 像素 ×2），失败重试 3 次后放弃并保持不裁。
+  // 探一次补齐行。只在「外部纹理 + 高度非 16 对齐」时可能发生，
+  // 每次源尺寸变化跑一遍（32×32 像素 ×2），失败重试 3 次后放弃并保持不裁。
   _maybeProbePad(srcW, srcH) {
     const h = srcH || 0;
     if (!this.useExternalTexture || !h) return;
@@ -498,9 +489,8 @@ class VideoRenderer {
         top: await this._probePadStrip(1),
         bottom: await this._probePadStrip(-1),
       }));
-      // ★ 1.2.65：null = 这次根本没跑起来（管线还在异步编译 / 纹理还没建好），
-      //   它和「跑起来了但一行绿都没数到」是两件事。旧实现把两者都当 0，
-      //   于是启动瞬间的一次「跑不起来」会把「没有补齐行」永久钉死。
+      // null = 这次没跑起来（管线还在异步编译 / 纹理还没建好），
+      // 与「跑起来了但一行绿都没数到」是两件事，不能都当 0。
       if (res && res.top != null && res.bottom != null) {
         top = res.top;
         bottom = res.bottom;
@@ -545,7 +535,7 @@ class VideoRenderer {
   }
 
   // 渲染纹理首（dir>0）或尾（dir<0）32 行并读回，返回「从边缘起连续绿偏的行数」。
-  // ★ 1.2.65：跑不起来时返回 null（不是 0）—— 0 是「数过了，没有」，两者不能混。
+  // 跑不起来时返回 null（不是 0）—— 0 是「数过了，没有」，两者不能混。
   async _probePadStrip(dir) {
     const shared = this.shared;
     const pipeline = shared.getProbePipeline(this.useExternalTexture);
@@ -1289,9 +1279,8 @@ class VideoRenderer {
     });
   }
 
-  // ★ 检测源帧顶部的纯绿填充条（AV1/HEVC 解码器 1088 补齐常见），返回应裁掉的源像素行数
-  // ★ 顶部填充条检测：源帧顶部按 1:1 采样，不缩放。
-  //   整帧缩放到小尺寸会把 1080 里的十几行绿条插值抹平，这里只取顶部 96 行。
+  // 检测源帧顶部的纯绿填充条（AV1/HEVC 解码器补齐常见），返回应裁掉的源像素行数。
+  // 顶部按 1:1 采样、不缩放：整帧缩小会把十几行绿条插值抹平，这里只取顶部 96 行。
   _detectTopGreenBand() {
     const v = this.video;
     if (!v || v.readyState < 2 || !v.videoWidth || !v.videoHeight) return 0;
@@ -1398,13 +1387,9 @@ class VideoRenderer {
       padded: !!probe.padded,
       coded: probe.codedWidth ? probe.codedWidth + 'x' + probe.codedHeight : '',
       visible: probe.visibleWidth ? probe.visibleWidth + 'x' + probe.visibleHeight : '',
-      // 1.2.62：external 补齐（probe 报不出来时按 16 对齐推算），top/bottom 是源像素行数
+      // external 补齐：实际被裁掉的源像素行数（0 = 没裁，配合 padProbe 区分「没裁」与「不该裁」）
       extPadTop: pad.top || 0,
       extPadBottom: pad.bottom || 0,
-      extPadCoded: pad.texH || 0,
-      // ★ 1.2.64：补齐行是实测还是未知。未知时一个像素都不裁，绿线会留着 ——
-      //   「没裁」和「不该裁」必须能分开，否则又是一句「未检出」。
-      extPadMeasured: !!pad.measured,
       padProbe: this._padProbeState || 'idle',
       greenRows: this._cropDetected ? (this._cropTopPx || 0) : null,
       manualCrop: Math.round(this.settings?.cropTopPx || 0),

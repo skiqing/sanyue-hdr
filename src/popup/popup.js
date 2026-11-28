@@ -1842,13 +1842,10 @@
     add('diagSkip', tr('diagSkip', '跳帧原因'), skipText);
 
     // ③ 解码补齐
-    //   ★ 1.2.62：probe 看不见的两件事要分开报 ——
     //   v.padded 是 VideoFrame 的 coded vs visibleRect（B 站 MSE 源常报「否」）；
-    //   extPadTop 是 external 纹理实际多出来的行（按 16 对齐推算，已从采样范围里裁掉）。
+    //   extPadTop/Bottom 是 external 纹理实际被裁掉的行数（GPU 实测），才是画面上的真相。
     let paddedText = '';
     if (v) {
-      // ★ 1.2.65：以「实际裁了几行」为准。1.2.64 把 v.padded 排在最前面，于是
-      //   元数据说「多 8 行」时就报「是」，而那一版很可能一行都没裁（或裁错侧）。
       if (v.extPadTop > 0) {
         paddedText = diagFill(tr('diagPaddedModel', '是 · 顶部裁 {n} 行（GPU 实测）'),
           { n: v.extPadTop });

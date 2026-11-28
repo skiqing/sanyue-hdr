@@ -4798,7 +4798,8 @@ test('1.2.64 行为：_countGreenRows 只数「从边缘起连续、整行绿偏
   assert.equal(count.call({}, build([[0.5, 0.5, 0.5]]), W, H), 0);
 });
 
-test('1.2.64 契约：探针走共享离屏通路、有重试与不裁兜底，诊断与弹窗同步', () => {  const renderers = read('src/content/renderers.js');
+test('1.2.64 契约：探针走共享离屏通路、有重试与不裁兜底，诊断与弹窗同步', () => {
+  const renderers = read('src/content/renderers.js');
 
   // 常量必须已经消失 —— 它的存在本身就是「靠猜」的证据
   assert.ok(renderers.indexOf('EXT_PAD_TOP') < 0, '不许再留补齐行常量');
@@ -4835,7 +4836,7 @@ test('1.2.64 契约：探针走共享离屏通路、有重试与不裁兜底，�
   const d0 = renderers.indexOf('  readDiagnostics() {');
   const d1 = renderers.indexOf('  destroy() {', d0);
   const diagBlock = renderers.slice(d0, d1);
-  for (const f of ['extPadTop', 'extPadBottom', 'extPadMeasured', 'padProbe']) {
+  for (const f of ['extPadTop', 'extPadBottom', 'padProbe']) {
     assert.ok(diagBlock.indexOf(f) >= 0, '诊断缺 ' + f);
   }
 
