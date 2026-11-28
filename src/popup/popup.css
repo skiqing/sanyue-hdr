@@ -611,26 +611,50 @@ body::-webkit-scrollbar-thumb {
 }
 
 /* ===== 表单控件 ===== */
+/* 1.3.11：命中区做到 24px 高，轨道视觉仍保持 4px 细线。
+   原来 height:4px 让整条滑块只有 ±2px 的垂直容错，鼠标偏一点就点不到，
+   表现就是「分层合成按钮没反应」——不是保存冲突，是根本没点到。 */
 input[type="range"] {
   width: 100%;
-  height: 4px;
-  border-radius: var(--r-sm);
-  background: var(--bg-elevated);
+  height: 24px;
+  background: transparent;
   outline: none;
   -webkit-appearance: none;
   cursor: pointer;
   margin-top: var(--sp-1);
 }
 
+input[type="range"]::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: var(--r-sm);
+  background: var(--bg-elevated);
+}
+
 input[type="range"]::-webkit-slider-thumb {
   -webkit-appearance: none;
   width: 14px;
   height: 14px;
+  margin-top: -5px;
   border-radius: 50%;
   background: var(--accent);
   border: 2px solid var(--bg-secondary);
   cursor: pointer;
   transition: background 0.15s;
+}
+
+input[type="range"]::-moz-range-track {
+  height: 4px;
+  border-radius: var(--r-sm);
+  background: var(--bg-elevated);
+}
+
+input[type="range"]::-moz-range-thumb {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 2px solid var(--bg-secondary);
+  cursor: pointer;
 }
 
 input[type="range"]::-webkit-slider-thumb:hover {

@@ -5052,3 +5052,16 @@ test('回归 1.3.10：不支持页面仍加载设置并绑定控件', () => {
   assert.ok(load > 0 && setup > load && guard > setup,
     'loadSettings / setupListeners 必须在 chrome:// 提前返回之前执行');
 });
+
+test('回归 1.3.11：range 命中区至少 20px，轨道视觉仍为 4px', () => {
+  const css = read('src/popup/popup.css');
+  const m = css.match(/input\[type="range"\]\s*\{([\s\S]*?)\}/);
+  assert.ok(m, 'range 基础样式必须存在');
+  const h = m[1].match(/height:\s*(\d+)px/);
+  assert.ok(h && Number(h[1]) >= 20,
+    '滑块命中区至少 20px，否则鼠标偏几像素就点不到（表现为按钮没反应）');
+  assert.match(m[1], /background:\s*transparent/, '命中区背景必须透明');
+  assert.match(css, /::-webkit-slider-runnable-track\s*\{[\s\S]*?height:\s*4px/,
+    '可视轨道仍保持 4px 细线');
+  assert.match(css, /::-moz-range-track\s*\{[\s\S]*?height:\s*4px/);
+});
