@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>本地视频测试台</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0b0d10; color: #e6e8ea;
+    font: 13px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+  #stage { position: relative; height: 100%; display: flex; align-items: center; justify-content: center; }
+  video { max-width: 100%; max-height: 100%; display: none; background: #000; }
+  #drop {
+    position: absolute; inset: 24px; border: 2px dashed #2b323a; border-radius: 12px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 10px; text-align: center; padding: 24px; transition: border-color .15s, background .15s;
+  }
+  #drop.hot { border-color: #4a9eff; background: rgba(74, 158, 255, .06); }
+  #drop h1 { font-size: 15px; font-weight: 600; margin: 0; }
+  #drop p { margin: 0; color: #8b949e; }
+  code { background: #161b22; padding: 1px 5px; border-radius: 4px; color: #c9d1d9; }
+  #meta {
+    position: fixed; left: 12px; bottom: 12px; background: rgba(0,0,0,.62);
+    padding: 6px 10px; border-radius: 6px; font-variant-numeric: tabular-nums;
+    pointer-events: none; font-size: 12px; color: #9aa4af;
+  }
+  #meta b { color: #e6e8ea; font-weight: 600; }
+  input[type=file] { display: none; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="v" controls playsinline></video>
+  <div id="drop">
+    <h1>把本地视频拖进来</h1>
+    <p>或者 <a href="#" id="pick" style="color:#4a9eff">点这里选择文件</a></p>
+    <p>文件不会上传，只在本地由浏览器直接解码。<br>
+       本页走 <code>http://127.0.0.1</code>，扩展可以正常注入并读取像素。</p>
+  </div>
+  <input type="file" id="file" accept="video/*">
+</div>
+<div id="meta">未加载视频</div>
+
+<script>
+  const v = document.getElementById('v');
+  const drop = document.getElementById('drop');
+  const meta = document.getElementById('meta');
+  const input = document.getElementById('file');
+  let url = null;
+
+  function load(file) {
+    if (!file) return;
+    if (url) URL.revokeObjectURL(url);
+    url = URL.createObjectURL(file);
+    v.src = url;
+    v.style.display = 'block';
+    drop.style.display = 'none';
+    v.play().catch(function () {});
+  }
+
+  function report() {
+    if (!v.videoWidth) return;
+    meta.innerHTML = '源 <b>' + v.videoWidth + '×' + v.videoHeight + '</b>' +
+      ' · 元素 <b>' + Math.round(v.clientWidth) + '×' + Math.round(v.clientHeight) + '</b>' +
+      ' · DPR <b>' + (window.devicePixelRatio || 1) + '</b>' +
+      ' · 时长 <b>' + (isFinite(v.duration) ? v.duration.toFixed(1) + 's' : '?') + '</b>';
+  }
+  v.addEventListener('loadedmetadata', report);
+  v.addEventListener('resize', report);
+  window.addEventListener('resize', report);
+
+  drop.addEventListener('click', function (e) { if (e.target.id !== 'pick') input.click(); });
+  document.getElementById('pick').addEventListener('click', function (e) { e.preventDefault(); input.click(); });
+  input.addEventListener('change', function () { load(input.files[0]); });
+
+  ['dragenter', 'dragover'].forEach(function (t) {
+    window.addEventListener(t, function (e) { e.preventDefault(); drop.classList.add('hot'); });
+  });
+  ['dragleave', 'drop'].forEach(function (t) {
+    window.addEventListener(t, function (e) { e.preventDefault(); drop.classList.remove('hot'); });
+  });
+  window.addEventListener('drop', function (e) {
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) load(f);
+  });
+</script>
+</body>
+</html>
