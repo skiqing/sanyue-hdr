@@ -294,7 +294,7 @@
             <span class="setting-value" id="dual-layer-count-value">2</span>
           </div>
           <input type="range" id="dual-layer-count" value="2" data-range="dualLayers">
-          <p class="setting-desc">1 = 单层（关闭）；2 = base/detail，低频走完整色调映射、细节在末端压缩后叠加；3 = 再叠加中频带（约 1.5r）；4 = 再叠加低频带（约 3r，两级可分离双边金字塔）。2/3/4 层共用同一个 base，色调映射与整体亮度不变，层数只决定叠加几层带通，所以加层只会更通透、不会整体变亮或变糊。仅 BT.2446a + LUT 路径生效，HDR 源接管（PQ / HLG）时整段跳过；旧分区模式固定 2 层</p>
+          <p class="setting-desc">1 = 单层（关闭）；2 = base/detail，低频走完整色调映射、细节在末端压缩后叠加；3 = 再叠一层细部（约 r/4 带宽）；4 = 再叠一层中细部（约 r/2 带宽）。3/4 层只做窄带加性细节，不替换色调映射的 base，因此加层是「更锐」而不是「换一个尺度重算」——宽幅光晕和虚影正是替换式写法带来的。2/3/4 层共用同一个 base，整体亮度不变。仅 BT.2446a + LUT 路径生效，HDR 源接管（PQ / HLG）时整段跳过；旧分区模式固定 2 层</p>
         </div>
         <div class="setting-item" id="dual-radius-item">
           <div class="setting-header">
@@ -307,9 +307,9 @@
         <div class="setting-item" id="dual-detail-item">
           <div class="setting-header">
             <label for="dual-detail">细节增益</label>
-            <span class="setting-value" id="dual-detail-value">1.40</span>
+            <span class="setting-value" id="dual-detail-value">1.15</span>
           </div>
-          <input type="range" id="dual-detail" value="1.4" data-range="dualDetail">
+          <input type="range" id="dual-detail" value="1.15" data-range="dualDetail">
           <p class="setting-desc">detail 层叠加倍数：1.0 = 与单层等价的局部对比，&gt;1 增强纹理与边缘；&lt;1 是柔化而不是中性。只在分层合成层数大于 1 时生效，HDR 源接管时不生效</p>
         </div>
 

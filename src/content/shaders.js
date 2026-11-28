@@ -202,13 +202,16 @@ let b0 = max(bc - e, 0.0);
 let b1 = min(bc + e, 1.0);
 let slope = (toneAt(b1) - toneAt(b0)) / max(b1 - b0, 1e-4);
 
-// 压缩区不许把 detail 一起压平 → 下限锁 1；非压缩区跟着 LUT 一起拉伸
-let gain = max(slope, 1.0) * uniforms.dualLayerDetail;
+// 压缩区不许把 detail 一起压平 → 下限锁 1；非压缩区跟着 LUT 一起拉伸。
+// 上限 1.6：暗部 lift 后 toneAt 斜率能到 2~3，不封顶的话暗部纹理会被
+// 放大成一层「浮雕」——那正是低对比区域看到的虚影。
+let gain = min(max(slope, 1.0), 1.6) * uniforms.dualLayerDetail;
 
 // detail 软限幅：强边缘 |d| 大，线性放大必出光晕；tanh 把过冲收敛。
-// extraDetail 是 3/4 层时的中频/低频带通残差；2 层时为 0，输出与旧版逐位一致。
+// 上限 0.08（原 0.12）：纹理细节 |d| 普遍 <0.05，不受影响；硬边过冲削掉三分之一，
+// 12px 半径上的宽幅亮/暗带因此不再肉眼可见。extraDetail 是 3/4 层加的窄带细节。
 let d = origLuma - bc + extraDetail;
-let dSoft = 0.12 * tanh(d / 0.12);
+let dSoft = 0.08 * tanh(d / 0.08);
 
 let cap = select(1.0, uniforms.highlightCeiling, uniforms.outputIsHDR > 0.5);
 // 正向 detail 只能吃剩余 headroom：add = room*d/(d+room) 恒 < room，永不越 cap；
@@ -665,7 +668,7 @@ return res;
 //   只有当半径恰好 12 时采样坐标才相同，调用方负责这个前提。
 fn baseFromRing12(s: array<vec3<f32>, 8>, centerColor: vec3<f32>) -> f32 {
 let e = uniforms.exposureMultiplier;
-let inv = 1.0 / (2.0 * 0.25 * 0.25);
+let inv = 1.0 / (2.0 * 0.20 * 0.20);
 let Lc = luminance(centerColor) * e;
 let L0 = luminance(s[0]) * e;
 let L1 = luminance(s[1]) * e;
@@ -829,9 +832,10 @@ let t = vec2<f32>(uniforms.sourceTexelWidth * r, uniforms.sourceTexelHeight * r)
 let c0 = textureSampleBaseClampToEdge(${tex}, ${samp}, uv).rgb;
 let Lc = luminance(c0) * e;
 
-// σr = 0.25（编码域）：亮度差 0.10 时权重 ~0.92，0.30 时 ~0.49，0.60 时 ~0.056。
-// 0.10 太窄，任何纹理 neighbor 都被拒掉，base 恒等于中心像素 → 分层合成没有意义。
-let inv = 1.0 / (2.0 * 0.25 * 0.25);
+// σr = 0.20（编码域）：亮度差 0.10 时权重 ~0.88，0.30 时 ~0.32，0.60 时 ~0.011。
+// 0.10 太窄（邻居全被拒，base 恒等于中心像素），0.25 又让跨边邻居渗进 base，
+// 两种极端都会让残差在 ±r 处留下「复制」——低对比区域看到的虚影。
+let inv = 1.0 / (2.0 * 0.20 * 0.20);
 
 let a0 = textureSampleBaseClampToEdge(${tex}, ${samp}, uv + vec2<f32>( t.x, 0.0)).rgb;
 let a1 = textureSampleBaseClampToEdge(${tex}, ${samp}, uv + vec2<f32>(-t.x, 0.0)).rgb;
@@ -882,18 +886,16 @@ acc += L7 * w7; wsum += w7;
 return acc / wsum;
 }
 
-// ★ 1.3.1：N 层合成。fineBase 是已算好的尺度 1 低频；新增层用更粗尺度的
-// 带通残差叠加，toneAt 仍按 fineBase 查表 —— 改层数不改变整体亮度。
-// 带通增益 1.2 / 0.8 由光栅实测标定（check-dual-output D 段）：锐度上升且不越界。
-fn cascadeExtraDetail(uv: vec2<f32>, fineBase: f32, layers: f32) -> f32 {
+// ★ 1.3.3：图片路径的 N 层同样只叠窄带细节。0.25r / 0.5r 的环半径对应
+//   视频侧 L1/L2，跨边邻居被 σ=0.20 的双边权重挡住，不会在 ±r 处留下重影。
+fn cascadeExtraDetail(uv: vec2<f32>, luma: f32, layers: f32) -> f32 {
 var extra = 0.0;
 if (layers > 2.5) {
-  // 与视频金字塔同尺度（1.5r / 3r）、同增益，避免同一设置在图片和视频上表现不一致
-  let mid = computeLocalBase(uv, 1.5);
-  extra += (fineBase - mid) * 1.0;
+  let mid = computeLocalBase(uv, 0.25);
+  extra += (luma - mid) * 0.55;
   if (layers > 3.5) {
-    let coarse = computeLocalBase(uv, 3.0);
-    extra += (mid - coarse) * 0.6;
+    let coarse = computeLocalBase(uv, 0.5);
+    extra += (mid - coarse) * 0.32;
   }
 }
 return extra;
@@ -941,8 +943,8 @@ fn fragmentMain(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   let uv = pos.xy * p.invTarget * p.uvScale + p.uvOffset;
   let s = p.step;
   let Lc = lum(${sampleExpr('uv')});
-  // σ=0.25（编码域）：与 computeLocalBase 同一口径，0.30 的亮度差仍保留 ~0.49 权重。
-  let inv = 1.0 / (2.0 * 0.25 * 0.25);
+  // σ=0.20（编码域）：与 computeLocalBase 同一口径。
+  let inv = 1.0 / (2.0 * 0.20 * 0.20);
   var acc = vec3<f32>(0.0);
   var wsum = 0.0;
 ${tap('', 6)}${tap(' + s', 4)}${tap(' - s', 4)}${tap(' + s * 2.0', 1)}${tap(' - s * 2.0', 1)}
@@ -968,15 +970,17 @@ const pyramidShaderTexture = makePyramidShader(
 // 层数只决定多叠几个带通频段 —— 这样选 2/3/4 层，整体对比与亮度口径一致，
 // 加层是「多一层层次」而不是「换一个尺度重算整幅画面」。
 const pyramidExtraFn = `
-fn pyramidExtraDetail(uv: vec2<f32>, fineBase: f32, layers: f32) -> f32 {
+fn pyramidExtraDetail(uv: vec2<f32>, luma: f32, layers: f32) -> f32 {
   var extra = 0.0;
   if (layers > 2.5) {
-    // L1 步长 1.5r、L2 步长 3r，与 base 的 1r 基本不重叠；带宽之间也留了间隔。
+    // L1 ≈ r/4、L2 ≈ r/2 的窄带，只做「加性细节」。
+    // 旧写法用更粗的 base 替换 fineBase，等价于换一个尺度重算整幅画面：
+    // 硬边两侧会各多出一条 ±(base-mid) 的带，增益稍大就是宽幅亮/暗重影。
     let mid = textureSampleLevel(pyramidL1, pyramidSampler, uv, 0.0).r * uniforms.exposureMultiplier;
-    extra += (fineBase - mid) * 1.0;
+    extra += (luma - mid) * 0.55;
     if (layers > 3.5) {
       let coarse = textureSampleLevel(pyramidL2, pyramidSampler, uv, 0.0).r * uniforms.exposureMultiplier;
-      extra += (mid - coarse) * 0.6;
+      extra += (mid - coarse) * 0.32;
     }
   }
   return extra;
@@ -1041,8 +1045,11 @@ if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   } else {
     dualBase = computeLocalBase(uv, 1.0);
   }
-  cascadeDetail = pyramidExtraDetail(uv, dualBase, uniforms.dualLayerCount);
-  origLuma = luminance(color * uniforms.exposureMultiplier);
+  // 1.3.3：detail 的「原亮度」必须和 base 同源（都取未 deband / 未 CAS 的 rawColor）。
+  // 用处理后的 color 会让 deband/CAS 的增量被 detail 层再加一遍，
+  // 边缘上等于叠了两层锐化 —— 这正是 2 层就能看到的虚影。
+  origLuma = luminance(rawColor * uniforms.exposureMultiplier);
+  cascadeDetail = pyramidExtraDetail(uv, origLuma, uniforms.dualLayerCount);
 }
 color = applyColorPipeline(color, position.xy, dualBase, dualBase);
 
@@ -1120,8 +1127,8 @@ var imgCascade = 0.0;
 var imgOrigLuma = 0.0;
 if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   imgBase = computeLocalBase(sampleUV, 1.0);
-  imgCascade = cascadeExtraDetail(sampleUV, imgBase, uniforms.dualLayerCount);
   imgOrigLuma = luminance(sampled.rgb * uniforms.exposureMultiplier);
+  imgCascade = cascadeExtraDetail(sampleUV, imgOrigLuma, uniforms.dualLayerCount);
 }
 var color = applyColorPipeline(sampled.rgb, position.xy, imgBase, imgBase);
 // P1-1：与视频共用同一末端（8bit 软膝 / HDR 高光上限 / detail / 线性编码 / 整体增益）

@@ -1307,17 +1307,23 @@ class VideoRenderer {
         this._copyBindGroup = null;   // 绑定的纹理视图变了，缓存必须失效
       }
       // 4 个 pass 各自一个 uniform；step 以源像素为单位换算成 UV。
-      // 1.3.2：中频/低频层要明显粗于 1r 的 base，否则 3/4 层与 2 层是同一尺度、
-      //   切换后看不出差别。L1 取 1.5r、L2 取 3r（两次一维级联后再放大 ~√2 倍）。
+      // 1.3.3：L1 ≈ r/4、L2 ≈ r/2 的窄带，只用来给 3/4 层补细部。
       const r = Math.max(1, Number(this.settings?.dualLayer?.radius) || 12);
       const srcW = this.videoTexture?.width || this.video?.videoWidth || w;
       const srcH = this.videoTexture?.height || this.video?.videoHeight || h;
       const uv = this._uvParams || { scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0 };
+      // 步长取 0.25r（r=12 → 3px）：5-tap 在 0.25r 间距下是稠密核，
+      // 细线不会在 ±1.5r / ±3r 处被「梳状采样」复制成重影。
+      // 旧实现的 L2 还用源像素步长去采样 L1（0.5x 尺寸），实际间隔翻倍到 6r。
+      const s1 = (0.25 * r) / srcW;
+      const s2 = (0.25 * r) / srcH;
+      // 只有第一个 pass 需要 object-fit / 补齐行的 UV 窗口；后续 pass 的输入
+      // 已经是裁好的层级，再乘一次等于整体平移 —— cover 下就是错位虚影。
       const bufs = [
-        [(1.5 * r) / srcW, 0, 1 / w1, 1 / h1, uv.scaleX, uv.scaleY, uv.offsetX, uv.offsetY],
-        [0, (1.5 * r) / srcH, 1 / w1, 1 / h1, uv.scaleX, uv.scaleY, uv.offsetX, uv.offsetY],
-        [(3 * r) / srcW, 0, 1 / w2, 1 / h2, uv.scaleX, uv.scaleY, uv.offsetX, uv.offsetY],
-        [0, (3 * r) / srcH, 1 / w2, 1 / h2, uv.scaleX, uv.scaleY, uv.offsetX, uv.offsetY],
+        [s1, 0, 1 / w1, 1 / h1, uv.scaleX, uv.scaleY, uv.offsetX, uv.offsetY],
+        [0, s2, 1 / w1, 1 / h1, 1, 1, 0, 0],
+        [s1, 0, 1 / w2, 1 / h2, 1, 1, 0, 0],
+        [0, s2, 1 / w2, 1 / h2, 1, 1, 0, 0],
       ];
       if (!this._pyramidUniforms) {
         this._pyramidUniforms = bufs.map(() => this.device.createBuffer({
@@ -1369,7 +1375,12 @@ class VideoRenderer {
       const uv = this._uvParams || { scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0 };
       for (let i = 0; i < uniform.length; i++) {
         const base = this._pyramidBaseData[i];
-        base[4] = uv.scaleX; base[5] = uv.scaleY; base[6] = uv.offsetX; base[7] = uv.offsetY;
+        // 只有源纹理那一级需要 UV 窗口；裁剪后的层级再套一次窗口会整体偏移
+        if (i === 0) {
+          base[4] = uv.scaleX; base[5] = uv.scaleY; base[6] = uv.offsetX; base[7] = uv.offsetY;
+        } else {
+          base[4] = 1; base[5] = 1; base[6] = 0; base[7] = 0;
+        }
         this.device.queue.writeBuffer(uniform[i], 0, new Float32Array(base));
       }
       const jobs = [

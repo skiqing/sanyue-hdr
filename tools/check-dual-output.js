@@ -434,10 +434,10 @@ window.__run = async function () {
       device.queue.writeTexture({ texture: bSrc }, bPix,
         { bytesPerRow: BW * 4, rowsPerImage: BH }, { width: BW, height: BH });
       const steps = [
-        [1.5 * r / BW, 0, 1 / bW1, 1 / bH1, 1, 1, 0, 0],
-        [0, 1.5 * r / BH, 1 / bW1, 1 / bH1, 1, 1, 0, 0],
-        [3 * r / BW, 0, 1 / bW2, 1 / bH2, 1, 1, 0, 0],
-        [0, 3 * r / BH, 1 / bW2, 1 / bH2, 1, 1, 0, 0],
+        [0.25 * r / BW, 0, 1 / bW1, 1 / bH1, 1, 1, 0, 0],
+        [0, 0.25 * r / BH, 1 / bW1, 1 / bH1, 1, 1, 0, 0],
+        [0.25 * r / BW, 0, 1 / bW2, 1 / bH2, 1, 1, 0, 0],
+        [0, 0.25 * r / BH, 1 / bW2, 1 / bH2, 1, 1, 0, 0],
       ];
       steps.forEach((b, i) => device.queue.writeBuffer(pU[i], 0, new Float32Array(b)));
       const jobs = [
@@ -531,15 +531,79 @@ window.__run = async function () {
       log.push('        逐像素最大差 1→2=' + md12.toExponential(2) +
         ' 2→3=' + md23.toExponential(2) + ' 3→4=' + md34.toExponential(2));
     }
+    // F. 硬边过冲 / 细线重影：分层合成最容易翻车的两类伪影。
+    //    - 硬边：亮侧不应高过平台，暗侧不应低于平台（超过 2% 就是肉眼可见的亮/暗边）
+    //    - 细线：离线条 2r 以外不应出现任何起伏（那是 base 核「梳状采样」的复制，即虚影）
+    let ghostOk = true;
+    {
+      const vals = [];
+      for (let y = 0; y < BH; y++) {
+        for (let x = 0; x < BW; x++) {
+          vals.push(x < BW / 2 ? 64 : 191);
+        }
+      }
+      await buildBigPyramid(vals, BR);
+      const rowOff = Math.floor(BH / 2) * BW;
+      const inL = (x) => (x < BW / 2 ? 64 : 191) / 255;
+      for (const n of [2, 3, 4]) {
+        const o = await renderBig(n);
+        // 平台取远离边缘 24px 处的值，避免把残留的缓变误判成过冲
+        const darkPlateau = o[rowOff + (BW / 2 - 24)] - inL(BW / 2 - 24);
+        const brightPlateau = o[rowOff + (BW / 2 + 24)] - inL(BW / 2 + 24);
+        let over = 0, under = 0;
+        const cells = [];
+        for (let x = BW / 2 - 20; x <= BW / 2 + 20; x++) {
+          const d = o[rowOff + x] - inL(x);
+          const far = Math.abs(x - BW / 2);
+          if (far < 3) continue;
+          if (x > BW / 2) over = Math.max(over, d - brightPlateau);
+          else under = Math.min(under, d - darkPlateau);
+          if ((x - BW / 2) % 4 === 0) cells.push(d.toFixed(3));
+        }
+        const bad = over > 0.02 || under < -0.02;
+        if (bad) ghostOk = false;
+        log.push('  [边] ' + n + ' 层 过冲=' + over.toFixed(4) + ' 下冲=' + under.toFixed(4) +
+          (bad ? ' (FAIL)' : '') + '  Δ: ' + cells.join(' '));
+      }
+    }
+    {
+      const vals = [];
+      for (let y = 0; y < BH; y++) {
+        for (let x = 0; x < BW; x++) {
+          vals.push(Math.abs(x - BW / 2) <= 1 ? 230 : 90);
+        }
+      }
+      await buildBigPyramid(vals, BR);
+      const rowOff = Math.floor(BH / 2) * BW;
+      const inL = (x) => (Math.abs(x - BW / 2) <= 1 ? 230 : 90) / 255;
+      for (const n of [2, 3, 4]) {
+        const o = await renderBig(n);
+        let side = 0;
+        const cells = [];
+        for (let x = BW / 2 - 28; x <= BW / 2 + 28; x++) {
+          const d = o[rowOff + x] - inL(x);
+          if (Math.abs(x - BW / 2) >= 3 * BR) side = Math.max(side, Math.abs(d));
+          if ((x - BW / 2) % 4 === 0) cells.push(d.toFixed(3));
+        }
+        const bad = side > 0.012;
+        if (bad) ghostOk = false;
+        log.push('  [线] ' + n + ' 层 远场起伏=' + side.toFixed(4) +
+          (bad ? ' (FAIL)' : '') + '  Δ: ' + cells.join(' '));
+      }
+    }
+    log.push(ghostOk ? '无宽幅重影（PASS）' : '检出宽幅重影（FAIL）');
+
     const midBand = bandStats.find((b) => b.period === 32);
     const lowBand = bandStats.find((b) => b.period === 96);
-    const scaleOk = midBand.md12 > 0.01 && midBand.md23 > 0.01 &&
-                    midBand.a3 > midBand.a2 * 1.05 && lowBand.a4 > lowBand.a2 * 1.05;
+    const fine = bandStats.find((b) => b.period === 8);
+    // 3/4 层加的是窄带细节：8px 振幅必须递增，30px 级结构只做微调（不再靠宽频带硬拉）
+    const scaleOk = midBand.md12 > 0.01 && midBand.md23 > 0.008 && midBand.md34 > 0.006 &&
+                    fine.a3 > fine.a2 * 1.02 && fine.a4 > fine.a3 * 1.002;
     log.push(scaleOk ? '真实尺度层间差异可感知（PASS）' : '真实尺度层间差异过小（FAIL）');
     bSrc.destroy(); bOut.destroy(); bL1.destroy(); bL2.destroy();
     bT1.destroy(); bT2.destroy(); bBuf.destroy();
 
-    const ok = maxDiff <= 0.003 && whiteOn >= 0.985 && detailOk && fusedOk && layerOk && scaleOk;
+    const ok = maxDiff <= 0.003 && whiteOn >= 0.985 && detailOk && fusedOk && layerOk && scaleOk && ghostOk;
     log.push(ok ? '亮度一致（PASS）' : '亮度不一致（FAIL）');
     return log.join('\\n');
   } catch (e) {

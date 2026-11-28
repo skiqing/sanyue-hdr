@@ -4916,7 +4916,19 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
 
   const shader = read('src/content/shaders.js');
   assert.match(shader, /fn cascadeExtraDetail\(/);
-  assert.match(shader, /pyramidExtraDetail\(uv, dualBase, uniforms\.dualLayerCount\)/);
+  assert.match(shader, /pyramidExtraDetail\(uv, origLuma, uniforms\.dualLayerCount\)/);
+  // 3/4 层只叠窄带细节（L1≈r/4、L2≈r/2），不再用更粗的 base 替换 fineBase ——
+  // 替换式写法在硬边处就是宽幅亮/暗重影。
+  assert.match(shader, /extra \+= \(luma - mid\) \* 0\.55;/);
+  assert.match(shader, /extra \+= \(mid - coarse\) \* 0\.32;/);
+  // 虚影防护：detail 的原亮度取未 deband/CAS 的 rawColor，过冲上限 0.08，暗部斜率封顶 1.6
+  assert.match(shader, /origLuma = luminance\(rawColor \* uniforms\.exposureMultiplier\)/);
+  assert.match(shader, /let dSoft = 0\.08 \* tanh\(d \/ 0\.08\)/);
+  assert.match(shader, /min\(max\(slope, 1\.0\), 1\.6\)/);
+  // 金字塔步长必须是稠密核（0.25r），L2 的步长也不能拿源像素当 L1 纹理像素用
+  const rnd = read('src/content/renderers.js');
+  assert.match(rnd, /const s1 = \(0\.25 \* r\) \/ srcW;/);
+  assert.match(rnd, /\[0, s2, 1 \/ w1, 1 \/ h1, 1, 1, 0, 0\]/);
   // 3/4 层走 H/V 可分离 5-tap + 两级 mip 金字塔，不再在 2r/4r 上做 9-tap 双边
   assert.match(shader, /const makePyramidShader = \(sourceDecl, sampleExpr\)/);
   assert.match(shader, /textureSampleBaseClampToEdge\(srcTex, pSampler/);
