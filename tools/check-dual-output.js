@@ -86,6 +86,10 @@ window.__run = async function () {
       { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
       { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      // 1.3.1：视频 shader 的 L1/L2 金字塔槽位；本工具用 srcTex 作 dummy
+      { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
     ] });
     const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
 
@@ -155,6 +159,9 @@ window.__run = async function () {
       { binding: 2, resource: { buffer: ub } },
       { binding: 3, resource: lutTex.createView() },
       { binding: 4, resource: sampler },
+      { binding: 5, resource: srcTex.createView() },
+      { binding: 6, resource: srcTex.createView() },
+      { binding: 7, resource: sampler },
     ] });
 
     const outTex = device.createTexture({

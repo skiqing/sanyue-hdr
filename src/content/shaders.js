@@ -897,6 +897,67 @@ return extra;
 }
 `;
 
+// ★ 1.3.1：金字塔预处理着色器。H/V 两次 5-tap 可分离高斯，分辨率逐级减半，
+//   代替原先在 3/4 层里对源纹理做 2r / 4r 的 9-tap 双边采样（18~27 taps → 10 taps + 2 次纹理读）。
+//   PUniforms: step = 源纹理 UV 步长；invTarget = 目标尺寸倒数。
+const makePyramidShader = (sourceDecl, sampleExpr) => `
+struct PUniforms {
+  step: vec2<f32>,
+  invTarget: vec2<f32>,
+}
+@group(0) @binding(0) ${sourceDecl}
+@group(0) @binding(1) var pSampler: sampler;
+@group(0) @binding(2) var<uniform> p: PUniforms;
+
+@vertex
+fn vertexMain(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+  var pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  return vec4<f32>(pts[i], 0.0, 1.0);
+}
+
+fn lum(c: vec3<f32>) -> f32 {
+  return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+@fragment
+fn fragmentMain(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  let uv = pos.xy * p.invTarget;
+  let s = p.step;
+  // 5-tap 高斯：1 4 6 4 1 / 16。两次一维 pass 等价于 5×5  separable blur（25 taps）。
+  var acc = ${sampleExpr('uv')} * 6.0;
+  acc += ${sampleExpr('uv + s')} * 4.0;
+  acc += ${sampleExpr('uv - s')} * 4.0;
+  acc += ${sampleExpr('uv + s * 2.0')} * 1.0;
+  acc += ${sampleExpr('uv - s * 2.0')} * 1.0;
+  return vec4<f32>(lum(acc / 16.0), 0.0, 0.0, 1.0);
+}
+`;
+
+const pyramidShaderExternal = makePyramidShader(
+  'var srcTex: texture_external;',
+  (uv) => `textureSampleBaseClampToEdge(srcTex, pSampler, ${uv}).rgb`
+);
+const pyramidShaderTexture = makePyramidShader(
+  'var srcTex: texture_2d<f32>;',
+  (uv) => `textureSampleLevel(srcTex, pSampler, ${uv}, 0.0).rgb`
+);
+
+// 视频侧从金字塔取中频/低频；2 层时 mid/coarse 分支不执行，输出与旧实现逐位一致。
+const pyramidExtraFn = `
+fn pyramidExtraDetail(uv: vec2<f32>, fineBase: f32, layers: f32) -> f32 {
+  var extra = 0.0;
+  if (layers > 2.5) {
+    let mid = textureSampleLevel(pyramidL1, pyramidSampler, uv, 0.0).r * uniforms.exposureMultiplier;
+    extra += (fineBase - mid) * 0.5;
+    if (layers > 3.5) {
+      let coarse = textureSampleLevel(pyramidL2, pyramidSampler, uv, 0.0).r * uniforms.exposureMultiplier;
+      extra += (mid - coarse) * 0.25;
+    }
+  }
+  return extra;
+}
+`;
+
 // ★ 视频着色器：新增色度 deband + CAS 锐化
 // P3-1：video / copy 两条路径的 fragmentMain 完全相同（只有 binding 0 类型不同），
 // 收敛为一份模板，避免改管线顺序时必须改两处。
@@ -954,7 +1015,7 @@ if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   } else {
     dualBase = computeLocalBase(uv, 1.0);
   }
-  cascadeDetail = cascadeExtraDetail(uv, dualBase, uniforms.dualLayerCount);
+  cascadeDetail = pyramidExtraDetail(uv, dualBase, uniforms.dualLayerCount);
   origLuma = luminance(color * uniforms.exposureMultiplier);
 }
 color = applyColorPipeline(color, position.xy, dualBase);
@@ -973,11 +1034,15 @@ ${uniformsDecl}
 @group(0) @binding(2) var<uniform> uniforms: Uniforms;
 @group(0) @binding(3) var toneLutTexture: texture_2d<f32>;
 @group(0) @binding(4) var toneLutSampler: sampler;
+@group(0) @binding(5) var pyramidL1: texture_2d<f32>;
+@group(0) @binding(6) var pyramidL2: texture_2d<f32>;
+@group(0) @binding(7) var pyramidSampler: sampler;
 ${vertexShader}
 ${commonFunctions}
 
 ${videoQualityFunctions}
 ${makeLocalBaseFn('videoTexture', 'videoSampler')}
+${pyramidExtraFn}
 ${videoFragment}`;
 
 // ★ copy 路径专用 shader（用于 NijiLucid canvas 接力）
@@ -988,11 +1053,15 @@ ${uniformsDecl}
 @group(0) @binding(2) var<uniform> uniforms: Uniforms;
 @group(0) @binding(3) var toneLutTexture: texture_2d<f32>;
 @group(0) @binding(4) var toneLutSampler: sampler;
+@group(0) @binding(5) var pyramidL1: texture_2d<f32>;
+@group(0) @binding(6) var pyramidL2: texture_2d<f32>;
+@group(0) @binding(7) var pyramidSampler: sampler;
 ${vertexShader}
 ${commonFunctions}
 
 ${videoQualityFunctions}
 ${makeLocalBaseFn('videoTexture', 'videoSampler')}
+${pyramidExtraFn}
 ${videoFragment}`;
 
 const imageShaderCode = `

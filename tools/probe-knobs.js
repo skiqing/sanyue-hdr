@@ -86,6 +86,9 @@ window.__run = async function () {
       { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
       { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
     ] });
     const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
 
@@ -133,6 +136,9 @@ window.__run = async function () {
       { binding: 2, resource: { buffer: ub } },
       { binding: 3, resource: lutTex.createView() },
       { binding: 4, resource: sampler },
+      { binding: 5, resource: srcTex.createView() },
+      { binding: 6, resource: srcTex.createView() },
+      { binding: 7, resource: sampler },
     ] });
 
     const outTex = device.createTexture({

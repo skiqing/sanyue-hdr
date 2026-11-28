@@ -490,7 +490,7 @@ test('P3-3：死代码已清理', () => {
 });
 
 test('P3-1 / P3-2：fragment 与 uniform/LUT 单一来源', () => {
-  assert.equal((content.match(/fn fragmentMain\(/g) || []).length, 2, 'videoFragment + image');
+  assert.equal((content.match(/fn fragmentMain\(/g) || []).length, 3, 'videoFragment + image + 金字塔 pass');
   assert.equal((content.match(/\$\{videoFragment\}/g) || []).length, 2);
   const fields = content.match(/const UNIFORM_FIELDS = \[([\s\S]*?)\];/)[1];
   assert.equal((fields.match(/'/g) || []).length / 2, 48);
@@ -663,7 +663,7 @@ test('P4-1：编译未完成时 manager 不建渲染器，就绪后重扫', () =
 });
 
 test('P4-1 行为：shared 只编译首选路径，另一条按需补建', async () => {
-  const a = content.indexOf('class SharedVideoResources {');
+  const a = content.indexOf('function pyramidLayoutEntries()');
   const b = content.indexOf('// ============ 共享图片资源 ============');
   assert.ok(a > 0 && b > a);
   const block = content.slice(a, b);
@@ -675,6 +675,7 @@ test('P4-1 行为：shared 只编译首选路径，另一条按需补建', async
     WeakSet,
     LUT_SIZE: 256,
     GPUShaderStage: { FRAGMENT: 1 },
+    GPUTextureUsage: { TEXTURE_BINDING: 1, RENDER_ATTACHMENT: 2 },
     videoShaderCode: '',
     videoShaderCodeCopy: '',
     HDR_DISPLAY_AVAILABLE: false,
@@ -4912,8 +4913,14 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
 
   const shader = read('src/content/shaders.js');
   assert.match(shader, /fn cascadeExtraDetail\(/);
-  assert.match(shader, /cascadeExtraDetail\(uv, dualBase, uniforms\.dualLayerCount\)/);
+  assert.match(shader, /pyramidExtraDetail\(uv, dualBase, uniforms\.dualLayerCount\)/);
+  // 3/4 层走 H/V 可分离 5-tap + 两级 mip 金字塔，不再在 2r/4r 上做 9-tap 双边
+  assert.match(shader, /const makePyramidShader = \(sourceDecl, sampleExpr\)/);
+  assert.match(shader, /textureSampleBaseClampToEdge\(srcTex, pSampler/);
+  assert.match(shader, /@group\(0\) @binding\(5\) var pyramidL1/);
   assert.match(shader, /applyOutputStage\(color, imgBase, imgOrigLuma, imgCascade\)/);
+  const sharedRes = read('src/content/shared-resources.js');
+  assert.match(sharedRes, /getPyramidPipeline\(kind\)/);
   const html = read('src/popup/popup.html');
   assert.equal((html.match(/id="dual-layer-count"/g) || []).length, 1);
 });

@@ -64,7 +64,8 @@ function extractShaders() {
   vm.createContext(ctx);
   vm.runInContext(
     src.slice(start, end) +
-      '\nthis.__out = { video: videoShaderCode, copy: videoShaderCodeCopy, image: imageShaderCode };',
+      '\nthis.__out = { video: videoShaderCode, copy: videoShaderCodeCopy, image: imageShaderCode,' +
+      ' pyramidExt: pyramidShaderExternal, pyramidTex: pyramidShaderTexture };',
     ctx
   );
   return ctx.__out;
@@ -99,7 +100,7 @@ window.__run = async function () {
     for (const m of warns.slice(0, 4)) out.push('  [W] 行' + m.lineNum + ':' + m.linePos + '  ' + m.message);
     if (errs.length) continue;
 
-    const isExternal = name === 'video';
+    const isExternal = name === 'video' || name === 'pyramidExt';
     for (const format of ['rgba16float', 'bgra8unorm', 'rgba8unorm']) {
       try {
         device.pushErrorScope('validation');
@@ -110,6 +111,12 @@ window.__run = async function () {
         entries.push({ binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } });
         entries.push({ binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } });
         entries.push({ binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } });
+        // 1.3.1：金字塔 L1/L2 + sampler
+        if (name !== 'image') {
+          entries.push({ binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } });
+          entries.push({ binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } });
+          entries.push({ binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } });
+        }
         const bgl = device.createBindGroupLayout({ entries });
         device.createRenderPipeline({
           layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),

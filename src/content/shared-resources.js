@@ -1,6 +1,24 @@
 'use strict';
 // HDR Vision — shared-resources.js（从 content-script.js 拆出，Phase 3 / P3-4）
 
+// 1.3.1：金字塔 L1/L2 + 采样器在所有布局里占同一组槽位。
+// 图片 shader 不读它们，但仍需提供绑定（布局比 shader 多用几个 entry 是合法的）。
+function pyramidLayoutEntries() {
+  return [
+    { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+    { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+    { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
+  ];
+}
+
+function createDummyPyramidTexture(device) {
+  return device.createTexture({
+    size: [1, 1, 1],
+    format: 'rgba16float',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+  });
+}
+
 class SharedVideoResources {
   // preferredPath：按当前取帧方式只预编译真正会用到的管线（'external' | 'copy'）。
   // 另一条路径首次被请求时才补建（NijiLucid / 设置切换才会走到）。
@@ -18,6 +36,11 @@ class SharedVideoResources {
       magFilter: 'linear',
       minFilter: 'linear',
     });
+    // 金字塔：3/4 层才用；2 层及探针绑定 dummy，避免为每条管线开两套布局。
+    this.pyramidSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+    this.pyramidDummy = createDummyPyramidTexture(device);
+    this._pyramidPipelines = {};
+    this._pyramidLayouts = {};
     this.toneLut = new ToneLutManager(device, LUT_SIZE);
 
     // ★ external 路径：binding 0 = externalTexture
@@ -28,6 +51,7 @@ class SharedVideoResources {
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
+        ...pyramidLayoutEntries(),
       ],
     });
     this.pipelineLayoutExternal = device.createPipelineLayout({
@@ -42,6 +66,7 @@ class SharedVideoResources {
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
+        ...pyramidLayoutEntries(),
       ],
     });
     this.pipelineLayoutCopy = device.createPipelineLayout({
@@ -161,6 +186,55 @@ class SharedVideoResources {
       this._built[path] = false;
       console.warn('[HDR Vision] ' + label + ' 管线补建异常:', e && e.message ? e.message : e);
     }
+  }
+
+  // 1.3.1：金字塔 H/V pass。kind = 'external'（首级直接从外部纹理采样）或 'texture'。
+  getPyramidPipeline(kind) {
+    if (this._pyramidPipelines[kind] !== undefined) {
+      const p = this._pyramidPipelines[kind];
+      return (p && !invalidPipelines.has(p)) ? p : null;
+    }
+    try {
+      const isExt = kind === 'external';
+      const bgl = this.device.createBindGroupLayout({
+        entries: [
+          { binding: 0, visibility: GPUShaderStage.FRAGMENT,
+            ...(isExt ? { externalTexture: {} } : { texture: { sampleType: 'float' } }) },
+          { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
+          { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        ],
+      });
+      const layout = this.device.createPipelineLayout({ bindGroupLayouts: [bgl] });
+      const module = this.device.createShaderModule({
+        code: isExt ? pyramidShaderExternal : pyramidShaderTexture,
+      });
+      reportShaderErrors(module, 'pyramid/' + kind);
+      this._pyramidLayouts[kind] = bgl;
+      this._pyramidPipelines[kind] = createPipelineChecked(this.device, {
+        layout,
+        vertex: { module, entryPoint: 'vertexMain' },
+        fragment: { module, entryPoint: 'fragmentMain', targets: [{ format: 'rgba16float' }] },
+        primitive: { topology: 'triangle-list' },
+      }, 'pyramid/' + kind);
+    } catch (e) {
+      this._pyramidPipelines[kind] = null;
+      console.warn('[HDR Vision] 金字塔管线创建失败:', e && e.message ? e.message : e);
+    }
+    return this._pyramidPipelines[kind];
+  }
+
+  getPyramidLayout(kind) {
+    if (!this._pyramidLayouts[kind]) this.getPyramidPipeline(kind);
+    return this._pyramidLayouts[kind] || null;
+  }
+
+  pyramidDummyEntries() {
+    const view = this.pyramidDummy.createView();
+    return [
+      { binding: 5, resource: view },
+      { binding: 6, resource: view },
+      { binding: 7, resource: this.pyramidSampler },
+    ];
   }
 
   // ★ 校准探测：输出到离屏 rgba16float（与显示画布无关，始终可用）
@@ -290,6 +364,8 @@ class SharedImageResources {
       magFilter: 'linear',
       minFilter: 'linear',
     });
+    this.pyramidDummy = createDummyPyramidTexture(device);
+    this.pyramidSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
     this.toneLut = new ToneLutManager(device, LUT_SIZE);
     this.bindGroupLayout = device.createBindGroupLayout({
       entries: [
@@ -298,6 +374,7 @@ class SharedImageResources {
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
+        ...pyramidLayoutEntries(),
       ],
     });
     this.pipelineLayout = device.createPipelineLayout({
