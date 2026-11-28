@@ -137,7 +137,7 @@
    },
    "peakBrightnessDesc": {
       "description": "Peak brightness description",
-      "message": "相对于 SDR 白的最大亮度倍数（自定义幂函数模式）"
+      "message": "自定义幂函数模式下的亮度上限倍数。推荐 10.00；只有幂函数模式读取，BT.2446a 改用「目标白点 / 目标中调」"
    },
    "brightnessThreshold": {
       "description": "Brightness threshold label",
@@ -161,7 +161,7 @@
    },
    "debandEnabledDesc": {
       "description": "Deband description",
-      "message": "自适应抹平渐变区域的大范围色带，保护纹理细节"
+      "message": "推荐开启。自适应抹平渐变区域的大范围色带，保护纹理细节"
    },
    "debandStrength": {
       "description": "Deband strength label",
@@ -281,7 +281,7 @@
    },
    "systemSdrDesc": {
       "description": "系统 SDR 亮度控件说明",
-      "message": "对应 Windows「设置 → 系统 → 显示 → HDR → SDR 内容亮度」。拖滑块只改参考白；点上方「保存设置」后写盘，并按物理余量校准高光上限"
+      "message": "推荐 35%（与预设校准一致）：Windows「设置 → 系统 → 显示 → HDR → SDR 内容亮度」也调到 35%，两边保持一致；若 Windows 已是 50%，这里填 50%，参考白按 280 nits 计算。拖滑块只改参考白；点上方「保存设置」后写盘，并按物理余量校准高光上限"
    },
    "calibrationNever": {
       "description": "System SDR brightness sync (1.2.26)",
@@ -321,7 +321,7 @@
    },
    "applyRecommendedDesc": {
       "description": "Global recommendation (1.2.31)",
-      "message": "先确认显示器峰值与系统 SDR 亮度，再一键配置映射方案、预设、HDR 接管、双层与去色带；只有这两项物理事实会参与精细调整"
+      "message": "先确认显示器峰值与系统 SDR 亮度，再一键配置映射方案、预设、HDR 接管、分层合成（2 层）与去色带；只有这两项物理事实会参与精细调整"
    },
    "applyRecommendedDone": {
       "description": "Global recommendation (1.2.32)",

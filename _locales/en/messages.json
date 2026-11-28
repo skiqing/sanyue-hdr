@@ -137,7 +137,7 @@
    },
    "peakBrightnessDesc": {
       "description": "Peak brightness description",
-      "message": "Maximum brightness relative to SDR white"
+      "message": "Maximum brightness in custom power-curve mode. Recommended 10.00; only power-curve mode reads it (BT.2446a uses Target white / Target mid)"
    },
    "brightnessThreshold": {
       "description": "Brightness threshold label",
@@ -161,7 +161,7 @@
    },
    "debandEnabledDesc": {
       "description": "Deband description",
-      "message": "Smooths wide color bands while preserving texture detail"
+      "message": "Recommended on. Smooths wide color bands while preserving texture detail"
    },
    "debandStrength": {
       "description": "Deband strength label",
@@ -281,7 +281,7 @@
    },
    "systemSdrDesc": {
       "description": "System SDR brightness control hint",
-      "message": "Matches Windows Settings → System → Display → HDR → SDR content brightness. Dragging only changes reference white; press Save above to write it and recalibrate the highlight ceiling from the physical headroom"
+      "message": "Recommended 35% (matches preset calibration): set the same slider in Windows Settings → System → Display → HDR → SDR content brightness to 35% so both sides agree. If Windows is already at 50%, enter 50% here and reference white is computed at 280 nits. Dragging only changes reference white; press Save above to write it and recalibrate the highlight ceiling from the physical headroom"
    },
    "calibrationNever": {
       "description": "System SDR brightness sync (1.2.26)",
@@ -321,7 +321,7 @@
    },
    "applyRecommendedDesc": {
       "description": "Global recommendation (1.2.31)",
-      "message": "Confirm display peak and system SDR brightness first, then configure mapping, preset, HDR takeover, dual-layer and debanding in one click. Only these two physical facts tune the result"
+      "message": "Confirm display peak and system SDR brightness first, then configure mapping, preset, HDR takeover, layered detail (2 layers) and debanding in one click. Only these two physical facts tune the result"
    },
    "applyRecommendedDone": {
       "description": "Global recommendation (1.2.32)",
