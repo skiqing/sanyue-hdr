@@ -4928,3 +4928,27 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
   const html = read('src/popup/popup.html');
   assert.equal((html.match(/id="dual-layer-count"/g) || []).length, 1);
 });
+
+test('回归：高级设置保存条吸顶，裁切框输入立即置脏', () => {
+  const src = read('src/popup/popup.js');
+  const inputStart = src.indexOf("el.cropTopPx.addEventListener('input'");
+  const changeStart = src.indexOf("el.cropTopPx.addEventListener('change'", inputStart);
+  const keyStart = src.indexOf("el.cropTopPx.addEventListener('keydown'", changeStart);
+  assert.ok(inputStart > 0 && changeStart > inputStart && keyStart > changeStart,
+    '裁切框必须有 input / change / keydown 三个监听');
+
+  const inputBlock = src.slice(inputStart, changeStart);
+  assert.match(inputBlock, /markDirty\(\)/, 'input 必须置脏，否则按钮停在 disabled 会吞掉点击');
+  assert.doesNotMatch(inputBlock, /\bsave\(\)/, 'input 不直接写盘');
+
+  const changeBlock = src.slice(changeStart, keyStart);
+  assert.match(changeBlock, /clampByRange\('cropTopPx'/);
+  assert.match(changeBlock, /\bsave\(\)/);
+
+  const css = read('src/popup/popup.css');
+  const barStart = css.indexOf('.advanced-save-bar {');
+  const barBlock = css.slice(barStart, css.indexOf('}', barStart));
+  assert.match(barBlock, /position:\s*sticky/, '保存条必须吸顶');
+  assert.match(barBlock, /z-index:\s*\d+/);
+  assert.match(barBlock, /background:\s*var\(--bg-elevated\)/, '吸顶背景必须不透明');
+});

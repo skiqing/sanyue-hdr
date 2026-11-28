@@ -1455,12 +1455,26 @@
       });
     }
 
+    // input 只置脏：保存按钮立刻可点，关窗兜底也能写盘；否则输入后直接去点保存，
+    // change 还没触发（输入框未失焦），按钮仍是 disabled，点击会被吞掉。
+    el.cropTopPx.addEventListener('input', () => {
+      const v = parseInt(el.cropTopPx.value, 10);
+      if (isNaN(v)) return;                 // 清空/输入中途不落脏值
+      settings.cropTopPx = Math.round(clampByRange('cropTopPx', v, 0));
+      markDirty();
+    });
     el.cropTopPx.addEventListener('change', () => {
       const v = parseInt(el.cropTopPx.value, 10);
       settings.cropTopPx = isNaN(v) ? 0 : Math.round(clampByRange('cropTopPx', v, 0));
       el.cropTopPx.value = settings.cropTopPx;
       render();
       save();
+    });
+    el.cropTopPx.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        el.cropTopPx.blur();                 // 走 change：夹紧 + 写盘
+      }
     });
 
     el.resetBtn.addEventListener('click', () => {

@@ -494,7 +494,12 @@ body::-webkit-scrollbar-thumb {
   gap: var(--sp-2);
   padding: var(--sp-2);
   margin-bottom: var(--sp-3);
-  background: var(--bg-card);
+  /* 高级面板很长，滚到底部改参数时保存入口不能跟着滚出视口。
+     背景必须不透明，否则内容会从按钮后面透出来。 */
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  background: var(--bg-elevated);
   border: 1px solid var(--border);
   border-radius: var(--r);
 }
