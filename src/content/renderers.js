@@ -384,6 +384,28 @@ class VideoRenderer {
     };
   }
 
+  // ★ 1.2.62：external 纹理里的解码补齐行。
+  //   1080p 的 coded 高度是 1088（16 对齐），Chrome 的 importExternalTexture 会把
+  //   多出来的行一起给出来，而这些行在 YUV 里是「chroma 被清零」→ 纯绿。
+  //   drawImage 与 new VideoFrame() 都只暴露 visibleRect，所以 _detectTopGreenBand
+  //   和 probe.padded 全看不见它：B 站 1080p 实测正是「绿边检测：未检出」，画面上沿
+  //   却有一条 8 行纯绿。
+  //   唯一不依赖 Chrome 内部实现的办法是按编码对齐推算：texH = align16(可见高)。
+  //   多出的行落在哪一侧 API 不会说，按实测（绿边出现在上沿）算在顶部；
+  //   probe 可信时以它的 visibleRect 为准 —— 那是真实答案。
+  _externalPad() {
+    const h = this.video?.videoHeight || this._srcH || 0;
+    if (!this.useExternalTexture || !h) return { texH: 0, top: 0, bottom: 0 };
+    const probe = this.probe || {};
+    const probeH = probe.visibleHeight || 0;
+    if (probe.padded && probe.codedHeight > h && Math.abs(probeH - h) <= 1) {
+      const top = Math.max(0, Math.min(probe.visibleTop || 0, probe.codedHeight - h));
+      return { texH: probe.codedHeight, top, bottom: probe.codedHeight - h - top };
+    }
+    const texH = Math.ceil(h / 16) * 16;
+    return { texH, top: texH - h, bottom: 0 };
+  }
+
   _updateCanvasSize() {
     const video = this.video;
     if (!this.canvas || !this.container) return;
@@ -451,6 +473,17 @@ class VideoRenderer {
     const left = videoRect.left + borderX - containerRect.left + offsetX;
     const top = videoRect.top + borderY - containerRect.top + offsetY;
 
+    // ★ 1.2.62：只采可见区。external 纹理含 coded 补齐行时，把 uv 的纵向范围
+    //   收进 visibleRect，绿边从源头消失 —— 不换取帧路径、不读回、不改画质。
+    const pad = this._externalPad();
+    if (pad.texH > 0 && (pad.top > 0 || pad.bottom > 0)) {
+      const visH = Math.max(1, pad.texH - pad.top - pad.bottom);
+      uvScaleY *= visH / pad.texH;
+      uvOffsetY += pad.top / pad.texH;
+    }
+    this._extPad = pad;
+
+    const prevUV = this._uvParams;
     this._uvParams = { scaleX: uvScaleX, scaleY: uvScaleY, offsetX: uvOffsetX, offsetY: uvOffsetY };
 
     this.canvas.style.left = `${left.toFixed(2)}px`;
@@ -475,6 +508,15 @@ class VideoRenderer {
       this._updateUniformBuffer(true);
       // ★ 1.2.51：画布尺寸现在随窗口/播放器大小变化（以前只在源尺寸变化时变）。
       //   暂停时 rVFC 不再回调，重建交换链后没人绘制 → 一块黑矩形。这里补一帧。
+      this._requestRepaint();
+    }
+
+    // uv 变了但画布尺寸没变时 uniforms 不会自己更新 —— 绿边裁切正好属于这种
+    // （源尺寸不变、路径不变，只是补上了补齐行）。
+    if (this.pipeline && prevUV &&
+        (prevUV.scaleX !== uvScaleX || prevUV.scaleY !== uvScaleY ||
+         prevUV.offsetX !== uvOffsetX || prevUV.offsetY !== uvOffsetY)) {
+      this._updateUniformBuffer(true);
       this._requestRepaint();
     }
   }
@@ -1073,6 +1115,11 @@ class VideoRenderer {
     // ★ 1.2.58：零回调时唯一还能说话的三个数（解码累计、就绪、播放位置）
     //   诊断本身永远不能抛：这里找不到方法就当作「浏览器不提供」，退化成 0。
     const live = typeof this._readLiveQuality === 'function' ? this._readLiveQuality() : null;
+    // ★ 1.2.62：补齐行是 external 独有的问题，probe 看不见（它只报 visibleRect），
+    //   这里报「实际采样范围被收掉了多少行」，这样绿边有没有被处理掉可自证。
+    const pad = typeof this._externalPad === 'function'
+      ? this._externalPad()
+      : { texH: 0, top: 0, bottom: 0 };
     const configured = this.settings?.capturePath || 'auto';
     let path = 'external';
     let reason = 'zero-copy';
@@ -1092,6 +1139,10 @@ class VideoRenderer {
       padded: !!probe.padded,
       coded: probe.codedWidth ? probe.codedWidth + 'x' + probe.codedHeight : '',
       visible: probe.visibleWidth ? probe.visibleWidth + 'x' + probe.visibleHeight : '',
+      // 1.2.62：external 补齐（probe 报不出来时按 16 对齐推算），top/bottom 是源像素行数
+      extPadTop: pad.top || 0,
+      extPadBottom: pad.bottom || 0,
+      extPadCoded: pad.texH || 0,
       greenRows: this._cropDetected ? (this._cropTopPx || 0) : null,
       manualCrop: Math.round(this.settings?.cropTopPx || 0),
       hdrMode: this.hdrMode,

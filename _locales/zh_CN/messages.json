@@ -663,6 +663,18 @@
       "description": "Diagnostics (1.2.38)",
       "message": "否"
    },
+   "diagPaddedModel": {
+      "description": "Diagnostics (1.2.62)",
+      "message": "是 · 顶部裁 {n} 行（16 对齐推定）"
+   },
+   "diagPaddedModelBottom": {
+      "description": "Diagnostics (1.2.62)",
+      "message": "是 · 底部裁 {n} 行"
+   },
+   "diagGreenTrimmed": {
+      "description": "Diagnostics (1.2.62)",
+      "message": "已裁顶部 {n} 行 · 补齐"
+   },
    "diagGreenPending": {
       "description": "Diagnostics (1.2.38)",
       "message": "未检测"

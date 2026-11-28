@@ -1842,12 +1842,23 @@
     add('diagSkip', tr('diagSkip', '跳帧原因'), skipText);
 
     // ③ 解码补齐
+    //   ★ 1.2.62：probe 看不见的两件事要分开报 ——
+    //   v.padded 是 VideoFrame 的 coded vs visibleRect（B 站 MSE 源常报「否」）；
+    //   extPadTop 是 external 纹理实际多出来的行（按 16 对齐推算，已从采样范围里裁掉）。
     let paddedText = '';
     if (v) {
-      paddedText = v.padded
-        ? diagFill(tr('diagPaddedYes', '是 · {coded} → {visible}'),
-          { coded: v.coded || '?', visible: v.visible || '?' })
-        : tr('diagPaddedNo', '否');
+      if (v.padded) {
+        paddedText = diagFill(tr('diagPaddedYes', '是 · {coded} → {visible}'),
+          { coded: v.coded || '?', visible: v.visible || '?' });
+      } else if (v.extPadTop > 0) {
+        paddedText = diagFill(tr('diagPaddedModel', '是 · 顶部裁 {n} 行（16 对齐推定）'),
+          { n: v.extPadTop });
+      } else if (v.extPadBottom > 0) {
+        paddedText = diagFill(tr('diagPaddedModelBottom', '是 · 底部裁 {n} 行'),
+          { n: v.extPadBottom });
+      } else {
+        paddedText = tr('diagPaddedNo', '否');
+      }
     }
     add('diagPadded', tr('diagPadded', '解码补齐'), paddedText);
 
@@ -1862,6 +1873,9 @@
         greenText = diagFill(tr('diagGreenManual', '手工裁切 {n}px'), { n: v.manualCrop });
       } else if (v.path !== 'external') {
         greenText = tr('diagGreenMoot', '不适用 · 当前路径无填充行');
+      } else if (v.extPadTop > 0) {
+        // 采样范围已收进 visibleRect，这条绿边不会再出现在画面上
+        greenText = diagFill(tr('diagGreenTrimmed', '已裁顶部 {n} 行 · 补齐'), { n: v.extPadTop });
       } else if (v.greenRows === null) {
         greenText = tr('diagGreenPending', '未检测');
       } else if (v.greenRows > 0) {

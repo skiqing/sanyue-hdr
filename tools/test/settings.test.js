@@ -4659,3 +4659,66 @@ test('1.2.61 契约：峰值只在离群时出现，语言包与弹窗同步', (
   const page = read('tools/local-video/index.html');
   assert.match(page, /procN/);
 });
+
+// ---------- 1.2.62：external 纹理的补齐行 ----------
+
+test('1.2.62 行为：补齐行按 16 对齐推算，4K/720 不动，非 external 一律不裁', () => {
+  const R = loadRenderRuntime();
+  const pad = R.VideoRenderer.prototype._externalPad;
+  const mk = (o) => Object.assign({ useExternalTexture: true, probe: {} }, o);
+  // vm 里造出来的对象原型与测试域不同，逐个字段比，不用 deepEqual
+  const eq = (got, texH, top, bottom, msg) => {
+    assert.equal(got.texH, texH, msg + ' texH');
+    assert.equal(got.top, top, msg + ' top');
+    assert.equal(got.bottom, bottom, msg + ' bottom');
+  };
+
+  // B 站 1080p：coded 1088，多出的 8 行在顶部（实测绿边位置）
+  eq(pad.call(mk({ video: { videoHeight: 1080 }, _srcH: 1080 })), 1088, 8, 0, '1080p');
+  // 4K 2160 已经 16 对齐，不能动 —— 动了就是白裁一行画质
+  eq(pad.call(mk({ video: { videoHeight: 2160 } })), 2160, 0, 0, '4K');
+  eq(pad.call(mk({ video: { videoHeight: 720 } })), 720, 0, 0, '720p');
+  // 直拷/快照没有外部纹理，裁了就会切掉真画面
+  eq(pad.call(mk({ video: { videoHeight: 1080 }, useExternalTexture: false })), 0, 0, 0, '非 external');
+  eq(pad.call(mk({ video: {}, _srcH: 0 })), 0, 0, 0, '无元数据');
+
+  // probe 可信时以 visibleRect 为准：顶部偏移 8 → 裁顶部
+  eq(pad.call(mk({
+    video: { videoHeight: 1080 },
+    probe: { padded: true, codedHeight: 1088, visibleHeight: 1080, visibleTop: 8 },
+  })), 1088, 8, 0, 'probe 顶部');
+  // visibleRect 顶对齐 → 补齐在底部
+  eq(pad.call(mk({
+    video: { videoHeight: 1080 },
+    probe: { padded: true, codedHeight: 1088, visibleHeight: 1080, visibleTop: 0 },
+  })), 1088, 0, 8, 'probe 底部');
+});
+
+test('1.2.62 契约：uv 纵向范围必须收进 visibleRect，诊断与弹窗同步', () => {
+  const renderers = read('src/content/renderers.js');
+  // 采样范围收缩：scaleY 乘可见占比、offsetY 加顶部偏移
+  assert.match(renderers, /uvScaleY \*= visH \/ pad\.texH;/);
+  assert.match(renderers, /uvOffsetY \+= pad\.top \/ pad\.texH;/);
+  // uv 变了但画布尺寸没变时，必须强制刷新 uniform，否则裁切下一帧才生效
+  assert.match(renderers, /if \(this\.pipeline && prevUV &&/);
+
+  const d0 = renderers.indexOf('  readDiagnostics() {');
+  const d1 = renderers.indexOf('  destroy() {', d0);
+  const diagBlock = renderers.slice(d0, d1);
+  for (const f of ['extPadTop', 'extPadBottom', 'extPadCoded']) {
+    assert.ok(diagBlock.indexOf(f) >= 0, '诊断缺 ' + f);
+  }
+
+  const popup = read('src/popup/popup.js');
+  assert.match(popup, /diagPaddedModel/);
+  assert.match(popup, /diagGreenTrimmed/);
+  // 绿边的说明必须排在「未检出 · 仅可见区」之前，否则新读数被旧文案盖住
+  assert.ok(popup.indexOf('diagGreenTrimmed') < popup.indexOf('diagGreenVisibleOnly'));
+
+  const zh = JSON.parse(read('_locales/zh_CN/messages.json'));
+  const en = JSON.parse(read('_locales/en/messages.json'));
+  assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
+  for (const k of ['diagPaddedModel', 'diagPaddedModelBottom', 'diagGreenTrimmed']) {
+    assert.ok(zh[k] && en[k], '语言包缺少 ' + k);
+  }
+});

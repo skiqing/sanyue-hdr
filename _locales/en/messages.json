@@ -663,6 +663,18 @@
       "description": "Diagnostics (1.2.38)",
       "message": "No"
    },
+   "diagPaddedModel": {
+      "description": "Diagnostics (1.2.62)",
+      "message": "yes · trims {n} rows top (16-align)"
+   },
+   "diagPaddedModelBottom": {
+      "description": "Diagnostics (1.2.62)",
+      "message": "yes · trims {n} rows bottom"
+   },
+   "diagGreenTrimmed": {
+      "description": "Diagnostics (1.2.62)",
+      "message": "trimmed {n} rows top (padding)"
+   },
    "diagGreenPending": {
       "description": "Diagnostics (1.2.38)",
       "message": "not checked"
