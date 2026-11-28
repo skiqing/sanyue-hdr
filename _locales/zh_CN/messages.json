@@ -551,6 +551,10 @@
       "description": "Diagnostics (1.2.54)",
       "message": "· 管线 {ms}ms（媒体侧）"
    },
+   "diagPaceProcMax": {
+      "description": "Diagnostics (1.2.61)",
+      "message": "· 峰值 {ms}ms"
+   },
    "diagExternalRetry": {
       "description": "Diagnostics (1.2.53)",
       "message": "· 降级中，{sec}s 后重试零拷贝"

@@ -1814,7 +1814,12 @@
       }
       // 管线放在最后：它是媒体侧延迟，不是我们的开销，先看自己的数再看它
       if (!v.paused && v.procMs > 0) {
-        paceText += ' ' + diagFill(tr('diagPaceProc', '· 管线 {ms}ms'), { ms: v.procMs });
+        paceText += ' ' + diagFill(tr('diagPaceProc', '· 管线 {ms}ms（媒体侧）'), { ms: v.procMs });
+        // ★ 1.2.61：窗口峰值远高于均值 = 这段时间里发生过一次长等待（起播、
+        //   卡顿、seek）。没有这个数，均值被单点拉高时看不出是哪一类。
+        if (v.procMsMax >= 50 && v.procMsMax >= v.procMs * 8) {
+          paceText += ' ' + diagFill(tr('diagPaceProcMax', '· 峰值 {ms}ms'), { ms: v.procMsMax });
+        }
       }
     }
     add('diagPace', tr('diagPace', '帧时序'), paceText);

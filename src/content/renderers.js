@@ -122,8 +122,17 @@ class VideoRenderer {
     this._rvfcBaseline = -1;        // 第一次拿到的 presentedFrames（之后才算相对增量）
     this._rvfcPresented = 0;
     this._framesDrawn = 0;
-    this._procSum = 0;              // processingDuration 累加（秒）
+    this._procSum = 0;              // processingDuration 累计（ms，媒体侧）
     this._procCount = 0;
+    // ★ 1.2.61：procMs 原来是「自会话开始」的终身均值，一个启动期/卡顿期的
+    //   大样本会永久污染它 —— 实测稳态 0.2ms 却报 208ms，差 1000 倍，
+    //   差点被当成「4K 解码固有延迟」。改成和 renderMs 同款：1s 窗口均值
+    //   + 窗口峰值。峰值单列，才能看出均值是被谁拉高的。
+    this._procWinSum = 0;
+    this._procWinCount = 0;
+    this._procWinMax = 0;
+    this._procMs = 0;               // 上一个完整窗口的均值
+    this._procMsMax = 0;            // 上一个完整窗口的峰值
     this._drawFps = 0;              // 每秒「真的画出来」的帧数
     this._cbFps = 0;                // 每秒收到的帧回调数（= 源给我们多少机会）
     this._cbTotal = 0;
@@ -1124,9 +1133,14 @@ class VideoRenderer {
         : 0,
       // processingDuration 是「提交解码 → 可呈现」的管线耗时，不是每帧 CPU 成本；
       // 它是流水线深度指标（30fps 下 73ms ≈ 2 帧在途），别当成卡顿证据。
-      procMs: this._procCount
-        ? Math.round((this._procSum / this._procCount) * 10000) / 10
-        : 0,
+      // ★ 1.2.61：只报 1s 窗口均值 + 峰值。终身均值被一个启动样本污染后
+      //   永远不会恢复，会把「沿用期的一次卡顿」显示成「每帧都这么慢」。
+      // 只看当前窗口（实时），窗口空时退回上一个完整窗口；终身均值不参与。
+      procMs: Math.round((this._procWinCount > 0
+        ? this._procWinSum / this._procWinCount
+        : (this._procMs || 0)) * 10) / 10,
+      procMsMax: Math.round((this._procMsMax || 0) * 10) / 10,
+      procSamples: this._procWinCount || 0,
       // ★ 1.2.56：倍速 / 源帧率 / 单帧耗时。有这三个数，「45 fps 正不正常」
       //   就不用再靠猜：应到帧率 = 源帧率 × 倍速，单帧耗时 vs 帧间隔才是余量。
       playbackRate: Math.round((this.video?.playbackRate || 1) * 100) / 100,
@@ -1333,6 +1347,9 @@ class VideoRenderer {
       if (typeof pd === 'number' && isFinite(pd) && pd >= 0) {
         this._procSum += pd;
         this._procCount++;
+        this._procWinSum += pd;
+        this._procWinCount++;
+        if (pd > this._procWinMax) this._procWinMax = pd;
       }
 
       // ★ 1.2.56：源帧率用 mediaTime 的最小正差值估 —— 我们的丢帧只会让差值
@@ -1379,6 +1396,12 @@ class VideoRenderer {
       this._renderMsSum = 0;
       this._renderMsCount = 0;
       this._renderMsMax = 0;
+      // ★ 1.2.61：管线均值同样按窗口轮转，终身均值只留作兜底
+      this._procMs = this._procWinCount > 0 ? this._procWinSum / this._procWinCount : 0;
+      this._procMsMax = this._procWinMax;
+      this._procWinSum = 0;
+      this._procWinCount = 0;
+      this._procWinMax = 0;
       this._fpsWindowStart = t;
       this._fpsWindowCount = 0;
       this._winDrawn0 = this._framesDrawn || 0;

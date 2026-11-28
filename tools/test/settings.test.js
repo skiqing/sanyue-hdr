@@ -4595,3 +4595,67 @@ test('1.2.60 契约：管线标注「媒体侧」，测试台自带同源对照�
   assert.match(page, /原生/);
   assert.match(page, /管线/);
 });
+
+// ---------- 1.2.61：管线均值必须能被「一个坏样本」洗干净 ----------
+
+test('1.2.61 行为：procMs 只报 1s 窗口 —— 86s 的起播样本不会污染稳态读数', () => {
+  const R = loadRenderRuntime();
+  const fake = makePaceStub(R);
+  Object.assign(fake, {
+    _procWinSum: 0, _procWinCount: 0, _procWinMax: 0, _procMs: 0, _procMsMax: 0,
+  });
+  const note = R.VideoRenderer.prototype._noteFrameMetadata;
+  const winMean = (f) => (f._procWinCount > 0 ? f._procWinSum / f._procWinCount : f._procMs);
+
+  // 起播第一帧带一个 86 秒的极端样本（缓冲 / 解码器重建）
+  note.call(fake, { presentedFrames: 1, processingDuration: 86000 }, 1000);
+  assert.ok(winMean(fake) > 80000, '窗口里只有它，此时读数就是它');
+
+  // 同一窗口内再来 45 帧稳态 0.2ms：均值仍被那一个样本主导
+  let t = 1050;
+  for (let i = 0; i < 45; i++) {
+    note.call(fake, { presentedFrames: 2 + i, processingDuration: 0.2 }, t);
+    t += 10;
+  }
+  assert.ok(winMean(fake) > 1000, '同窗口内不可能洗掉，实际 ' + winMean(fake).toFixed(1));
+
+  // 跨过一个 1s 窗口边界：坏样本随旧窗口一起作废
+  note.call(fake, { presentedFrames: 47, processingDuration: 0.2 }, 2100);
+  assert.equal(fake._procWinCount, 0, '窗口已轮转');
+  assert.ok(fake._procMs > 1000, '上一窗口的账留在 _procMs，不影响当前读数');
+
+  // 之后 45 帧稳定 0.2ms
+  t = 2110;
+  for (let i = 0; i < 45; i++) {
+    note.call(fake, { presentedFrames: 48 + i, processingDuration: 0.2 }, t);
+    t += 10;
+  }
+  assert.equal(Math.round(winMean(fake) * 10) / 10, 0.2,
+    '稳态必须回到 0.2，实际 ' + winMean(fake).toFixed(3));
+  assert.equal(fake._procMsMax, 86000, '峰值留在上一窗口，供诊断解释均值曾被谁拉高');
+  assert.ok(fake._procSum / fake._procCount > 500,
+    '终身均值仍被污染 —— 正因如此才不能拿它下结论');
+});
+
+test('1.2.61 契约：峰值只在离群时出现，语言包与弹窗同步', () => {
+  const renderers = read('src/content/renderers.js');
+  assert.match(renderers, /_procWinSum \/ this\._procWinCount/);
+  assert.ok(renderers.indexOf('procMsMax') > 0);
+  assert.ok(renderers.indexOf('procSamples') > 0);
+  // 终身均值不能再作为 procMs 的来源
+  assert.ok(renderers.indexOf('this._procSum / this._procCount') < 0,
+    'procMs 不能再用终身均值');
+
+  const popup = read('src/popup/popup.js');
+  assert.match(popup, /diagPaceProcMax/);
+  assert.match(popup, /v\.procMsMax >= v\.procMs \* 8/, '峰值只在离群（≥8 倍）时显示');
+
+  const zh = JSON.parse(read('_locales/zh_CN/messages.json'));
+  const en = JSON.parse(read('_locales/en/messages.json'));
+  assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
+  assert.ok(zh.diagPaceProcMax && en.diagPaceProcMax);
+
+  // 测试台页脚必须报采样帧数，否则 0.2ms 可能只是 n=1
+  const page = read('tools/local-video/index.html');
+  assert.match(page, /procN/);
+});

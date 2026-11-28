@@ -62,7 +62,7 @@
   //   processingDuration 是「解码器提交 → 可呈现」的媒体管线耗时，和「谁在画」
   //   无关 —— 所以扩展开着也读到同一个数。它就是判断「延迟是不是扩展造成的」
   //   的那把尺子：把这里的「管线」和扩展诊断里的「管线」对一下就知道。
-  const native = { start: 0, count: 0, procSum: 0, procCount: 0, fps: 0, proc: 0, frames: 0 };
+  const native = { start: 0, count: 0, procSum: 0, procCount: 0, fps: 0, proc: 0, procMax: 0, procN: 0, frames: 0 };
   let sampling = false;
 
   function startSampling() {
@@ -79,15 +79,18 @@
       if (md && typeof md.processingDuration === 'number' && md.processingDuration >= 0) {
         native.procSum += md.processingDuration;
         native.procCount++;
+        if (md.processingDuration > native.procMax) native.procMax = md.processingDuration;
       }
       const dt = now - native.start;
       if (dt >= 1000) {
         native.fps = native.count * 1000 / dt;
         native.proc = native.procCount ? native.procSum / native.procCount : 0;
+        native.procN = native.procCount;
         native.start = now;
         native.count = 0;
         native.procSum = 0;
         native.procCount = 0;
+        native.procMax = 0;
         report();
       }
     }
@@ -102,7 +105,9 @@
       ' · 时长 <b>' + (isFinite(v.duration) ? v.duration.toFixed(1) + 's' : '?') + '</b>';
     if (native.fps > 0) {
       html += '<br>原生 <b>' + native.fps.toFixed(1) + ' fps</b>' +
-        ' · 管线 <b>' + native.proc.toFixed(1) + 'ms</b>' +
+        ' · 管线 <b>' + native.proc.toFixed(1) + 'ms</b>（' + native.procN + ' 帧/秒采样）' +
+        (native.procMax >= 50 && native.procMax >= native.proc * 8
+          ? ' · 峰值 <b>' + Math.round(native.procMax) + 'ms</b>' : '') +
         ' · 呈现 <b>' + native.frames + ' 帧</b>';
     }
     meta.innerHTML = html;
