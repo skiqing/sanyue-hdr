@@ -203,15 +203,26 @@ let b1 = min(bc + e, 1.0);
 let slope = (toneAt(b1) - toneAt(b0)) / max(b1 - b0, 1e-4);
 
 // 压缩区不许把 detail 一起压平 → 下限锁 1；非压缩区跟着 LUT 一起拉伸。
-// 上限 1.6：暗部 lift 后 toneAt 斜率能到 2~3，不封顶的话暗部纹理会被
-// 放大成一层「浮雕」——那正是低对比区域看到的虚影。
-let gain = min(max(slope, 1.0), 1.6) * uniforms.dualLayerDetail;
+// 1.3.4：2 层回到 1.2.66 的手感 —— 不封顶斜率、软限幅 0.12、detail 参考处理后图像；
+// 3/4 层保留 1.3.3 的窄带加性参数。两者按层数切换。
+let compat2 = uniforms.dualLayerCount < 2.5;
+var gain = max(slope, 1.0) * uniforms.dualLayerDetail;
+if (!compat2) {
+  // 上限 1.6：暗部 lift 后 toneAt 斜率能到 2~3，不封顶的话暗部纹理会被
+  // 放大成一层「浮雕」——那正是低对比区域看到的虚影。
+  gain = min(gain, 1.6 * uniforms.dualLayerDetail);
+}
 
 // detail 软限幅：强边缘 |d| 大，线性放大必出光晕；tanh 把过冲收敛。
-// 上限 0.08（原 0.12）：纹理细节 |d| 普遍 <0.05，不受影响；硬边过冲削掉三分之一，
-// 12px 半径上的宽幅亮/暗带因此不再肉眼可见。extraDetail 是 3/4 层加的窄带细节。
+// 2 层沿用 1.2 的 0.12；3/4 层用 0.08（纹理细节 |d| 普遍 <0.05，不受影响；
+// 硬边过冲削掉三分之一，12px 半径上的宽幅亮/暗带因此不再肉眼可见）。
 let d = origLuma - bc + extraDetail;
-let dSoft = 0.08 * tanh(d / 0.08);
+var dSoft = 0.0;
+if (compat2) {
+  dSoft = 0.12 * tanh(d / 0.12);
+} else {
+  dSoft = 0.08 * tanh(d / 0.08);
+}
 
 let cap = select(1.0, uniforms.highlightCeiling, uniforms.outputIsHDR > 0.5);
 // 正向 detail 只能吃剩余 headroom：add = room*d/(d+room) 恒 < room，永不越 cap；
@@ -668,7 +679,9 @@ return res;
 //   只有当半径恰好 12 时采样坐标才相同，调用方负责这个前提。
 fn baseFromRing12(s: array<vec3<f32>, 8>, centerColor: vec3<f32>) -> f32 {
 let e = uniforms.exposureMultiplier;
-let inv = 1.0 / (2.0 * 0.20 * 0.20);
+// σ 与 computeLocalBase 同一口径：2 层 0.10（1.2.66 行为），3/4 层 0.20。
+let sigma = select(0.20, 0.10, uniforms.dualLayerCount < 2.5);
+let inv = 1.0 / (2.0 * sigma * sigma);
 let Lc = luminance(centerColor) * e;
 let L0 = luminance(s[0]) * e;
 let L1 = luminance(s[1]) * e;
@@ -832,10 +845,11 @@ let t = vec2<f32>(uniforms.sourceTexelWidth * r, uniforms.sourceTexelHeight * r)
 let c0 = textureSampleBaseClampToEdge(${tex}, ${samp}, uv).rgb;
 let Lc = luminance(c0) * e;
 
-// σr = 0.20（编码域）：亮度差 0.10 时权重 ~0.88，0.30 时 ~0.32，0.60 时 ~0.011。
-// 0.10 太窄（邻居全被拒，base 恒等于中心像素），0.25 又让跨边邻居渗进 base，
-// 两种极端都会让残差在 ±r 处留下「复制」——低对比区域看到的虚影。
-let inv = 1.0 / (2.0 * 0.20 * 0.20);
+// σr：2 层沿用 1.2.66 的 0.10（base 更贴近邻域均值，细节更「实」）；
+// 3/4 层用 0.20 —— 0.10 会让跨边邻居全被拒、base 恒等于中心像素，
+// 0.25 又让跨边邻居渗进 base，两种极端都会在 ±r 处留下「复制」。
+let sigma = select(0.20, 0.10, uniforms.dualLayerCount < 2.5);
+let inv = 1.0 / (2.0 * sigma * sigma);
 
 let a0 = textureSampleBaseClampToEdge(${tex}, ${samp}, uv + vec2<f32>( t.x, 0.0)).rgb;
 let a1 = textureSampleBaseClampToEdge(${tex}, ${samp}, uv + vec2<f32>(-t.x, 0.0)).rgb;
@@ -1045,10 +1059,14 @@ if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   } else {
     dualBase = computeLocalBase(uv, 1.0);
   }
-  // 1.3.3：detail 的「原亮度」必须和 base 同源（都取未 deband / 未 CAS 的 rawColor）。
-  // 用处理后的 color 会让 deband/CAS 的增量被 detail 层再加一遍，
-  // 边缘上等于叠了两层锐化 —— 这正是 2 层就能看到的虚影。
-  origLuma = luminance(rawColor * uniforms.exposureMultiplier);
+  // 1.3.4：2 层沿用 1.2.66 —— detail 参考已 deband/CAS 的图像（观感更「实」）；
+  // 3/4 层必须与 base 同源（rawColor），否则 deband/CAS 的增量会被 detail 再加一遍，
+  // 硬边上等于叠了两层锐化 —— 那正是 1.3.2 在低对比区域看到的虚影。
+  let compat2 = uniforms.dualLayerCount < 2.5;
+  origLuma = select(
+    luminance(rawColor * uniforms.exposureMultiplier),
+    luminance(color * uniforms.exposureMultiplier),
+    compat2);
   cascadeDetail = pyramidExtraDetail(uv, origLuma, uniforms.dualLayerCount);
 }
 color = applyColorPipeline(color, position.xy, dualBase, dualBase);

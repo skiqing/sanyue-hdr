@@ -16,7 +16,7 @@
 (function (global) {
   'use strict';
 
-  const CURRENT_SETTINGS_VERSION = 15;
+  const CURRENT_SETTINGS_VERSION = 16;
 
   // ==================== 预设 ====================
   const POWER_PRESETS = {
@@ -100,7 +100,7 @@
     canvasMode: 'auto',
     capturePath: 'auto',
     outputGain: 1.05,
-    dualLayer: { enabled: true, layers: 2, mode: 'local', radius: 12, detail: 1.15, split: 0.5, soft: 0.15 },
+    dualLayer: { enabled: true, layers: 2, mode: 'local', radius: 12, detail: 1.10, split: 0.5, soft: 0.15 },
     deband: { enabled: true, threshold: 0.012 },
     sharpen: { enabled: false, strength: 0.5 },
   };
@@ -520,7 +520,7 @@
     presetByMode: { power: 'standard', bt2446a: 'highDynamic' },
     powerCurve: { ...POWER_PRESETS.standard.settings },
     bt2446a: { ...HD },
-    dualLayer: { enabled: false, layers: 1, mode: 'local', radius: 12, detail: 1.15, split: 0.5, soft: 0.15 },
+    dualLayer: { enabled: false, layers: 1, mode: 'local', radius: 12, detail: 1.10, split: 0.5, soft: 0.15 },
     deband: { enabled: true, threshold: 0.012 },
     sharpen: { enabled: false, strength: 0.5 },
     // 系统 SDR 亮度同步记录：null 表示从未同步（旧配置 / 新装默认）
@@ -659,6 +659,16 @@
       // 这里统一抬到 auto：非补齐帧零拷贝，补齐帧仍会自动走 2D 快照（行为等价）。
       // 想强制「最兼容」的用户在 UI 里重新选一次 snapshot 即可。
       if (!s.capturePath || s.capturePath === 'snapshot') s.capturePath = 'auto';
+    }
+
+    if (from < 16) {
+      // v16：2 层回到 1.2.66 的手感，细节增益推荐值同步回 1.10。
+      // 1.3.2 / 1.3.3 的默认值（1.40 / 1.15）多半是默认写进来的，不是用户手调；
+      // 统一归到 1.10，其它值（真自定义）原样保留。
+      const d = s.dualLayer && Number(s.dualLayer.detail);
+      if (s.dualLayer && (Math.abs(d - 1.15) < 0.001 || Math.abs(d - 1.40) < 0.001)) {
+        s.dualLayer = { ...s.dualLayer, detail: 1.10 };
+      }
     }
 
     delete s.compareSplit;

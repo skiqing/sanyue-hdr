@@ -34,8 +34,8 @@ const manifest = JSON.parse(read('manifest.json'));
 
 // ---------- P0-2：单一来源 ----------
 test('schema 版本与默认值自洽', () => {
-  assert.equal(S.CURRENT_SETTINGS_VERSION, 15);
-  assert.equal(S.DEFAULT_SETTINGS._version, 15);
+  assert.equal(S.CURRENT_SETTINGS_VERSION, 16);
+  assert.equal(S.DEFAULT_SETTINGS._version, 16);
   assert.equal(S.DEFAULT_SETTINGS.presetByMode.bt2446a, 'highDynamic');
   assert.equal(S.DEFAULT_SETTINGS.bt2446a.targetWhite, 1.4);
   assert.equal(S.DEFAULT_SETTINGS.outputGain, 1.0);
@@ -82,7 +82,7 @@ test('v12 → v13：旧默认 sdr / 被夹过的 1.25 被修正', () => {
   assert.equal(s.canvasMode, 'auto');
   assert.equal(s.bt2446a.targetWhite, 1.4);
   assert.equal(s.bt2446a.targetMid, 0.50);
-  assert.equal(s._version, 15);
+  assert.equal(s._version, 16);
 });
 
 test('v12 → v13：手调过的白点不被覆盖', () => {
@@ -121,7 +121,7 @@ test('v5 老配置链式迁移到当前版本且幂等', () => {
     presetByMode: { bt2446a: 'faithful' },
     bt2446a: { peakBrightness: 1.7, boost: 1, midToneLift: 0.35 },
   });
-  assert.equal(once._version, 15);
+  assert.equal(once._version, 16);
   const twice = S.migrateSettings(once);
   assert.deepEqual(twice, once);
 });
@@ -133,7 +133,7 @@ test('v13 → v14：twoLayer 指针改指 highDynamic，观感值原样保留', 
     presetByMode: { power: 'standard', bt2446a: 'twoLayer' },
     bt2446a: { exposure: 0, saturation: 1.12, targetWhite: 1.45, targetMid: 0.48 },
   });
-  assert.equal(s._version, 15);
+  assert.equal(s._version, 16);
   assert.equal(s.presetByMode.bt2446a, 'highDynamic');
   assert.equal(s.presetByMode.power, 'standard', '另一个模式的指针不应被动');
   assert.equal(s.bt2446a.targetWhite, 1.45, '观感应保留，不回灌 1.40');
@@ -1299,6 +1299,22 @@ test('P1-4：默认取帧改为 auto，v14 配置迁移时同步抬升', () => {
   }
   // 幂等：再迁一次仍是 auto
   assert.equal(S.migrateSettings(s).capturePath, 'auto');
+});
+
+// ---------- v16：2 层回到 1.2.66 的 detail 基线 ----------
+test('v15 → v16：detail 从 1.3 的默认值归到 1.10，自定义值保留', () => {
+  for (const legacy of [1.15, 1.40]) {
+    const s = S.migrateSettings({
+      _version: 15,
+      dualLayer: { enabled: true, layers: 2, detail: legacy },
+    });
+    assert.equal(s.dualLayer.detail, 1.10, '1.3 的默认 detail 应回 1.2 基线');
+  }
+  const custom = S.migrateSettings({
+    _version: 15,
+    dualLayer: { enabled: true, layers: 2, detail: 1.25 },
+  });
+  assert.equal(custom.dualLayer.detail, 1.25, '用户手调的值不应被覆盖');
 });
 
 test('P2-11 行为：快照按目标尺寸绘制，裁切与缩放同时生效', () => {
@@ -4921,10 +4937,16 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
   // 替换式写法在硬边处就是宽幅亮/暗重影。
   assert.match(shader, /extra \+= \(luma - mid\) \* 0\.55;/);
   assert.match(shader, /extra \+= \(mid - coarse\) \* 0\.32;/);
-  // 虚影防护：detail 的原亮度取未 deband/CAS 的 rawColor，过冲上限 0.08，暗部斜率封顶 1.6
-  assert.match(shader, /origLuma = luminance\(rawColor \* uniforms\.exposureMultiplier\)/);
-  assert.match(shader, /let dSoft = 0\.08 \* tanh\(d \/ 0\.08\)/);
-  assert.match(shader, /min\(max\(slope, 1\.0\), 1\.6\)/);
+  // 1.3.4：2 层回到 1.2.66 的手感，3/4 层保留 1.3.3 的虚影防护，按层数切换：
+  //   σ 0.10 / dSoft 0.12 / 斜率不封顶 / detail 参考处理后 color（2 层）
+  //   σ 0.20 / dSoft 0.08 / 斜率封顶 1.6 / detail 参考 rawColor（3/4 层）
+  assert.match(shader, /let compat2 = uniforms\.dualLayerCount < 2\.5;/);
+  assert.match(shader, /select\(0\.20, 0\.10, uniforms\.dualLayerCount < 2\.5\)/);
+  assert.match(shader, /if \(compat2\) \{\s*dSoft = 0\.12 \* tanh\(d \/ 0\.12\);/, '2 层软限幅回 1.2 的 0.12');
+  assert.match(shader, /dSoft = 0\.08 \* tanh\(d \/ 0\.08\);/, '3/4 层保留 0.08');
+  assert.match(shader, /gain = min\(gain, 1\.6 \* uniforms\.dualLayerDetail\);/, '3/4 层斜率封顶');
+  assert.match(shader, /luminance\(color \* uniforms\.exposureMultiplier\)/, '2 层参考处理后图像');
+  assert.match(shader, /luminance\(rawColor \* uniforms\.exposureMultiplier\)/, '3/4 层参考 rawColor');
   // 金字塔步长必须是稠密核（0.25r），L2 的步长也不能拿源像素当 L1 纹理像素用
   const rnd = read('src/content/renderers.js');
   assert.match(rnd, /const s1 = \(0\.25 \* r\) \/ srcW;/);

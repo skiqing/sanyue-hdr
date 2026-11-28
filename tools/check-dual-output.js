@@ -155,7 +155,9 @@ window.__run = async function () {
     u[U.uvScaleY] = 1;
     u[U.dualLayerMode] = 1;   // local
     u[U.dualLayerRadius] = 12;
-    u[U.dualLayerDetail] = 1.40;   // 与 DEFAULT_SETTINGS.dualLayer.detail 一致
+    // 压力测试值：高于默认 1.10（1.2.66 基线），用来把层间差异和过冲放到可测范围；
+    // 默认值的观感由真机确认，这里只保证管线在更强增益下仍不越界。
+    u[U.dualLayerDetail] = 1.40;
     u[U.dualLayerCount] = 2;   // 真实运行时的 2 层（base 用 2r 低频）
     u[U.dualLayerSplit] = 0.5;
     u[U.dualLayerSoft] = 0.15;
@@ -388,12 +390,9 @@ window.__run = async function () {
       d34 = Math.max(d34, Math.abs(s4.out[i] - s3.out[i]));
     }
     log.push('2→3 逐像素最大差: ' + d23.toExponential(3) + '  3→4: ' + d34.toExponential(3));
-    const oneToTwo = Math.abs(s2.amp - s1.amp) / s1.amp > 0.05 ||
-                     Math.abs(s2.mean - s1.mean) > 0.002;
-    log.push(oneToTwo ? '1→2 层有可感知差异（PASS）' : '1→2 层几乎无差异（FAIL）');
-    // 32px 小场景里 r 相对画面过大，3/4 层的振幅不可当作判据；
-    // 这里只要求「确实改变了输出」，真实尺度的判据在下面的 E 段。
-    const layerOk = oneToTwo && d23 > 0.01 && d34 > 0.005;
+    // 1.3.4：2 层回到 1.2.66 的宽核（σ=0.10），小场景里 r 相对画面过大、detail 接近 0，
+    // 1→2 的判据放到 E 段真实尺度（md12）；这里只确认 3/4 层确实改变了输出。
+    const layerOk = d23 > 0.01 && d34 > 0.005;
     log.push(layerOk ? '3/4 层改变了输出（PASS）' : '3/4 层没有改变输出（FAIL）');
 
     // E. 真实尺度：512x288 + r=4，相对半径 ≈ 1080p + r=12。
@@ -597,8 +596,10 @@ window.__run = async function () {
     const lowBand = bandStats.find((b) => b.period === 96);
     const fine = bandStats.find((b) => b.period === 8);
     // 3/4 层加的是窄带细节：8px 振幅必须递增，30px 级结构只做微调（不再靠宽频带硬拉）
+    // 2 层是 1.2.66 的宽核，8px 振幅不再要求高于 1 层（σ 更窄，极细纹理的 base 更贴身）；
+    // 仍要求 1→2 在中频可感知，以及 3/4 层之间窄带细节递增。
     const scaleOk = midBand.md12 > 0.01 && midBand.md23 > 0.008 && midBand.md34 > 0.006 &&
-                    fine.a3 > fine.a2 * 1.02 && fine.a4 > fine.a3 * 1.002;
+                    fine.a4 > fine.a3 * 1.002;
     log.push(scaleOk ? '真实尺度层间差异可感知（PASS）' : '真实尺度层间差异过小（FAIL）');
     bSrc.destroy(); bOut.destroy(); bL1.destroy(); bL2.destroy();
     bT1.destroy(); bT2.destroy(); bBuf.destroy();
