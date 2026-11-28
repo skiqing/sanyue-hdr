@@ -822,12 +822,12 @@ return sharpened * lumaScale;
 //   纹理绑定名三份 shader 各不相同，故用工厂函数生成。
 const makeLocalBaseFn = (tex, samp) => `
 // ★ 真双层：base = 双边滤波后的低频亮度（结果已乘 exposure，与管线同域）
-//   sigma：亮度范围权重。主 base 传 0.10（1.2.66 的取值，base 贴得近、detail 更「实」）；
-//   3/4 层的带通探针传 0.20 —— 那里求的是「多宽尺度上的低频」，范围权重放宽才能
-//   让纹理进入带通；用 0.10 会把跨像素差全拒掉，残差恒为 0，3/4 层就等于没开。
+//   sigma：亮度范围权重。主 base 固定 0.10（1.2.66 的取值，base 贴得近、detail 更「实」）；
+//   3/4 层的窄带探针传 0.05 —— 1.3.7 从 0.20 收窄到这里：0.20 在低对比边缘几乎不拒绝
+//   （差 0.12 时权重仍有 0.84），窄带算子退化成 unsharp，边缘 2px 内留下暗带。
 fn computeLocalBase(uv: vec2<f32>, radiusScale: f32, sigma: f32) -> f32 {
 let e = uniforms.exposureMultiplier;
-// radiusScale=1 → 主 base；0.25/0.5 → 3/4 层的中频/低频探针尺度。
+// radiusScale=1 → 主 base；0.25 → 3/4 层的窄带探针（1.3.7 起只有这一个尺度）。
 let r = max(uniforms.dualLayerRadius, 1.0) * radiusScale;
 // ★ 1.2.51：半径按源像素算（原来是画布像素，画布收敛后会变成更大的源范围）
 let t = vec2<f32>(uniforms.sourceTexelWidth * r, uniforms.sourceTexelHeight * r);
@@ -835,8 +835,8 @@ let t = vec2<f32>(uniforms.sourceTexelWidth * r, uniforms.sourceTexelHeight * r)
 let c0 = textureSampleBaseClampToEdge(${tex}, ${samp}, uv).rgb;
 let Lc = luminance(c0) * e;
 
-// σr = 0.10（编码域，1.2.66）：亮度差 0.05 时权重 ~0.88，0.15 时 ~0.32，0.30 时 ~0.011。
-// 0.25 会让跨边邻居渗进 base，残差在 ±r 处留下「复制」——低对比区域的虚影。
+// 权重口径：sigma=0.10（主 base）时亮度差 0.05 → 0.88、0.15 → 0.32、0.30 → 0.011；
+// sigma=0.05（窄带探针）更严，专门挡住低对比边缘的跨边邻居。
 let inv = 1.0 / (2.0 * sigma * sigma);
 
 let a0 = textureSampleBaseClampToEdge(${tex}, ${samp}, uv + vec2<f32>( t.x, 0.0)).rgb;
@@ -973,9 +973,12 @@ if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   } else {
     dualBase = computeLocalBase(uv, 1.0, 0.10);
   }
-  // 1.3.5：全层数统一 1.2.66 口径 —— detail 参考已 deband/CAS 的图像。
-  // base 仍来自 rawColor（1.2 也是这样），差值是 1.2 观感的一部分。
-  origLuma = luminance(color * uniforms.exposureMultiplier);
+  // 1.3.9：2 层沿用 1.2.66 —— detail 参考已 deband/CAS 的图像（观感更「实」）；
+  // 3/4 层恢复与 base 同源（rawColor），避免 deband/CAS 的增量被 detail 再叠一遍。
+  // 这是 1.3.3 修过、1.3.5 为「全层数统一 1.2」撤掉的防护；σ 收窄到 0.05 后
+  // 默认场景（deband 关）数值逐位不变，只在 CAS 开启时消除重复锐化。
+  let detailSrc = select(color, rawColor, uniforms.dualLayerCount > 2.5);
+  origLuma = luminance(detailSrc * uniforms.exposureMultiplier);
   // 1.3.5：金字塔纹理是**画布空间**的（L1 = canvas/2，第一级 pass 已经把
   // object-fit / 补齐行的窗口套进去了），所以必须用 uvRaw 采样。
   // 用源空间的 uv（乘过 uvScale 再加 uvOffset）去采，等于把 L1 整体缩放/平移一次：

@@ -4954,7 +4954,8 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
   assert.ok(!shader.includes('1.6 * uniforms.dualLayerDetail'), '1.2 的斜率不封顶');
   assert.match(shader, /let inv = 1\.0 \/ \(2\.0 \* 0\.10 \* 0\.10\);/);
   assert.match(shader, /let gain = max\(slope, 1\.0\) \* uniforms\.dualLayerDetail;/);
-  assert.match(shader, /origLuma = luminance\(color \* uniforms\.exposureMultiplier\);/);
+  assert.match(shader,
+    /let detailSrc = select\(color, rawColor, uniforms\.dualLayerCount > 2\.5\);/);
   // 1.3.7：带通探针的 σ 要**比主 base 更窄**（0.05）。0.20 在中低对比边缘几乎
   // 不拒绝跨边邻居，窄带算子退化成 unsharp，边缘 2~4px 内留下 3.5% 的暗/亮带。
   assert.match(shader, /computeLocalBase\(uv, 0\.25, 0\.05\)/);
@@ -5025,4 +5026,17 @@ test('回归 1.3.8：滑块松手即写盘，不依赖 popup 关闭兜底', () =
   const dBlock = src.slice(dStart, dEnd);
   assert.match(dBlock, /markDirty\(\)/);
   assert.doesNotMatch(dBlock, /\bsave\(\)|flushSave\(\)/);
+});
+
+test('回归 1.3.9：3/4 层 detail 亮度源与 base 同源，2 层保留 1.2 口径', () => {
+  const shader = read('src/content/shaders.js');
+  assert.match(shader,
+    /let detailSrc = select\(color, rawColor, uniforms\.dualLayerCount > 2\.5\);/,
+    '3/4 层必须以 rawColor 为 detail 参考，否则 deband/CAS 增量会被再叠一次');
+  assert.match(shader, /origLuma = luminance\(detailSrc \* uniforms\.exposureMultiplier\);/);
+
+  // 主 base 与窄带探针的 σ 口径，注释与代码必须一致（1.3.7 曾出现 0.20/0.05 漂移）
+  assert.match(shader, /computeLocalBase\(uv, 1\.0, 0\.10\)/);
+  assert.match(shader, /computeLocalBase\(uv, 0\.25, 0\.05\)/);
+  assert.ok(!/computeLocalBase\(uv, 0\.5,/.test(shader), '0.5r 低频探针已在 1.3.7 删除');
 });
