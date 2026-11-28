@@ -867,45 +867,73 @@ class VideoRenderer {
 
   _renderWithVideoFrameCallback() {
     const callback = (now, metadata) => {
-      if (!this.isRendering || this.destroyed) return;
-      // ★ 1.2.53：metadata 里的 presentedFrames / processingDuration 是浏览器免费
-      //   给出的时序事实，用来区分「解码少给帧」和「我们少画帧」。
-      this._noteFrameMetadata(metadata, now);
-      if (!this._isFramePending) {
-        this._isFramePending = true;
-        const t0 = performance.now();
-        try {
-          if (this._renderFrame()) {
-            this._framesDrawn++;
-            this._recordRenderCost(performance.now() - t0);
+      // ★ 1.2.58：续订必须无条件执行。
+      //   原来 `requestVideoFrameCallback(callback)` 写在回调最后一行，而
+      //   _noteFrameMetadata / _renderFrame 都在它之前 —— 任何一次异常冒出来，
+      //   这一行就再也执行不到，rVFC 链当场断掉，之后永不回调。
+      //   外部表现恰好是 popup 的「未出帧」：回调 0、已画 0、跳帧原因全零 ——
+      //   三个数互相「印证」成「什么都没发生」，把一次异常藏得干干净净。
+      try {
+        if (!this.isRendering || this.destroyed) return;
+        // ★ 1.2.53：metadata 里的 presentedFrames / processingDuration 是浏览器免费
+        //   给出的时序事实，用来区分「解码少给帧」和「我们少画帧」。
+        this._noteFrameMetadata(metadata, now);
+        if (!this._isFramePending) {
+          this._isFramePending = true;
+          const t0 = performance.now();
+          try {
+            if (this._renderFrame()) {
+              this._framesDrawn++;
+              this._recordRenderCost(performance.now() - t0);
+            }
+          } finally {
+            this._isFramePending = false;
           }
-        } finally {
-          this._isFramePending = false;
         }
+      } catch (e) {
+        this._noteCallbackError(e);
       }
+      if (!this.isRendering || this.destroyed) return;
       this.videoFrameCallbackId = this.video.requestVideoFrameCallback(callback);
     };
     this.videoFrameCallbackId = this.video.requestVideoFrameCallback(callback);
   }
 
+  // 回调里的异常只记账，不再向上抛：抛出去断的是整条帧回调链，
+  // 代价（永久静默）远大于收益（多一条控制台堆栈）。
+  _noteCallbackError(e) {
+    this._cbErrors = (this._cbErrors || 0) + 1;
+    if (!this._loggedCbError) {
+      this._loggedCbError = true;
+      console.warn('[HDR Vision] 帧回调异常（已继续调度）:', e);
+    }
+  }
+
   _renderWithAnimationFrame() {
     const callback = (now) => {
-      if (!this.isRendering || this.destroyed) return;
-      // ★ 1.2.55：必须与 rVFC 同序（先记账再画），否则采样口径差 1 帧，
-      //   速率差会恒定偏 0.5 帧/秒，正好压在告警阈值上。
-      this._noteFrameMetadata(null, now);
-      if (!this._isFramePending) {
-        this._isFramePending = true;
-        const t0 = performance.now();
-        try {
-          if (this._renderFrame()) {
-            this._framesDrawn++;
-            this._recordRenderCost(performance.now() - t0);
+      // ★ 1.2.58：与 rVFC 同因 —— 续订放在 try 之后无条件执行，
+      //   一次异常不能让整条绘制循环停掉（rAF 断链后同样表现为「未出帧」）。
+      try {
+        if (!this.isRendering || this.destroyed) return;
+        // ★ 1.2.55：必须与 rVFC 同序（先记账再画），否则采样口径差 1 帧，
+        //   速率差会恒定偏 0.5 帧/秒，正好压在告警阈值上。
+        this._noteFrameMetadata(null, now);
+        if (!this._isFramePending) {
+          this._isFramePending = true;
+          const t0 = performance.now();
+          try {
+            if (this._renderFrame()) {
+              this._framesDrawn++;
+              this._recordRenderCost(performance.now() - t0);
+            }
+          } finally {
+            this._isFramePending = false;
           }
-        } finally {
-          this._isFramePending = false;
         }
+      } catch (e) {
+        this._noteCallbackError(e);
       }
+      if (!this.isRendering || this.destroyed) return;
       this.animationFrameId = requestAnimationFrame(callback);
     };
     this.animationFrameId = requestAnimationFrame(callback);
@@ -1033,6 +1061,9 @@ class VideoRenderer {
   //   controller 汇总后随 GET_STATUS 回给 popup，让真机问题可自证。
   readDiagnostics() {
     const probe = this.probe || {};
+    // ★ 1.2.58：零回调时唯一还能说话的三个数（解码累计、就绪、播放位置）
+    //   诊断本身永远不能抛：这里找不到方法就当作「浏览器不提供」，退化成 0。
+    const live = typeof this._readLiveQuality === 'function' ? this._readLiveQuality() : null;
     const configured = this.settings?.capturePath || 'auto';
     let path = 'external';
     let reason = 'zero-copy';
@@ -1109,6 +1140,15 @@ class VideoRenderer {
       droppedFrames: this._droppedTotal || 0,
       decodedFrames: this._decodedTotal || 0,
       paused: !!this.video?.paused,
+      // ★ 1.2.58：区分「视频在播但没帧」与「视频压根没开始播」。
+      //   零回调时这三项是唯一的证词：解码累计在涨说明解出来了没上屏，
+      //   就绪 <2 说明解码器还没出首帧，currentTime 不动说明根本没在播。
+      readyState: this.video?.readyState || 0,
+      currentTime: Math.round((this.video?.currentTime || 0) * 10) / 10,
+      isRendering: !!this.isRendering,
+      liveDecoded: live ? live.total : 0,
+      liveDropped: live ? live.dropped : 0,
+      cbErrors: this._cbErrors || 0,
       failed: !!this.failed,
       destroyed: !!this.destroyed,
       tainted: !!this.tainted,
@@ -1388,6 +1428,20 @@ class VideoRenderer {
     this._decodedFps = ((total - prev.total) * 1000) / dt;
     this._droppedTotal = dropped;
     this._decodedTotal = total;
+  }
+
+  // ★ 1.2.58：独立于回调链的活体采样。
+  //   _syncPlaybackQuality 只在 1s 回调窗口里跑，而「零回调」时窗口永远不结束 ——
+  //   恰恰是最需要知道「解码器还在出帧吗」的时候，那个数永远不更新。
+  //   这里只读一次累计值，不做差、不改状态，供诊断使用。
+  _readLiveQuality() {
+    const v = this.video;
+    if (!v || typeof v.getVideoPlaybackQuality !== 'function') return null;
+    try {
+      const q = v.getVideoPlaybackQuality();
+      if (!q) return null;
+      return { total: q.totalVideoFrames | 0, dropped: q.droppedVideoFrames | 0 };
+    } catch { return null; }
   }
 
   // ★ 取帧方式的唯一求解点：设置 + 探测结果 + 手动裁切 + Niji 覆盖。

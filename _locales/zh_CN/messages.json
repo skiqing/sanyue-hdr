@@ -521,7 +521,31 @@
    },
    "diagPaceIdle": {
       "description": "Diagnostics (1.2.53)",
-      "message": "未出帧"
+      "message": "等首帧"
+   },
+   "diagPaceIdleState": {
+      "description": "Diagnostics (1.2.58)",
+      "message": "· 就绪 {n}/4"
+   },
+   "diagPaceIdleTime": {
+      "description": "Diagnostics (1.2.58)",
+      "message": "· 已播 {sec}s"
+   },
+   "diagPaceIdleDecoded": {
+      "description": "Diagnostics (1.2.58)",
+      "message": "· 解码 {n} 帧"
+   },
+   "diagPaceIdleStopped": {
+      "description": "Diagnostics (1.2.58)",
+      "message": "· 未启动"
+   },
+   "diagPaceZeroDrawn": {
+      "description": "Diagnostics (1.2.58)",
+      "message": "回调 {cb} · 已画 0"
+   },
+   "diagPaceCbErrors": {
+      "description": "Diagnostics (1.2.58)",
+      "message": "· 回调异常 {n}"
    },
    "diagPaceProc": {
       "description": "Diagnostics (1.2.54)",

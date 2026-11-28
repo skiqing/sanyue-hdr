@@ -1734,8 +1734,29 @@
       const drawFps = v.cbFps ? (v.drawFps || 0) : 0;
       if (v.paused) {
         paceText = diagFill(tr('diagPacePaused', '暂停 · 已画 {drawn} 帧'), { drawn: drawn });
-      } else if (!drawn && !cbFps) {
-        paceText = tr('diagPaceIdle', '未出帧');
+      } else if (!drawn && !(v.cbFrames || 0)) {
+        // ★ 1.2.58：「未出帧」三个字什么都没说清 —— 零回调时先回答两个问题：
+        //   解码器还在出帧吗（liveDecoded），视频准备到哪一步了（readyState）。
+        //   - 解码在涨、回调零 → 帧解出来了没上屏（合成器/GPU 堵塞）
+        //   - 解码不涨、就绪 <2 → 解码器还没出首帧（片源太大 / 编码不支持硬解）
+        //   - 就绪 4、当前时间在走、解码在涨、回调仍零 → rVFC 链断了（1.2.58 已修）
+        paceText = tr('diagPaceIdle', '等首帧');
+        if (v.isRendering === false) paceText += ' ' + tr('diagPaceIdleStopped', '· 未启动');
+        if (v.readyState > 0) {
+          paceText += ' ' + diagFill(tr('diagPaceIdleState', '· 就绪 {n}/4'), { n: v.readyState });
+        }
+        if (v.currentTime > 0) {
+          paceText += ' ' + diagFill(tr('diagPaceIdleTime', '· 已播 {sec}s'),
+            { sec: v.currentTime.toFixed(1) });
+        }
+        paceText += ' ' + diagFill(tr('diagPaceIdleDecoded', '· 解码 {n} 帧'),
+          { n: v.liveDecoded || 0 });
+      } else if (!drawn) {
+        // 回调来了但一帧没画出来：原因一定在「跳帧原因」那一行，这里只报事实
+        paceText = diagFill(tr('diagPaceZeroDrawn', '回调 {cb} · 已画 0'), { cb: v.cbFrames || 0 });
+        if (v.cbErrors > 0) {
+          paceText += ' ' + diagFill(tr('diagPaceCbErrors', '· 回调异常 {n}'), { n: v.cbErrors });
+        }
       } else {
         // ★ 1.2.56：倍速先报。45fps 在 1.5× 下正好是 30fps 源，不报倍速就会被当成掉帧。
         const rate = v.playbackRate || 1;

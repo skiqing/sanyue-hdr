@@ -4422,3 +4422,88 @@ test('1.2.57 契约：诊断报出 dropFps/decodedFps，弹窗区分「浏览器
     assert.ok(zh[k] && en[k], '语言包缺少 ' + k);
   }
 });
+
+// ---------- 1.2.58：一次回调异常不该让整条帧链静默 ----------
+
+test('1.2.58 行为：帧回调抛异常时仍会续订，异常只记账', () => {
+  const R = loadRenderRuntime();
+  const calls = [];
+  const fake = {
+    isRendering: true,
+    destroyed: false,
+    _isFramePending: false,
+    _cbErrors: 0,
+    _framesDrawn: 0,
+    videoFrameCallbackId: 0,
+    video: { requestVideoFrameCallback: (cb) => { calls.push(cb); return calls.length; } },
+    _noteFrameMetadata: () => { throw new Error('boom'); },
+    _renderFrame: () => true,
+    _recordRenderCost: () => {},
+    _noteCallbackError: R.VideoRenderer.prototype._noteCallbackError,
+  };
+  const origWarn = console.warn;
+  console.warn = () => {};
+  try {
+    R.VideoRenderer.prototype._renderWithVideoFrameCallback.call(fake);
+    assert.equal(calls.length, 1, '首次注册');
+    calls[0](1000, {});
+    assert.equal(fake._cbErrors, 1, '异常要记账');
+    assert.equal(calls.length, 2, '异常后必须续订，否则渲染器永久静默');
+    calls[1](1016, {});
+    assert.equal(calls.length, 3);
+  } finally {
+    console.warn = origWarn;
+  }
+});
+
+test('1.2.58 行为：_readLiveQuality 只读累计值，缺 API/抛错时返回 null', () => {
+  const R = loadRenderRuntime();
+  const readQ = R.VideoRenderer.prototype._readLiveQuality;
+  assert.equal(readQ.call({ video: {} }), null, '没有 getVideoPlaybackQuality 时返回 null');
+  assert.equal(readQ.call({
+    video: { getVideoPlaybackQuality() { throw new Error('nope'); } },
+  }), null, '抛错时必须吞掉，诊断不能把渲染搞崩');
+  const live = readQ.call({
+    video: { getVideoPlaybackQuality: () => ({ totalVideoFrames: 120, droppedVideoFrames: 3 }) },
+  });
+  assert.equal(live.total, 120);
+  assert.equal(live.dropped, 3);
+});
+
+test('1.2.58 契约：续订写在 catch 之后，诊断能回答「谁没出帧」', () => {
+  const renderers = read('src/content/renderers.js');
+  // 续订必须在 catch 之后：写在 try 里/之前，一次异常就再也不执行
+  const fnStart = renderers.indexOf('_renderWithVideoFrameCallback() {');
+  assert.ok(fnStart > 0);
+  const fn = renderers.slice(fnStart, fnStart + 2000);
+  const catchAt = fn.indexOf('} catch (e) {');
+  const renewAt = fn.indexOf('requestVideoFrameCallback(callback);', catchAt);
+  assert.ok(catchAt > 0, '回调必须有 try/catch');
+  assert.ok(renewAt > catchAt, 'rVFC 续订必须写在 catch 之后');
+  assert.match(renderers, /_noteCallbackError\(e\)/);
+  assert.match(renderers, /this\._cbErrors = \(this\._cbErrors \|\| 0\) \+ 1/);
+
+  // 零回调时唯一还能说话的四个数
+  const d0 = renderers.indexOf('  readDiagnostics() {');
+  const d1 = renderers.indexOf('  destroy() {', d0);
+  const diagBlock = renderers.slice(d0, d1);
+  for (const field of ['readyState', 'currentTime', 'isRendering', 'liveDecoded', 'cbErrors']) {
+    assert.ok(diagBlock.indexOf(field) >= 0, '诊断字段缺失: ' + field);
+  }
+  assert.match(renderers, /const live = typeof this\._readLiveQuality === 'function'/,
+    '诊断必须独立采样，不能依赖 1s 回调窗口');
+
+  const popup = read('src/popup/popup.js');
+  for (const k of ['diagPaceIdleState', 'diagPaceIdleDecoded', 'diagPaceZeroDrawn']) {
+    assert.ok(popup.indexOf(k) >= 0, '弹窗缺少 ' + k);
+  }
+  assert.match(popup, /v\.cbFrames/, '「未出帧」必须按回调数判定，不能按回调率');
+
+  const zh = JSON.parse(read('_locales/zh_CN/messages.json'));
+  const en = JSON.parse(read('_locales/en/messages.json'));
+  assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
+  for (const k of ['diagPaceIdleState', 'diagPaceIdleTime', 'diagPaceIdleDecoded',
+    'diagPaceIdleStopped', 'diagPaceZeroDrawn', 'diagPaceCbErrors']) {
+    assert.ok(zh[k] && en[k], '语言包缺少 ' + k);
+  }
+});

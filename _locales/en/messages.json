@@ -521,7 +521,31 @@
    },
    "diagPaceIdle": {
       "description": "Diagnostics (1.2.53)",
-      "message": "no frames yet"
+      "message": "waiting for first frame"
+   },
+   "diagPaceIdleState": {
+      "description": "Diagnostics (1.2.58)",
+      "message": "· ready {n}/4"
+   },
+   "diagPaceIdleTime": {
+      "description": "Diagnostics (1.2.58)",
+      "message": "· played {sec}s"
+   },
+   "diagPaceIdleDecoded": {
+      "description": "Diagnostics (1.2.58)",
+      "message": "· decoded {n}"
+   },
+   "diagPaceIdleStopped": {
+      "description": "Diagnostics (1.2.58)",
+      "message": "· not started"
+   },
+   "diagPaceZeroDrawn": {
+      "description": "Diagnostics (1.2.58)",
+      "message": "{cb} callbacks · 0 drawn"
+   },
+   "diagPaceCbErrors": {
+      "description": "Diagnostics (1.2.58)",
+      "message": "· callback errors {n}"
    },
    "diagPaceProc": {
       "description": "Diagnostics (1.2.54)",
