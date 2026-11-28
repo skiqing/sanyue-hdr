@@ -406,7 +406,7 @@ test('P1-2：computeLocalBase 只在双层分支内，视频侧是融合失败�
   // 图片 shader 没有 deband，仍直接在双层分支里算 9-tap
   assert.ok(/if \(uniforms\.dualLayerEnabled > 0\.5 && uniforms\.dualLayerMode > 0\.5\) \{[\s\S]{0,160}?computeLocalBase\(/.test(content));
   // P0-2：视频侧优先复用 deband 的 r12 环，只有不能融合时才补 9-tap
-  assert.match(content, /if \(canFuse\) \{\s*\n\s*dualBase = baseFromRing12\([^)]*\);\s*\n\s*\} else \{\s*\n\s*dualBase = computeLocalBase\(uv, 1\.0\);/);
+  assert.match(content, /if \(canFuse\) \{\s*\n\s*dualBase = baseFromRing12\([^)]*\);\s*\n\s*\} else \{\s*\n\s*dualBase = computeLocalBase\(uv, select\(1\.0, 1\.25, useCoarseBase\)\);/);
   assert.ok(!content.includes('let dualBase = computeLocalBase('));
   assert.ok(!content.includes('let imgBase = computeLocalBase('));
 });
@@ -2420,7 +2420,7 @@ test('P0-2：deband/双边 base 复用仅在半径 12 且两条链都开启时�
   assert.match(content, /hasRing12 > 0\.5 && abs\(uniforms\.dualLayerRadius - 12\.0\) < 0\.01/);
   assert.match(content, /baseFromRing12\(ring12Samples, rawColor\)/);
   // 早退分支不带 r12 样本，必须保留原来的 9-tap 回退
-  assert.match(content, /else \{\s*\n\s*dualBase = computeLocalBase\(uv, 1\.0\);/);
+  assert.match(content, /else \{\s*\n\s*dualBase = computeLocalBase\(uv, select\(1\.0, 1\.25, useCoarseBase\)\);/);
 });
 
 test('回归：HDR 开关等即时路径在未标脏时也必须真正写盘', async () => {

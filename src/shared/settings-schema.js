@@ -100,7 +100,7 @@
     canvasMode: 'auto',
     capturePath: 'auto',
     outputGain: 1.05,
-    dualLayer: { enabled: true, layers: 2, mode: 'local', radius: 12, detail: 1.10, split: 0.5, soft: 0.15 },
+    dualLayer: { enabled: true, layers: 2, mode: 'local', radius: 12, detail: 1.40, split: 0.5, soft: 0.15 },
     deband: { enabled: true, threshold: 0.012 },
     sharpen: { enabled: false, strength: 0.5 },
   };
@@ -520,7 +520,7 @@
     presetByMode: { power: 'standard', bt2446a: 'highDynamic' },
     powerCurve: { ...POWER_PRESETS.standard.settings },
     bt2446a: { ...HD },
-    dualLayer: { enabled: false, layers: 1, mode: 'local', radius: 12, detail: 1.0, split: 0.5, soft: 0.15 },
+    dualLayer: { enabled: false, layers: 1, mode: 'local', radius: 12, detail: 1.40, split: 0.5, soft: 0.15 },
     deband: { enabled: true, threshold: 0.012 },
     sharpen: { enabled: false, strength: 0.5 },
     // 系统 SDR 亮度同步记录：null 表示从未同步（旧配置 / 新装默认）

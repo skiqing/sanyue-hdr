@@ -124,8 +124,9 @@ window.__run = async function () {
       useBT2446a: 1, useLUT: 1, debandEnabled: 0, sharpenEnabled: 0,
       outputIsHDR: 0, outputGain: 1, outputLinear: 0, highlightCeiling: 1.2,
       canvasWidth: W, canvasHeight: H, texelWidth: 1 / W, texelHeight: 1 / H,
+      sourceTexelWidth: 1 / W, sourceTexelHeight: 1 / H,
       uvScaleX: 1, uvScaleY: 1, dualLayerMode: 1, dualLayerRadius: 12,
-      dualLayerDetail: 1.0, dualLayerSplit: 0.5, dualLayerSoft: 0.15,
+      dualLayerDetail: 1.0, dualLayerSplit: 0.5, dualLayerSoft: 0.15, dualLayerCount: 2,
       dualLayerEnabled: 0, hdrSourceMode: 0, inputTransfer: 0, inputBT2020: 0,
       refWhiteNits: 220, displayPeakNits: 1000,
     };

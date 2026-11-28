@@ -147,11 +147,16 @@ window.__run = async function () {
     u[U.canvasHeight] = H;
     u[U.texelWidth] = 1 / W;
     u[U.texelHeight] = 1 / H;
+    // 1.3.1：base 用源像素步长；这两个不置的话 computeLocalBase 的采样半径是 0，
+    // 所有层都会退化成逐像素查表，层间对照全是假的。
+    u[U.sourceTexelWidth] = 1 / W;
+    u[U.sourceTexelHeight] = 1 / H;
     u[U.uvScaleX] = 1;
     u[U.uvScaleY] = 1;
     u[U.dualLayerMode] = 1;   // local
     u[U.dualLayerRadius] = 12;
-    u[U.dualLayerDetail] = 1.0;
+    u[U.dualLayerDetail] = 1.40;   // 与 DEFAULT_SETTINGS.dualLayer.detail 一致
+    u[U.dualLayerCount] = 2;   // 真实运行时的 2 层（base 用 2r 低频）
     u[U.dualLayerSplit] = 0.5;
     u[U.dualLayerSoft] = 0.15;
 
@@ -351,23 +356,35 @@ window.__run = async function () {
     const fusedOk = fusedMax <= FUSED_TOL;
     log.push(fusedOk ? '采样复用一致（PASS）' : '采样复用不一致（FAIL）');
 
-    // D. 层数：用真实金字塔验证 3/4 层确实改变带通细节，且亮度不失控
-    u[U.dualLayerEnabled] = 1;
+    // D. 层数：用 64px 低频条纹验证 1→2 的色调差异，用真实金字塔验证 3/4 的带通增益
     u[U.dualLayerRadius] = 12;
     u[U.debandEnabled] = 0;
-    await buildPyramid(grating);
+    const softPattern = [];
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        softPattern.push(Math.round(160 + 50 * Math.sin(2 * Math.PI * x / 64)));
+      }
+    }
+    await buildPyramid(softPattern);
     const layerStats = [];
-    for (const n of [2, 3, 4]) {
+    for (const n of [1, 2, 3, 4]) {
       u[U.dualLayerCount] = n;
-      const out = await render(true, grating, false, bgReal);
+      const out = await render(n > 1, softPattern, false, bgReal);
       const row = out.slice(0, W);
       const mean = row.reduce((a, b) => a + b, 0) / W;
       const amp = (Math.max(...row) - Math.min(...row)) / 2;
-      layerStats.push({ n, mean, amp });
-      log.push('  ' + n + ' 层: 平均亮度=' + mean.toFixed(5) + '  光栅振幅=' + amp.toFixed(5));
+      layerStats.push({ n, mean, amp, out });
+      log.push('  ' + n + ' 层: 平均亮度=' + mean.toFixed(5) + '  条纹振幅=' + amp.toFixed(5) +
+        '  (count=' + u[U.dualLayerCount] + ', enabled=' + u[U.dualLayerEnabled] + ')');
     }
-    const amp2 = layerStats[0].amp, amp3 = layerStats[1].amp, amp4 = layerStats[2].amp;
-    const layerOk = amp3 > amp2 * 1.02 || amp4 > amp2 * 1.02;
+    const [s1, s2, s3, s4] = layerStats;
+    let d12 = 0;
+    for (let i = 0; i < s1.out.length; i++) d12 = Math.max(d12, Math.abs(s1.out[i] - s2.out[i]));
+    log.push('1→2 逐像素最大差: ' + d12.toExponential(3));
+    const oneToTwo = Math.abs(s2.amp - s1.amp) / s1.amp > 0.05 ||
+                     Math.abs(s2.mean - s1.mean) > 0.002;
+    log.push(oneToTwo ? '1→2 层有可感知差异（PASS）' : '1→2 层几乎无差异（FAIL）');
+    const layerOk = oneToTwo && (s3.amp > s2.amp * 1.02 || s4.amp > s2.amp * 1.02);
     log.push(layerOk ? '多尺度带通生效（PASS）' : '多尺度带通未生效（FAIL）');
 
     const ok = maxDiff <= 0.003 && whiteOn >= 0.985 && detailOk && fusedOk && layerOk;

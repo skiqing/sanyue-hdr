@@ -665,7 +665,7 @@ return res;
 //   只有当半径恰好 12 时采样坐标才相同，调用方负责这个前提。
 fn baseFromRing12(s: array<vec3<f32>, 8>, centerColor: vec3<f32>) -> f32 {
 let e = uniforms.exposureMultiplier;
-let inv = 1.0 / (2.0 * 0.10 * 0.10);
+let inv = 1.0 / (2.0 * 0.25 * 0.25);
 let Lc = luminance(centerColor) * e;
 let L0 = luminance(s[0]) * e;
 let L1 = luminance(s[1]) * e;
@@ -829,8 +829,9 @@ let t = vec2<f32>(uniforms.sourceTexelWidth * r, uniforms.sourceTexelHeight * r)
 let c0 = textureSampleBaseClampToEdge(${tex}, ${samp}, uv).rgb;
 let Lc = luminance(c0) * e;
 
-// σr = 0.10（编码域）：亮度差 0.10 时权重降到 e^-0.5≈0.61，0.30 时降到 0.011
-let inv = 1.0 / (2.0 * 0.10 * 0.10);
+// σr = 0.25（编码域）：亮度差 0.10 时权重 ~0.92，0.30 时 ~0.49，0.60 时 ~0.056。
+// 0.10 太窄，任何纹理 neighbor 都被拒掉，base 恒等于中心像素 → 分层合成没有意义。
+let inv = 1.0 / (2.0 * 0.25 * 0.25);
 
 let a0 = textureSampleBaseClampToEdge(${tex}, ${samp}, uv + vec2<f32>( t.x, 0.0)).rgb;
 let a1 = textureSampleBaseClampToEdge(${tex}, ${samp}, uv + vec2<f32>(-t.x, 0.0)).rgb;
@@ -939,8 +940,8 @@ fn fragmentMain(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   let uv = pos.xy * p.invTarget * p.uvScale + p.uvOffset;
   let s = p.step;
   let Lc = lum(${sampleExpr('uv')});
-  // σ=0.10（编码域）：与 computeLocalBase 同一口径，亮度差 0.30 时权重降到 ~0.011。
-  let inv = 1.0 / (2.0 * 0.10 * 0.10);
+  // σ=0.25（编码域）：与 computeLocalBase 同一口径，0.30 的亮度差仍保留 ~0.49 权重。
+  let inv = 1.0 / (2.0 * 0.25 * 0.25);
   var acc = vec3<f32>(0.0);
   var wsum = 0.0;
 ${tap('', 6)}${tap(' + s', 4)}${tap(' - s', 4)}${tap(' + s * 2.0', 1)}${tap(' - s * 2.0', 1)}
@@ -1032,12 +1033,15 @@ var origLuma = 0.0;
 if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   // P0-2：只有半径恰好 12 时 deband 的 r12 环才与原 9-tap 采样坐标一致；
   // 两个条件都是 uniform，整 draw 一致，不会造成 WGSL 非均匀控制流。
-  let canFuse = FUSED_BASE_ENABLED && uniforms.debandEnabled > 0.5 &&
+  // 1.3.1：2 层用 1.25r 的低频 base，与逐像素 LUT 拉开差距但不抹平细节；
+  //        3/4 层的中低频交给金字塔。
+  let useCoarseBase = uniforms.dualLayerCount > 1.5 && uniforms.dualLayerCount < 2.5;
+  let canFuse = FUSED_BASE_ENABLED && !useCoarseBase && uniforms.debandEnabled > 0.5 &&
                 hasRing12 > 0.5 && abs(uniforms.dualLayerRadius - 12.0) < 0.01;
   if (canFuse) {
     dualBase = baseFromRing12(ring12Samples, rawColor);
   } else {
-    dualBase = computeLocalBase(uv, 1.0);
+    dualBase = computeLocalBase(uv, select(1.0, 1.25, useCoarseBase));
   }
   pyramid = pyramidExtraDetail(uv, dualBase, uniforms.dualLayerCount);
   origLuma = luminance(color * uniforms.exposureMultiplier);
@@ -1117,7 +1121,8 @@ var imgBase = 0.0;
 var imgCascade = 0.0;
 var imgOrigLuma = 0.0;
 if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
-  imgBase = computeLocalBase(sampleUV, 1.0);
+  let useCoarseBase = uniforms.dualLayerCount > 1.5 && uniforms.dualLayerCount < 2.5;
+  imgBase = computeLocalBase(sampleUV, select(1.0, 1.25, useCoarseBase));
   imgCascade = cascadeExtraDetail(sampleUV, imgBase, uniforms.dualLayerCount);
   imgOrigLuma = luminance(sampled.rgb * uniforms.exposureMultiplier);
 }
