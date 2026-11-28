@@ -203,26 +203,14 @@ let b1 = min(bc + e, 1.0);
 let slope = (toneAt(b1) - toneAt(b0)) / max(b1 - b0, 1e-4);
 
 // 压缩区不许把 detail 一起压平 → 下限锁 1；非压缩区跟着 LUT 一起拉伸。
-// 1.3.4：2 层回到 1.2.66 的手感 —— 不封顶斜率、软限幅 0.12、detail 参考处理后图像；
-// 3/4 层保留 1.3.3 的窄带加性参数。两者按层数切换。
-let compat2 = uniforms.dualLayerCount < 2.5;
-var gain = max(slope, 1.0) * uniforms.dualLayerDetail;
-if (!compat2) {
-  // 上限 1.6：暗部 lift 后 toneAt 斜率能到 2~3，不封顶的话暗部纹理会被
-  // 放大成一层「浮雕」——那正是低对比区域看到的虚影。
-  gain = min(gain, 1.6 * uniforms.dualLayerDetail);
-}
+// 1.3.5：1/2/3/4 层统一用 1.2.66 的参数 —— 斜率不封顶、软限幅 0.12。
+// 层数只决定多叠几个带通频段（extraDetail），不再改动 detail 的增益与限幅。
+let gain = max(slope, 1.0) * uniforms.dualLayerDetail;
 
 // detail 软限幅：强边缘 |d| 大，线性放大必出光晕；tanh 把过冲收敛。
-// 2 层沿用 1.2 的 0.12；3/4 层用 0.08（纹理细节 |d| 普遍 <0.05，不受影响；
-// 硬边过冲削掉三分之一，12px 半径上的宽幅亮/暗带因此不再肉眼可见）。
+// 0.12 是 1.2 的取值：纹理细节 |d| 普遍 <0.05，完全不受影响。
 let d = origLuma - bc + extraDetail;
-var dSoft = 0.0;
-if (compat2) {
-  dSoft = 0.12 * tanh(d / 0.12);
-} else {
-  dSoft = 0.08 * tanh(d / 0.08);
-}
+let dSoft = 0.12 * tanh(d / 0.12);
 
 let cap = select(1.0, uniforms.highlightCeiling, uniforms.outputIsHDR > 0.5);
 // 正向 detail 只能吃剩余 headroom：add = room*d/(d+room) 恒 < room，永不越 cap；
@@ -679,9 +667,8 @@ return res;
 //   只有当半径恰好 12 时采样坐标才相同，调用方负责这个前提。
 fn baseFromRing12(s: array<vec3<f32>, 8>, centerColor: vec3<f32>) -> f32 {
 let e = uniforms.exposureMultiplier;
-// σ 与 computeLocalBase 同一口径：2 层 0.10（1.2.66 行为），3/4 层 0.20。
-let sigma = select(0.20, 0.10, uniforms.dualLayerCount < 2.5);
-let inv = 1.0 / (2.0 * sigma * sigma);
+// σ 与 computeLocalBase 同一口径：1.2.66 的 0.10（全层数统一）。
+let inv = 1.0 / (2.0 * 0.10 * 0.10);
 let Lc = luminance(centerColor) * e;
 let L0 = luminance(s[0]) * e;
 let L1 = luminance(s[1]) * e;
@@ -835,9 +822,12 @@ return sharpened * lumaScale;
 //   纹理绑定名三份 shader 各不相同，故用工厂函数生成。
 const makeLocalBaseFn = (tex, samp) => `
 // ★ 真双层：base = 双边滤波后的低频亮度（结果已乘 exposure，与管线同域）
-fn computeLocalBase(uv: vec2<f32>, radiusScale: f32) -> f32 {
+//   sigma：亮度范围权重。主 base 传 0.10（1.2.66 的取值，base 贴得近、detail 更「实」）；
+//   3/4 层的带通探针传 0.20 —— 那里求的是「多宽尺度上的低频」，范围权重放宽才能
+//   让纹理进入带通；用 0.10 会把跨像素差全拒掉，残差恒为 0，3/4 层就等于没开。
+fn computeLocalBase(uv: vec2<f32>, radiusScale: f32, sigma: f32) -> f32 {
 let e = uniforms.exposureMultiplier;
-// radiusScale=1 → 2 层（与旧版逐位一致）；2/4 → 3/4 层的中频/低频尺度。
+// radiusScale=1 → 主 base；0.25/0.5 → 3/4 层的中频/低频探针尺度。
 let r = max(uniforms.dualLayerRadius, 1.0) * radiusScale;
 // ★ 1.2.51：半径按源像素算（原来是画布像素，画布收敛后会变成更大的源范围）
 let t = vec2<f32>(uniforms.sourceTexelWidth * r, uniforms.sourceTexelHeight * r);
@@ -845,10 +835,8 @@ let t = vec2<f32>(uniforms.sourceTexelWidth * r, uniforms.sourceTexelHeight * r)
 let c0 = textureSampleBaseClampToEdge(${tex}, ${samp}, uv).rgb;
 let Lc = luminance(c0) * e;
 
-// σr：2 层沿用 1.2.66 的 0.10（base 更贴近邻域均值，细节更「实」）；
-// 3/4 层用 0.20 —— 0.10 会让跨边邻居全被拒、base 恒等于中心像素，
-// 0.25 又让跨边邻居渗进 base，两种极端都会在 ±r 处留下「复制」。
-let sigma = select(0.20, 0.10, uniforms.dualLayerCount < 2.5);
+// σr = 0.10（编码域，1.2.66）：亮度差 0.05 时权重 ~0.88，0.15 时 ~0.32，0.30 时 ~0.011。
+// 0.25 会让跨边邻居渗进 base，残差在 ±r 处留下「复制」——低对比区域的虚影。
 let inv = 1.0 / (2.0 * sigma * sigma);
 
 let a0 = textureSampleBaseClampToEdge(${tex}, ${samp}, uv + vec2<f32>( t.x, 0.0)).rgb;
@@ -905,10 +893,12 @@ return acc / wsum;
 fn cascadeExtraDetail(uv: vec2<f32>, luma: f32, layers: f32) -> f32 {
 var extra = 0.0;
 if (layers > 2.5) {
-  let mid = computeLocalBase(uv, 0.25);
+  // 带通探针用 0.20 的范围权重（与视频侧金字塔同一口径）：
+  // 这里要的是「某个尺度上的低频」，0.10 会把纹理全拒掉、残差恒为 0。
+  let mid = computeLocalBase(uv, 0.25, 0.20);
   extra += (luma - mid) * 0.55;
   if (layers > 3.5) {
-    let coarse = computeLocalBase(uv, 0.5);
+    let coarse = computeLocalBase(uv, 0.5, 0.20);
     extra += (mid - coarse) * 0.32;
   }
 }
@@ -1057,16 +1047,11 @@ if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   if (canFuse) {
     dualBase = baseFromRing12(ring12Samples, rawColor);
   } else {
-    dualBase = computeLocalBase(uv, 1.0);
+    dualBase = computeLocalBase(uv, 1.0, 0.10);
   }
-  // 1.3.4：2 层沿用 1.2.66 —— detail 参考已 deband/CAS 的图像（观感更「实」）；
-  // 3/4 层必须与 base 同源（rawColor），否则 deband/CAS 的增量会被 detail 再加一遍，
-  // 硬边上等于叠了两层锐化 —— 那正是 1.3.2 在低对比区域看到的虚影。
-  let compat2 = uniforms.dualLayerCount < 2.5;
-  origLuma = select(
-    luminance(rawColor * uniforms.exposureMultiplier),
-    luminance(color * uniforms.exposureMultiplier),
-    compat2);
+  // 1.3.5：全层数统一 1.2.66 口径 —— detail 参考已 deband/CAS 的图像。
+  // base 仍来自 rawColor（1.2 也是这样），差值是 1.2 观感的一部分。
+  origLuma = luminance(color * uniforms.exposureMultiplier);
   cascadeDetail = pyramidExtraDetail(uv, origLuma, uniforms.dualLayerCount);
 }
 color = applyColorPipeline(color, position.xy, dualBase, dualBase);
@@ -1144,7 +1129,7 @@ var imgBase = 0.0;
 var imgCascade = 0.0;
 var imgOrigLuma = 0.0;
 if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
-  imgBase = computeLocalBase(sampleUV, 1.0);
+  imgBase = computeLocalBase(sampleUV, 1.0, 0.10);
   imgOrigLuma = luminance(sampled.rgb * uniforms.exposureMultiplier);
   imgCascade = cascadeExtraDetail(sampleUV, imgOrigLuma, uniforms.dualLayerCount);
 }

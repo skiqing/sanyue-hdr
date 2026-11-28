@@ -406,7 +406,7 @@ test('P1-2：computeLocalBase 只在双层分支内，视频侧是融合失败�
   // 图片 shader 没有 deband，仍直接在双层分支里算 9-tap
   assert.ok(/if \(uniforms\.dualLayerEnabled > 0\.5 && uniforms\.dualLayerMode > 0\.5\) \{[\s\S]{0,160}?computeLocalBase\(/.test(content));
   // P0-2：视频侧优先复用 deband 的 r12 环，只有不能融合时才补 9-tap
-  assert.match(content, /if \(canFuse\) \{\s*\n\s*dualBase = baseFromRing12\([^)]*\);\s*\n\s*\} else \{\s*\n\s*dualBase = computeLocalBase\(uv, 1\.0\);/);
+  assert.match(content, /if \(canFuse\) \{\s*\n\s*dualBase = baseFromRing12\([^)]*\);\s*\n\s*\} else \{\s*\n\s*dualBase = computeLocalBase\(uv, 1\.0, 0\.10\);/);
   assert.ok(!content.includes('let dualBase = computeLocalBase('));
   assert.ok(!content.includes('let imgBase = computeLocalBase('));
 });
@@ -2436,7 +2436,7 @@ test('P0-2：deband/双边 base 复用仅在半径 12 且两条链都开启时�
   assert.match(content, /hasRing12 > 0\.5 && abs\(uniforms\.dualLayerRadius - 12\.0\) < 0\.01/);
   assert.match(content, /baseFromRing12\(ring12Samples, rawColor\)/);
   // 早退分支不带 r12 样本，必须保留原来的 9-tap 回退
-  assert.match(content, /else \{\s*\n\s*dualBase = computeLocalBase\(uv, 1\.0\);/);
+  assert.match(content, /else \{\s*\n\s*dualBase = computeLocalBase\(uv, 1\.0, 0\.10\);/);
 });
 
 test('回归：HDR 开关等即时路径在未标脏时也必须真正写盘', async () => {
@@ -4937,16 +4937,18 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
   // 替换式写法在硬边处就是宽幅亮/暗重影。
   assert.match(shader, /extra \+= \(luma - mid\) \* 0\.55;/);
   assert.match(shader, /extra \+= \(mid - coarse\) \* 0\.32;/);
-  // 1.3.4：2 层回到 1.2.66 的手感，3/4 层保留 1.3.3 的虚影防护，按层数切换：
-  //   σ 0.10 / dSoft 0.12 / 斜率不封顶 / detail 参考处理后 color（2 层）
-  //   σ 0.20 / dSoft 0.08 / 斜率封顶 1.6 / detail 参考 rawColor（3/4 层）
-  assert.match(shader, /let compat2 = uniforms\.dualLayerCount < 2\.5;/);
-  assert.match(shader, /select\(0\.20, 0\.10, uniforms\.dualLayerCount < 2\.5\)/);
-  assert.match(shader, /if \(compat2\) \{\s*dSoft = 0\.12 \* tanh\(d \/ 0\.12\);/, '2 层软限幅回 1.2 的 0.12');
-  assert.match(shader, /dSoft = 0\.08 \* tanh\(d \/ 0\.08\);/, '3/4 层保留 0.08');
-  assert.match(shader, /gain = min\(gain, 1\.6 \* uniforms\.dualLayerDetail\);/, '3/4 层斜率封顶');
-  assert.match(shader, /luminance\(color \* uniforms\.exposureMultiplier\)/, '2 层参考处理后图像');
-  assert.match(shader, /luminance\(rawColor \* uniforms\.exposureMultiplier\)/, '3/4 层参考 rawColor');
+  // 1.3.5：1/2/3/4 层统一 1.2.66 的 detail 参数 ——
+  //   σ 0.10 / dSoft 0.12 / 斜率不封顶 / detail 参考处理后 color。
+  //   层数只决定多叠几个带通频段，不再切换 detail 的参数。
+  assert.ok(!shader.includes('let compat2'), '不再按层数切换 detail 参数');
+  assert.match(shader, /let dSoft = 0\.12 \* tanh\(d \/ 0\.12\);/);
+  assert.ok(!shader.includes('1.6 * uniforms.dualLayerDetail'), '1.2 的斜率不封顶');
+  assert.match(shader, /let inv = 1\.0 \/ \(2\.0 \* 0\.10 \* 0\.10\);/);
+  assert.match(shader, /let gain = max\(slope, 1\.0\) \* uniforms\.dualLayerDetail;/);
+  assert.match(shader, /origLuma = luminance\(color \* uniforms\.exposureMultiplier\);/);
+  // 带通探针必须显式放宽范围权重，否则残差恒 0、3/4 层等于没开
+  assert.match(shader, /computeLocalBase\(uv, 0\.25, 0\.20\)/);
+  assert.match(shader, /computeLocalBase\(uv, 0\.5, 0\.20\)/);
   // 金字塔步长必须是稠密核（0.25r），L2 的步长也不能拿源像素当 L1 纹理像素用
   const rnd = read('src/content/renderers.js');
   assert.match(rnd, /const s1 = \(0\.25 \* r\) \/ srcW;/);
@@ -4961,7 +4963,7 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
   assert.match(shader, /@group\(0\) @binding\(5\) var pyramidL1/);
   assert.match(shader, /applyOutputStage\(color, imgBase, imgOrigLuma, imgCascade\)/);
   // 1.3.1：2/3/4 层共用同一个 base —— 层数不参与色调映射，只决定叠加几个带通频段
-  assert.match(shader, /dualBase = computeLocalBase\(uv, 1\.0\)/);
+  assert.match(shader, /dualBase = computeLocalBase\(uv, 1\.0, 0\.10\)/);
   const sharedRes = read('src/content/shared-resources.js');
   assert.match(sharedRes, /getPyramidPipeline\(kind\)/);
   const renderers = read('src/content/renderers.js');
