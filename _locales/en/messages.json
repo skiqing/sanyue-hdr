@@ -731,6 +731,14 @@
       "description": "Diagnostics completion (1.2.39)",
       "message": "Connection"
    },
+   "diagUiVersion": {
+      "description": "Popup build identity (1.3.12)",
+      "message": "Popup"
+   },
+   "diagUiVersionValue": {
+      "description": "Popup version value (1.3.12)",
+      "message": "{v} (popup itself)"
+   },
    "diagSourceOk": {
       "description": "Diagnostics completion (1.2.39)",
       "message": "script {v}"

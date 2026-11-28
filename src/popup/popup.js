@@ -49,6 +49,7 @@
     diagLayers: document.getElementById('diag-layers'),
     diagHdr: document.getElementById('diag-hdr'),
     diagSource: document.getElementById('diag-source'),
+    diagUiVersion: document.getElementById('diag-ui-version'),
     diagCounts: document.getElementById('diag-counts'),
     diagError: document.getElementById('diag-error'),
     diagErrorRow: document.getElementById('diag-error-row'),
@@ -179,7 +180,10 @@
   // 1.2.39：state = idle | ok | timeout | no_receiver | unsupported
   let lastConn = { state: 'idle', version: '' };
   let lastSave = { state: 'idle', text: '' };
-  let settingsLoadFailed = false;  // P0-4：读取失败时禁止写盘，避免覆盖用户配置
+  // P0-4：读取失败时禁止写盘，避免覆盖用户配置。
+  // 1.3.12：初值改为 true —— 监听器现在先于 loadSettings 绑定，
+  //   「加载尚未完成」这段窗口里同样不能写盘，否则会用默认值盖掉真实配置。
+  let settingsLoadFailed = true;
 
   function t(key, fallback) {
     return chrome.i18n.getMessage(key) || fallback;
@@ -442,8 +446,19 @@
   }
 
   async function loadSettings() {
+    // 1.3.12：记下进入时的改动代次。body.booting 拦住了鼠标，但键盘/Tab
+    //   仍可能在加载窗口内改值；那种情况下绝不能用磁盘值把输入盖掉。
+    const dirtyAtStart = _dirtyVersion;
     try {
-      const response = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.GET_SETTINGS });
+      // 1.3.12：必须带超时。MV3 的 service worker 可能处于启动/挂起边界，
+      //   sendMessage 若一直不 settle，旧代码的 await 会永久挂起 ——
+      //   init 卡死在这一行，后面的 setupListeners 永不执行，
+      //   表现就是「打开 popup 后所有控件完全没反应」。
+      const response = await Promise.race([
+        chrome.runtime.sendMessage({ type: MESSAGE_TYPES.GET_SETTINGS }),
+        new Promise((_, reject) => setTimeout(
+          () => reject(new Error('读取设置超时（service worker 未响应）')), 1500)),
+      ]);
       if (!response || !response.settings) throw new Error('空设置响应');
       settings = normalize(response.settings);
       settingsLoadFailed = false;
@@ -453,6 +468,11 @@
       console.error('Failed to load settings:', e);
       settingsLoadFailed = true;
       settings = HDRSettings.deepClone(DEFAULT_SETTINGS);
+    }
+    if (_dirtyVersion !== dirtyAtStart) {
+      // 加载期间用户已经改过参数：保留界面上的值，不去覆盖，也不谎报「已保存」。
+      setSaveState('dirty');
+      return;
     }
     render();
     if (settingsLoadFailed) {
@@ -1723,6 +1743,13 @@
     }
     add('diagSource', tr('diagSource', '连接状态'), source);
 
+    // ①-b 界面版本（1.3.12）
+    // 「连接状态」里的版本号来自内容脚本，只能证明页面里的脚本；用户重载扩展后
+    // 如果 popup 仍是旧版，那一行会照旧显示旧号，看不出差别。这里直接把 popup
+    // 自身的 manifest 版本摆出来：它和刚重载的版本不一致，就说明界面没换新。
+    add('diagUiVersion', tr('diagUiVersion', '界面版本'),
+      EXT_VERSION ? diagFill(tr('diagUiVersionValue', '{v}（popup 自身）'), { v: EXT_VERSION }) : '');
+
     // ② 取帧路径（多视频页面标明是第几个，避免截图指向别的渲染器）
     let pathText = '';
     if (v && v.path) {
@@ -2142,22 +2169,54 @@
   async function init() {
     applyRanges();
     applyI18n();
+    // 1.3.12：顺序是「先绑监听器，再拉数据」。
+    // 旧顺序 await loadSettings() 在前，只要 storage / service worker 这一环
+    // 不 settle（超时、SW 休眠、消息丢），setupListeners 就永远不执行，
+    // 整页控件一起变死 —— 用户看到的就是「拖分层合成完全没反应」。
+    // 现在监听器无条件先绑上；数据失败只影响显示值，且 settingsLoadFailed
+    // 初值为 true，加载完成前任何写盘都会被拦住。
+    setupListeners();
+
+    // 1.3.12：读取设置期间锁住交互。没有这层保护，用户在加载完成前拖的值
+    // 会被随后的 render() 用磁盘值覆盖 —— 表现就是「拖了一下又自己弹回去」。
+    // 加载通常只有几十毫秒，最长 1.5s（超时），不会让界面变卡。
+    document.body.classList.add('booting');
+
     // 1.3.10：设置是全局的，与当前标签页是否支持增强无关。
     // 旧逻辑在 chrome:// / edge:// 页提前 return，既不 loadSettings 也不
     // setupListeners —— 所有控件都是死的，面板还停在 DEFAULT_SETTINGS（2 层），
     // 用户看到的就是「分层合成没反应」和「重开又回到 2 层」。
-    await loadSettings();
-    setupListeners();
-    renderProfiles(await readProfiles());
+    try {
+      await loadSettings();
+    } catch (e) {
+      // loadSettings 自身已兜底，这里是最后一道：绝不让异常冒到 init 外面
+      console.error('[HDR Vision] loadSettings 未预期失败:', e);
+    } finally {
+      // 无论成功、失败还是超时，都必须解锁，否则界面会永久不可点
+      document.body.classList.remove('booting');
+    }
 
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab?.url || tab.url.startsWith('chrome://') || tab.url.startsWith('edge://')) {
-      lastConn = { state: 'unsupported', version: '' };
+    try {
+      renderProfiles(await readProfiles());
+    } catch (e) {
+      console.error('[HDR Vision] 读取预设失败:', e);
+    }
+
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!tab?.url || tab.url.startsWith('chrome://') || tab.url.startsWith('edge://')) {
+        lastConn = { state: 'unsupported', version: '' };
+        updateStatus('unavailable');
+        if (typeof renderDiagnostics === 'function') renderDiagnostics();
+        return;
+      }
+      await fetchStatus();
+    } catch (e) {
+      console.error('[HDR Vision] 读取页面状态失败:', e);
+      lastConn = { state: 'no_receiver', version: '' };
       updateStatus('unavailable');
       if (typeof renderDiagnostics === 'function') renderDiagnostics();
-      return;
     }
-    await fetchStatus();
   }
 
   // ★ 模块脚本可能晚于 DOMContentLoaded 执行，此时不要再等一次事件

@@ -5049,8 +5049,11 @@ test('回归 1.3.10：不支持页面仍加载设置并绑定控件', () => {
   const load = init.indexOf('await loadSettings();');
   const setup = init.indexOf('setupListeners();');
   const guard = init.indexOf("tab.url.startsWith('chrome://')");
-  assert.ok(load > 0 && setup > load && guard > setup,
-    'loadSettings / setupListeners 必须在 chrome:// 提前返回之前执行');
+  // 1.3.12：setupListeners 必须排在 loadSettings 之前。
+  // loadSettings 依赖 sendMessage，若该 Promise 不 settle，旧顺序会让
+  // init 永久挂起、监听器永不绑定 —— 整页控件全死。
+  assert.ok(setup > 0 && load > setup && guard > load,
+    'setupListeners 必须先于 loadSettings 绑定，两者都在 chrome:// 检查之前执行');
 });
 
 test('回归 1.3.11：range 命中区至少 20px，轨道视觉仍为 4px', () => {
@@ -5064,4 +5067,42 @@ test('回归 1.3.11：range 命中区至少 20px，轨道视觉仍为 4px', () =
   assert.match(css, /::-webkit-slider-runnable-track\s*\{[\s\S]*?height:\s*4px/,
     '可视轨道仍保持 4px 细线');
   assert.match(css, /::-moz-range-track\s*\{[\s\S]*?height:\s*4px/);
+});
+
+test('回归 1.3.12：popup 初始化不会因 sendMessage 挂起而整页失效', () => {
+  const src = read('src/popup/popup.js');
+
+  // ① 读设置必须有超时，不能用裸 await
+  const start = src.indexOf('async function loadSettings()');
+  assert.ok(start > 0);
+  const block = src.slice(start, src.indexOf('function hdrDisplayActive', start));
+  assert.match(block, /Promise\.race\(/, 'loadSettings 必须用 Promise.race 加超时');
+  assert.match(block, /setTimeout\(/, '超时兜底必须存在');
+  assert.match(block, /读取设置超时/, '超时要给出可读原因，便于诊断');
+  assert.doesNotMatch(block, /const response = await chrome\.runtime\.sendMessage\(\{ type: MESSAGE_TYPES\.GET_SETTINGS \}\);/,
+    '不允许保留无超时的裸 await');
+
+  // ② 监听器先绑、数据后拉
+  const initStart = src.indexOf('  async function init() {');
+  const init = src.slice(initStart, src.indexOf('\n  }', initStart) + 4);
+  assert.ok(init.indexOf('setupListeners();') < init.indexOf('await loadSettings();'),
+    'setupListeners 必须在 await loadSettings 之前');
+
+  // ③ 写盘护栏初值为 true：加载完成前不许写盘，防止默认值覆盖真实配置
+  assert.match(src, /let settingsLoadFailed = true;/, '加载未完成时必须默认禁止写盘');
+
+  // ④ 诊断里能看到 popup 自身版本，用于区分「代码没生效」和「功能有问题」
+  assert.match(src, /diagUiVersion: document\.getElementById\('diag-ui-version'\)/);
+  assert.match(src, /add\('diagUiVersion'/);
+  const html = read('src/popup/popup.html');
+  assert.match(html, /id="diag-ui-version"/, '诊断行必须有对应 DOM 节点');
+
+  // ⑤ 加载期间锁交互：否则加载结果会覆盖用户刚拖的值（拖了又弹回）
+  assert.match(src, /document\.body\.classList\.add\('booting'\)/);
+  assert.match(src, /document\.body\.classList\.remove\('booting'\)/,
+    'booting 必须在 finally 里解除，失败/超时都不能把界面锁死');
+  const css = read('src/popup/popup.css');
+  assert.match(css, /body\.booting \.app\s*\{[\s\S]*?pointer-events:\s*none/);
+  // 加载期间若用户已经改过值，不许用磁盘值覆盖
+  assert.match(src, /if \(_dirtyVersion !== dirtyAtStart\)/);
 });
