@@ -655,10 +655,6 @@
       "description": "Diagnostics (1.2.52)",
       "message": "display not measured"
    },
-   "diagPaddedYes": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "Yes · {coded} → {visible}"
-   },
    "diagPaddedNo": {
       "description": "Diagnostics (1.2.38)",
       "message": "No"
@@ -674,6 +670,10 @@
    "diagPaddedProbeFail": {
       "description": "Diagnostics (1.2.64)",
       "message": "not measured · not cropped"
+   },
+   "diagPaddedNoCrop": {
+      "description": "Diagnostics (1.2.65)",
+      "message": "yes · {coded} → {visible} · nothing to trim (measured)"
    },
    "diagPaddedModelBottom": {
       "description": "Diagnostics (1.2.62)",

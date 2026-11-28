@@ -24,6 +24,9 @@ const EXTERNAL_RETRY_MAX_MS = 600000;
 //   补齐行的物理特征很稳定：色度平面被清零 → 转 RGB 是纯绿，且整行均匀。
 //   做法：把纹理首/尾各 32 行渲染到离屏目标读回来，数「整行绿偏」的行数。
 //   探不到时一律不裁 —— 宁可留一条绿线，不可让画面错位。
+// ★ 1.2.65：1.2.64 又把「解码器元数据」排在了实测前面，而它说不出偏移在哪一侧
+//   （Chrome 的 visibleRect 恒为 top=0）。B 站 1080p 的补齐在顶部，于是底部被裁、
+//   绿线留着、画面整体上移 8 行。顺序改回：像素实测 → 16 对齐推算 → 不裁。
 const PAD_PROBE_COLS = 32;
 const PAD_PROBE_ROWS = 32;
 // uniform 数组下标（顺序由 shaders.js 的 UNIFORM_FIELDS 决定，测试钉住）
@@ -408,51 +411,47 @@ class VideoRenderer {
   //   1080p 的 coded 高度是 1088（16 对齐），Chrome 的 importExternalTexture 会把
   //   多出来的行一起给出来，而这些行在 YUV 里是「chroma 被清零」→ 纯绿。
   //   drawImage 与 new VideoFrame() 都只暴露 visibleRect，所以 _detectTopGreenBand
-  //   和 probe.padded 全看不见它：B 站 1080p 实测正是「绿边检测：未检出」，画面上沿
-  //   却有一条 8 行纯绿。
-  //   唯一不依赖 Chrome 内部实现的办法是按编码对齐推算：texH = align16(可见高)。
-  //   多出的行落在哪一侧 API 不会说，按实测（绿边出现在上沿）算在顶部；
-  //   probe 可信时以它的 visibleRect 为准 —— 那是真实答案。
-  // ★ 1.2.64：补齐行的唯一来源是实测（_padUV）。没有测量结果就不裁。
-  //   1.2.63 的模型本身是对的（采样窗 = 可见区），错的只是那个 16 —— 它是常量。
-  //   现在 top/bottom 用 uv 表达，采样时完全不需要知道纹理真实高度，
-  //   只在显示时按「内容占可见高度」反推 texH，把 uv 换算成行给人看。
+  //   看不见它：B 站 1080p 实测正是「绿边检测：未检出」，画面上沿却有一条纯绿。
+  //   多出的行落在哪一侧，API 不会说，也不肯说（见下）。
+  // ★ 1.2.65：补齐行「在哪一侧」只能由像素说了算。
+  //   1.2.64 让解码器元数据（VideoFrame.codedHeight / visibleRect.top）优先，这个顺序是错的：
+  //   Chrome 的 visibleRect 恒定报 top = 0，它只说得出「coded 比可见高 8 行」，
+  //   说不出这 8 行在头上还是脚下。B 站 1080p 恰好是「补齐在顶部」——
+  //   于是 1.2.64 把底部 8 行当补齐裁掉、顶部那条绿线原样留着，
+  //   还顺带把整幅画面上移了 8 行（这就是「分层」）。
+  //   像素实测是唯一同时给出「几行」和「哪一侧」的来源，因此它必须优先。
+  //   其次才轮到「16 对齐 → 一定没有补齐」这种可证明的推算；探针没结果就不裁。
   _externalPad() {
     const h = this.video?.videoHeight || this._srcH || 0;
     const none = { texH: 0, top: 0, bottom: 0, topUV: 0, bottomUV: 0, measured: false };
     if (!this.useExternalTexture || !h) return none;
-    const probe = this.probe || {};
-    const probeH = probe.visibleHeight || 0;
-    // 探针（VideoFrame）能给出 visibleRect 时优先用它：那是解码器自己报的偏移，
-    // 比像素测量更权威（像素测量只能看到「绿」，看不到「为什么绿」）。
-    if (probe.padded && probe.codedHeight > h && Math.abs(probeH - h) <= 1) {
-      const top = Math.max(0, Math.min(probe.visibleTop || 0, probe.codedHeight - h));
+
+    // 1) 可见高已 16 对齐：编码器只会往上补到下一个 16 的倍数，而它自己就是倍数，
+    //    所以 coded == visible，必定没有补齐行（4K / 720p 走这里）。
+    //    放在实测之前是刻意的：它挡的是「上一支片子的 _padUV 还没清干净」这类脏数据。
+    if (h % 16 === 0) return { texH: h, top: 0, bottom: 0, topUV: 0, bottomUV: 0, measured: true };
+
+    // 2) GPU 实测（_padUV 由 _runPadProbe 写入，top/bottom 各自独立）
+    const uv = this._padUV;
+    if (uv && (uv.top > 0 || uv.bottom > 0)) {
+      const visScale = Math.max(0.05, 1 - uv.top - uv.bottom);
+      const texH = Math.round(h / visScale);
+      const top = Math.round(uv.top * texH);
       return {
-        texH: probe.codedHeight,
+        texH,
         top,
-        bottom: probe.codedHeight - h - top,
-        topUV: top / probe.codedHeight,
-        bottomUV: (probe.codedHeight - h - top) / probe.codedHeight,
+        bottom: Math.max(0, texH - h - top),
+        topUV: uv.top,
+        bottomUV: uv.bottom,
         measured: true,
       };
     }
-    // 16 对齐的高度没有补齐行，一个像素都不裁（4K / 720p 走这里）。
-    if (h % 16 === 0) return { texH: h, top: 0, bottom: 0, topUV: 0, bottomUV: 0, measured: true };
-    const uv = this._padUV;
-    if (!uv || !(uv.top > 0 || uv.bottom > 0)) {
-      return { texH: h, top: 0, bottom: 0, topUV: 0, bottomUV: 0, measured: false };
+    // 3) 探针跑完且一行都没数到：这个源真的没有补齐行（HEVC / AV1 常见）
+    if (this._padProbeState === 'done') {
+      return { texH: h, top: 0, bottom: 0, topUV: 0, bottomUV: 0, measured: true };
     }
-    const visScale = Math.max(0.05, 1 - uv.top - uv.bottom);
-    const texH = Math.round(h / visScale);
-    const top = Math.round(uv.top * texH);
-    return {
-      texH,
-      top,
-      bottom: Math.max(0, texH - h - top),
-      topUV: uv.top,
-      bottomUV: uv.bottom,
-      measured: true,
-    };
+    // 4) 还没测完 / 测失败：不裁。宁可留一条绿线，也不要把画面整体挪 8 行。
+    return { texH: h, top: 0, bottom: 0, topUV: 0, bottomUV: 0, measured: false };
   }
 
   // ★ 1.2.64：探一次补齐行。只在「外部纹理 + 高度非 16 对齐」时可能发生，
@@ -499,10 +498,16 @@ class VideoRenderer {
         top: await this._probePadStrip(1),
         bottom: await this._probePadStrip(-1),
       }));
-      if (res) {
-        top = res.top || 0;
-        bottom = res.bottom || 0;
+      // ★ 1.2.65：null = 这次根本没跑起来（管线还在异步编译 / 纹理还没建好），
+      //   它和「跑起来了但一行绿都没数到」是两件事。旧实现把两者都当 0，
+      //   于是启动瞬间的一次「跑不起来」会把「没有补齐行」永久钉死。
+      if (res && res.top != null && res.bottom != null) {
+        top = res.top;
+        bottom = res.bottom;
         ok = true;
+        // 解码器说 coded 比可见高，像素却一行绿都数不到 —— 两边矛盾，按没测到处理。
+        const apiPad = !!(this.probe?.padded && this.probe.codedHeight > this._srcH + 1);
+        if (!top && !bottom && apiPad) ok = false;
       }
     } catch (e) {
       ok = false;
@@ -539,11 +544,12 @@ class VideoRenderer {
     this._requestRepaint();
   }
 
-  // 渲染纹理首（dir>0）或尾（dir<0）32 行并读回，返回「从边缘起连续绿偏的行数」
+  // 渲染纹理首（dir>0）或尾（dir<0）32 行并读回，返回「从边缘起连续绿偏的行数」。
+  // ★ 1.2.65：跑不起来时返回 null（不是 0）—— 0 是「数过了，没有」，两者不能混。
   async _probePadStrip(dir) {
     const shared = this.shared;
     const pipeline = shared.getProbePipeline(this.useExternalTexture);
-    if (!pipeline) return 0;
+    if (!pipeline) return null;
     const W = PAD_PROBE_COLS;
     const H = PAD_PROBE_ROWS;
     const { texture, buffer } = shared.getProbeTargets();
@@ -589,7 +595,7 @@ class VideoRenderer {
         ],
       });
     } else {
-      if (!this.videoTexture) return 0;
+      if (!this.videoTexture) return null;
       bindGroup = this.device.createBindGroup({
         layout: shared.getCopyLayout(),
         entries: [

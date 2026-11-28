@@ -4716,6 +4716,54 @@ test('1.2.64 行为：没有实测结果就一个像素都不裁，有结果才�
   })).top, 0);
 });
 
+test('1.2.65 行为：补齐在哪一侧由像素决定，API 元数据不得抢答', () => {
+  const R = loadRenderRuntime();
+  const pad = R.VideoRenderer.prototype._externalPad;
+  const mk = (o) => Object.assign({ useExternalTexture: true }, o);
+
+  // B 站 1080p 的真实形态：coded 1088 / visible 1080 / visibleRect.top = 0，
+  // 但补齐行落在**顶部**。Chrome 的 visibleRect 永远报 top=0 —— 它只说得出
+  // 「多了 8 行」，说不出在哪头。1.2.64 据此裁底部，结果绿线留着、画面整体上移。
+  const apiOnly = pad.call(mk({
+    video: { videoHeight: 1080 },
+    _srcH: 1080,
+    probe: { padded: true, codedHeight: 1088, visibleHeight: 1080, visibleTop: 0 },
+    _padProbeState: 'running',
+  }));
+  assert.equal(apiOnly.top, 0, 'API 说不出偏移在哪一侧，不许据此裁');
+  assert.equal(apiOnly.measured, false, '未实测 = 未知，不是「无需裁」');
+
+  // 实测说顶部 8 行 → 必须裁顶部，采样窗从 8/1088 开始
+  const measured = pad.call(mk({
+    video: { videoHeight: 1080 },
+    _srcH: 1080,
+    probe: { padded: true, codedHeight: 1088, visibleHeight: 1080, visibleTop: 0 },
+    _padUV: { top: 8 / 1088, bottom: 0 },
+    _padProbeState: 'done',
+  }));
+  assert.equal(measured.top, 8, '实测顶部 8 行就必须裁顶部');
+  assert.equal(measured.bottom, 0);
+  assert.equal(measured.texH, 1088);
+  assert.ok(Math.abs(measured.topUV - 8 / 1088) < 1e-9);
+
+  // 探针跑完、一行都没数到 → 这个源真的没有补齐行，可以报「已确认」
+  const clean = pad.call(mk({
+    video: { videoHeight: 1080 },
+    _srcH: 1080,
+    probe: { padded: true, codedHeight: 1088 },
+    _padProbeState: 'done',
+  }));
+  assert.equal(clean.top + clean.bottom, 0);
+  assert.equal(clean.measured, true);
+
+  // 探针失败 → 仍然不裁，但必须报「未知」，不能冒充「确认无需裁」
+  const failed = pad.call(mk({
+    video: { videoHeight: 1080 }, _srcH: 1080, _padProbeState: 'failed',
+  }));
+  assert.equal(failed.top + failed.bottom, 0);
+  assert.equal(failed.measured, false);
+});
+
 test('1.2.64 行为：_countGreenRows 只数「从边缘起连续、整行绿偏」的行', () => {
   const R = loadRenderRuntime();
   const count = R.VideoRenderer.prototype._countGreenRows;
@@ -4750,8 +4798,7 @@ test('1.2.64 行为：_countGreenRows 只数「从边缘起连续、整行绿偏
   assert.equal(count.call({}, build([[0.5, 0.5, 0.5]]), W, H), 0);
 });
 
-test('1.2.64 契约：探针走共享离屏通路、有重试与不裁兜底，诊断与弹窗同步', () => {
-  const renderers = read('src/content/renderers.js');
+test('1.2.64 契约：探针走共享离屏通路、有重试与不裁兜底，诊断与弹窗同步', () => {  const renderers = read('src/content/renderers.js');
 
   // 常量必须已经消失 —— 它的存在本身就是「靠猜」的证据
   assert.ok(renderers.indexOf('EXT_PAD_TOP') < 0, '不许再留补齐行常量');
@@ -4774,6 +4821,16 @@ test('1.2.64 契约：探针走共享离屏通路、有重试与不裁兜底，�
   // 采样窗用 uv 表达，offset 一起乘 visScale（contain 留边时不多移）
   assert.match(renderers, /uvScaleY \*= visScale;/);
   assert.match(renderers, /uvOffsetY = uvOffsetY \* visScale \+ pad\.topUV;/);
+
+  // ★ 1.2.65：探针「跑不起来」必须和「数到 0 行」分开 ——
+  //   否则启动瞬间的一次失败（管线还没编译好）会把「没有补齐行」永久钉死。
+  assert.match(renderers, /if \(!pipeline\) return null;/);
+  assert.match(renderers, /res\.top != null && res\.bottom != null/);
+  // 补齐在哪一侧不许再由解码器元数据决定（它恒报 visibleTop = 0）
+  const padStart = renderers.indexOf('  _externalPad() {');
+  const padFn = renderers.slice(padStart, renderers.indexOf('_maybeProbePad(', padStart));
+  assert.ok(padFn.indexOf('probe.padded') < 0, '_externalPad 不许再读 probe.padded 决定裁哪侧');
+  assert.ok(padFn.indexOf('this._padUV') >= 0, '_externalPad 必须用实测的 _padUV');
 
   const d0 = renderers.indexOf('  readDiagnostics() {');
   const d1 = renderers.indexOf('  destroy() {', d0);

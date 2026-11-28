@@ -1847,21 +1847,24 @@
     //   extPadTop 是 external 纹理实际多出来的行（按 16 对齐推算，已从采样范围里裁掉）。
     let paddedText = '';
     if (v) {
-      if (v.padded) {
-        paddedText = diagFill(tr('diagPaddedYes', '是 · {coded} → {visible}'),
-          { coded: v.coded || '?', visible: v.visible || '?' });
-      } else if (v.extPadTop > 0) {
+      // ★ 1.2.65：以「实际裁了几行」为准。1.2.64 把 v.padded 排在最前面，于是
+      //   元数据说「多 8 行」时就报「是」，而那一版很可能一行都没裁（或裁错侧）。
+      if (v.extPadTop > 0) {
         paddedText = diagFill(tr('diagPaddedModel', '是 · 顶部裁 {n} 行（GPU 实测）'),
           { n: v.extPadTop });
       } else if (v.extPadBottom > 0) {
         paddedText = diagFill(tr('diagPaddedModelBottom', '是 · 底部裁 {n} 行（GPU 实测）'),
           { n: v.extPadBottom });
       } else if (v.padProbe === 'running') {
-        // ★ 1.2.64：补齐行是实测的，测量还没回来时不能报「否」——那会被读成
-        //   「已确认没有补齐」，而实际上此时一个像素都没裁。
+        // 测量还没回来时不能报「否」——那会被读成「已确认没有补齐」，
+        // 而实际上此时一个像素都没裁。
         paddedText = tr('diagPaddedProbing', '测量中…');
       } else if (v.padProbe === 'failed') {
         paddedText = tr('diagPaddedProbeFail', '未测到 · 未裁（保留原样）');
+      } else if (v.padded) {
+        // 解码器元数据说 coded 更大，但像素上一行绿都没数到 → 外部纹理已经只给可见区
+        paddedText = diagFill(tr('diagPaddedNoCrop', '是 · {coded} → {visible} · 实测无需裁'),
+          { coded: v.coded || '?', visible: v.visible || '?' });
       } else {
         paddedText = tr('diagPaddedNo', '否');
       }

@@ -655,10 +655,6 @@
       "description": "Diagnostics (1.2.52)",
       "message": "显示尺寸未测"
    },
-   "diagPaddedYes": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "是 · {coded} → {visible}"
-   },
    "diagPaddedNo": {
       "description": "Diagnostics (1.2.38)",
       "message": "否"
@@ -674,6 +670,10 @@
    "diagPaddedProbeFail": {
       "description": "Diagnostics (1.2.64)",
       "message": "未测到 · 未裁（保留原样）"
+   },
+   "diagPaddedNoCrop": {
+      "description": "Diagnostics (1.2.65)",
+      "message": "是 · {coded} → {visible} · 实测无需裁"
    },
    "diagPaddedModelBottom": {
       "description": "Diagnostics (1.2.62)",
