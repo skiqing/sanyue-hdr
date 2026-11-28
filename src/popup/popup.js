@@ -1737,10 +1737,19 @@
       } else if (!drawn && !cbFps) {
         paceText = tr('diagPaceIdle', '未出帧');
       } else {
-        paceText = Math.abs(cbFps - drawFps) < 0.6
+        // ★ 1.2.56：倍速先报。45fps 在 1.5× 下正好是 30fps 源，不报倍速就会被当成掉帧。
+        const rate = v.playbackRate || 1;
+        if (rate >= 1.05 || rate <= 0.95) {
+          paceText += diagFill(tr('diagPaceSpeed', '{rate}×'), { rate: rate }) + ' · ';
+        }
+        paceText += Math.abs(cbFps - drawFps) < 0.6
           ? diagFill(tr('diagPaceRate', '{fps} fps'), { fps: cbFps.toFixed(1) })
           : diagFill(tr('diagPaceRates', '回调 {cb} · 实画 {draw}'),
             { cb: cbFps.toFixed(1), draw: drawFps.toFixed(1) });
+        // 源帧率：有了它，「应到帧率」= 源 × 倍速，可直接看出回调是否已丢
+        if (v.srcFps > 0) {
+          paceText += diagFill(tr('diagPaceSrcFps', '（源 {src}）'), { src: v.srcFps });
+        }
         paceText += ' ' + diagFill(tr('diagPaceDrawn', '· 已画 {drawn}'), { drawn: drawn });
         // presented 只作对照：它可能包含同一帧的重复上屏，和回调数不必相等
         if (v.presentedFrames > 0 && Math.abs(v.presentedFrames - drawn) > 2) {
@@ -1756,6 +1765,16 @@
           paceText += ' ' + diagFill(tr('diagPaceGap', '· 漏画 {n} 帧（已跟上）'), { n: gap });
         }
       }
+      // ★ 1.2.56：单帧提交耗时 ÷ 帧间隔 = 余量。这是唯一能回答「再快还行不行」的数：
+      //   管线 48ms 只说明有 2 帧在途，单帧 9.8/22.2ms 才说明我们只用了 44%。
+      if (!v.paused && v.renderMs > 0 && v.frameBudgetMs > 0) {
+        paceText += ' ' + diagFill(tr('diagPaceRender', '· 单帧 {ms}/{budget}ms'),
+          { ms: v.renderMs, budget: v.frameBudgetMs });
+        if (v.renderMs >= v.frameBudgetMs * 0.9) {
+          paceText += ' ' + tr('diagPaceRenderHot', '· 到顶');
+        }
+      }
+      // 管线放在最后：它是媒体侧延迟，不是我们的开销，先看自己的数再看它
       if (!v.paused && v.procMs > 0) {
         paceText += ' ' + diagFill(tr('diagPaceProc', '· 管线 {ms}ms'), { ms: v.procMs });
       }

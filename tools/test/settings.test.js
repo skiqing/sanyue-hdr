@@ -4059,7 +4059,8 @@ test('1.2.53 契约：诊断报出降级倒计时与帧时序，弹窗有对应�
 
   // 内容脚本必须在渲染循环里真的记账，不能只是有字段
   assert.match(renderers, /this\._noteFrameMetadata\(metadata, now\)/);
-  assert.match(renderers, /if \(this\._renderFrame\(\)\) this\._framesDrawn\+\+/);
+  assert.match(renderers, /if \(this\._renderFrame\(\)\) \{/);
+  assert.match(renderers, /this\._framesDrawn\+\+;/);
   assert.match(renderers, /this\._maybeRestoreExternal\(\);/);
 });
 
@@ -4271,4 +4272,88 @@ test('1.2.55 契约：诊断报出 cbFps/skips/backoffInSec，弹窗有跳帧原
   for (const k of ['diagSkip', 'diagSkipNone', 'diagSkipNotReady', 'diagPaceRates', 'diagPaceRate']) {
     assert.ok(zh[k] && en[k], '语言包缺少 ' + k);
   }
+});
+
+// ---------- 1.2.56：倍速是常态，帧时序要能自解释 ----------
+
+test('1.2.56 行为：源帧率按 mediaTime 最小差值估，1.5× 下仍报 30', () => {
+  const R = loadRenderRuntime();
+  const fake = makePaceStub(R);
+  Object.assign(fake, { _mediaDtMin: 0, _lastMediaTime: -1, _srcFps: 0 });
+  const note = R.VideoRenderer.prototype._noteFrameMetadata;
+
+  // 1.5× 播放 30fps 源：回调间隔 22.2ms，mediaTime 每帧仍走 1/30 秒
+  let mt = 5;
+  let t = 1000;
+  for (let i = 0; i < 90; i++) {
+    note.call(fake, { presentedFrames: 1000 + i, mediaTime: mt }, t);
+    // 每三次有一次丢帧（mediaTime 跳两帧），最小值仍应指回 1/30
+    mt += (i % 3 === 2) ? 2 / 30 : 1 / 30;
+    t += 22.2;
+  }
+  assert.ok(Math.abs(fake._srcFps - 30) <= 1,
+    '1.5× 不应把源帧率抬到 45，实际 ' + fake._srcFps);
+  assert.ok(Math.abs(fake._cbFps - 45) < 3, '回调率应约 45/s，实际 ' + fake._cbFps);
+
+  // seek / 循环回绕会给出巨大跳变，不能当成「1fps 源」
+  const before = fake._srcFps;
+  note.call(fake, { presentedFrames: 2000, mediaTime: 900 }, 5000);
+  note.call(fake, { presentedFrames: 2001, mediaTime: 900.03 }, 5033);
+  assert.ok(fake._srcFps >= before - 1, 'seek 跳变不能污染源帧率，实际 ' + fake._srcFps);
+});
+
+test('1.2.56 行为：单帧耗时只统计真的画出来的帧', () => {
+  const R = loadRenderRuntime();
+  const fake = makePaceStub(R);
+  Object.assign(fake, {
+    _renderMsSum: 0, _renderMsCount: 0, _renderMsMax: 0, _renderMs: 0, _renderMsMaxWin: 0,
+  });
+  const rec = R.VideoRenderer.prototype._recordRenderCost;
+
+  rec.call(fake, 10);
+  rec.call(fake, 20);
+  rec.call(fake, 30);
+  assert.equal(fake._renderMsCount, 3);
+  assert.equal(fake._renderMsMax, 30, '峰值要单独记，均值会掩盖偶发长帧');
+
+  rec.call(fake, NaN);
+  rec.call(fake, -1);
+  assert.equal(fake._renderMsCount, 3, '脏值不能进统计');
+
+  // 窗口结算：均值 20ms，峰值 30ms
+  const note = R.VideoRenderer.prototype._noteFrameMetadata;
+  note.call(fake, null, 1000);
+  note.call(fake, null, 2010);
+  assert.ok(Math.abs(fake._renderMs - 20) < 0.01, '均值应 20ms，实际 ' + fake._renderMs);
+  assert.equal(fake._renderMsMaxWin, 30);
+  assert.equal(fake._renderMsCount, 0, '结算后必须清零，否则均值会一直背着历史');
+});
+
+test('1.2.56 契约：诊断报出 playbackRate/srcFps/renderMs，弹窗先报倍速', () => {
+  const renderers = read('src/content/renderers.js');
+  const d0 = renderers.indexOf('  readDiagnostics() {');
+  const d1 = renderers.indexOf('  destroy() {', d0);
+  const diagBlock = renderers.slice(d0, d1);
+  for (const field of ['playbackRate', 'srcFps', 'renderMs', 'renderMsMax', 'frameBudgetMs']) {
+    assert.ok(new RegExp('\\b' + field + '\\b').test(diagBlock), '诊断字段缺失: ' + field);
+  }
+
+  const popup = read('src/popup/popup.js');
+  assert.match(popup, /diagPaceSpeed/, '倍速必须显示，否则 45fps 无法判读');
+  assert.match(popup, /diagPaceSrcFps/);
+  assert.match(popup, /diagPaceRender/);
+  // 倍速要出现在 fps 之前：先给前提，再给结论
+  assert.ok(popup.indexOf('diagPaceSpeed') < popup.indexOf("tr('diagPaceRate'"),
+    '倍速必须在帧率之前输出');
+
+  const zh = JSON.parse(read('_locales/zh_CN/messages.json'));
+  const en = JSON.parse(read('_locales/en/messages.json'));
+  assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
+  for (const k of ['diagPaceSpeed', 'diagPaceSrcFps', 'diagPaceRender', 'diagPaceRenderHot']) {
+    assert.ok(zh[k] && en[k], '语言包缺少 ' + k);
+  }
+
+  // 两个回调都要计时（rVFC 与 rAF 回退），否则降级后这个数就没了
+  assert.equal((renderers.match(/_recordRenderCost\(performance\.now\(\) - t0\)/g) || []).length, 2,
+    'rVFC 与 rAF 两条循环都必须计时');
 });

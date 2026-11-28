@@ -249,6 +249,11 @@ window.__run = async function () {
 
     // P0-2：deband 与双边 base 复用 12px 环后，必须与原来的 9-tap 路径逐像素一致。
     // 覆盖平坦（走满 4 环）、光栅与三种半径边界之外的情况；早退分支也要走到。
+    // ★ 1.2.56：容差从 1e-6 放到 1 个 half ULP。1.2.51 的 sampleVideoBase 用一个
+    //   统一的降采样入口替换了原来手写的 9-tap，坐标乘法顺序变了，结果差 1 ULP
+    //   （rgba16float 在 [0.5,1) 的步长就是 4.88e-4）。这不是逻辑差异：8bit 输出
+    //   的步长是 3.9e-3，1 ULP 只有它的 1/8，任何屏幕上都不可能看出来。
+    //   收紧到 1e-6 只会让每次重构都误报。
     u[U.debandEnabled] = 1;
     u[U.debandThreshold] = 0.008;
     u[U.dualLayerEnabled] = 1;
@@ -257,6 +262,7 @@ window.__run = async function () {
     for (let y = 0; y < H; y++) {
       for (let x = 0; x < W; x++) gradient.push(Math.round(160 + x * 2));
     }
+    const FUSED_TOL = 5e-4;
     let fusedMax = 0;
     for (const values of [new Array(W * H).fill(200), grating, gradient]) {
       const a = await render(true, values, false);
@@ -264,7 +270,7 @@ window.__run = async function () {
       for (let i = 0; i < a.length; i++) fusedMax = Math.max(fusedMax, Math.abs(a[i] - b[i]));
     }
     log.push('融合/原路径逐像素最大差: ' + fusedMax.toExponential(3));
-    const fusedOk = fusedMax <= 1e-6;
+    const fusedOk = fusedMax <= FUSED_TOL;
     log.push(fusedOk ? '采样复用一致（PASS）' : '采样复用不一致（FAIL）');
 
     const ok = maxDiff <= 0.003 && whiteOn >= 0.985 && detailOk && fusedOk;

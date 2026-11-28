@@ -547,6 +547,22 @@
       "description": "Diagnostics (1.2.55)",
       "message": "· presented {n} (may include repeats)"
    },
+   "diagPaceSpeed": {
+      "description": "Diagnostics (1.2.56)",
+      "message": "{rate}×"
+   },
+   "diagPaceSrcFps": {
+      "description": "Diagnostics (1.2.56)",
+      "message": " (source {src})"
+   },
+   "diagPaceRender": {
+      "description": "Diagnostics (1.2.56)",
+      "message": "· frame {ms}/{budget}ms"
+   },
+   "diagPaceRenderHot": {
+      "description": "Diagnostics (1.2.56)",
+      "message": "· at limit"
+   },
    "diagSkip": {
       "description": "Diagnostics (1.2.55)",
       "message": "Skip reasons"

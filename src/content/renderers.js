@@ -144,6 +144,22 @@ class VideoRenderer {
     this._paceCb0 = 0;
     this._paceDrift = 0;            // 帧/秒，>0 = 我们在掉队
     this._paceLast = null;          // 上一个窗口的瞬时值（用于「连续才算」）
+    // ★ 1.2.56：倍速播放是常态。回调率 45 到底是「源 45fps」还是「30fps × 1.5」，
+    //   只报一个 fps 永远分不清 —— 所以直接估源帧率，倍速则由 playbackRate 给。
+    //   估法：相邻回调的 mediaTime 差值最小者就是 1/源帧率（丢帧只会让差值翻倍，
+    //   不会变小），比「回调率 ÷ 倍速」稳，不受我们掉队影响。
+    this._srcFps = 0;
+    this._mediaDtMin = 0;
+    this._lastMediaTime = -1;
+    this._playbackRate = 1;
+    // ★ 1.2.56：单帧提交耗时（CPU 侧，含 getCurrentTexture 的背压等待）。
+    //   processingDuration 是媒体管线延迟，不是我们的开销：48ms 可能只是 2 帧在途，
+    //   也可能是 GPU 队列被我们堵住。要分清只能自己掐表。
+    this._renderMs = 0;             // 上一窗口均值
+    this._renderMsMaxWin = 0;       // 上一窗口峰值
+    this._renderMsSum = 0;
+    this._renderMsCount = 0;
+    this._renderMsMax = 0;
     this._srcW = 0;
     this._srcH = 0;
     this._repaintHandle = 0;
@@ -851,8 +867,12 @@ class VideoRenderer {
       this._noteFrameMetadata(metadata, now);
       if (!this._isFramePending) {
         this._isFramePending = true;
+        const t0 = performance.now();
         try {
-          if (this._renderFrame()) this._framesDrawn++;
+          if (this._renderFrame()) {
+            this._framesDrawn++;
+            this._recordRenderCost(performance.now() - t0);
+          }
         } finally {
           this._isFramePending = false;
         }
@@ -870,8 +890,12 @@ class VideoRenderer {
       this._noteFrameMetadata(null, now);
       if (!this._isFramePending) {
         this._isFramePending = true;
+        const t0 = performance.now();
         try {
-          if (this._renderFrame()) this._framesDrawn++;
+          if (this._renderFrame()) {
+            this._framesDrawn++;
+            this._recordRenderCost(performance.now() - t0);
+          }
         } finally {
           this._isFramePending = false;
         }
@@ -1063,6 +1087,15 @@ class VideoRenderer {
       procMs: this._procCount
         ? Math.round((this._procSum / this._procCount) * 10000) / 10
         : 0,
+      // ★ 1.2.56：倍速 / 源帧率 / 单帧耗时。有这三个数，「45 fps 正不正常」
+      //   就不用再靠猜：应到帧率 = 源帧率 × 倍速，单帧耗时 vs 帧间隔才是余量。
+      playbackRate: Math.round((this.video?.playbackRate || 1) * 100) / 100,
+      srcFps: this._srcFps || 0,
+      renderMs: Math.round((this._renderMs || 0) * 10) / 10,
+      renderMsMax: Math.round((this._renderMsMaxWin || 0) * 10) / 10,
+      frameBudgetMs: this._cbFps > 0
+        ? Math.round((1000 / this._cbFps) * 10) / 10
+        : 0,
       paused: !!this.video?.paused,
       failed: !!this.failed,
       destroyed: !!this.destroyed,
@@ -1225,7 +1258,26 @@ class VideoRenderer {
         this._procSum += pd;
         this._procCount++;
       }
+
+      // ★ 1.2.56：源帧率用 mediaTime 的最小正差值估 —— 我们的丢帧只会让差值
+      //   变成 2/fps、3/fps，最小值仍指向真实帧间隔；seek / 循环回绕会给出
+      //   巨大跳变，直接丢掉。上限 250ms 排除 1~3fps 的幻灯片式内容。
+      const mt = typeof meta.mediaTime === 'number' && isFinite(meta.mediaTime)
+        ? meta.mediaTime : -1;
+      if (mt >= 0) {
+        if (this._lastMediaTime >= 0) {
+          const d = mt - this._lastMediaTime;
+          if (d > 0.001 && d < 0.25 && (!this._mediaDtMin || d < this._mediaDtMin)) {
+            this._mediaDtMin = d;
+          }
+        }
+        this._lastMediaTime = mt;
+      }
     }
+
+    // 倍速每帧读一次属性即可（同一个数是 C++ 侧字段，不是查询）
+    const rate = this.video?.playbackRate;
+    if (typeof rate === 'number' && rate > 0) this._playbackRate = rate;
 
     const t = typeof now === 'number' ? now : 0;
     if (t <= 0) return;
@@ -1245,6 +1297,15 @@ class VideoRenderer {
     if (dt >= 1000) {
       this._cbFps = (this._fpsWindowCount * 1000) / dt;
       this._drawFps = (((this._framesDrawn || 0) - this._winDrawn0) * 1000) / dt;
+      // ★ 1.2.56：源帧率按窗口内的最小媒体差值换算，过一个窗口就重采一次 ——
+      //   换集 / 从 24fps 切到 60fps 时不会一直用旧值。
+      this._srcFps = this._mediaDtMin > 0 ? Math.round(1 / this._mediaDtMin) : 0;
+      this._mediaDtMin = 0;
+      this._renderMs = this._renderMsCount > 0 ? this._renderMsSum / this._renderMsCount : 0;
+      this._renderMsMaxWin = this._renderMsMax;
+      this._renderMsSum = 0;
+      this._renderMsCount = 0;
+      this._renderMsMax = 0;
       this._fpsWindowStart = t;
       this._fpsWindowCount = 0;
       this._winDrawn0 = this._framesDrawn || 0;
@@ -1285,6 +1346,15 @@ class VideoRenderer {
     this._pacePresented0 = this._rvfcPresented;   // 只用于诊断对照，不参与判定
     this._paceCb0 = this._cbTotal;
     this._paceDrawn0 = this._framesDrawn || 0;
+  }
+
+  // ★ 1.2.56：只统计真的画出来的帧。跳过路径通常 <0.05ms，混进来会把均值拉低，
+  //   反而掩盖 GPU 背压（getCurrentTexture 在队列满时会等，这段等待必须算进去）。
+  _recordRenderCost(ms) {
+    if (!(ms >= 0)) return;
+    this._renderMsSum += ms;
+    this._renderMsCount++;
+    if (ms > this._renderMsMax) this._renderMsMax = ms;
   }
 
   // ★ 取帧方式的唯一求解点：设置 + 探测结果 + 手动裁切 + Niji 覆盖。

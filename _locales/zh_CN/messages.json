@@ -547,6 +547,22 @@
       "description": "Diagnostics (1.2.55)",
       "message": "· 呈现 {n}（可能含重复上屏）"
    },
+   "diagPaceSpeed": {
+      "description": "Diagnostics (1.2.56)",
+      "message": "{rate}×"
+   },
+   "diagPaceSrcFps": {
+      "description": "Diagnostics (1.2.56)",
+      "message": "（源 {src}）"
+   },
+   "diagPaceRender": {
+      "description": "Diagnostics (1.2.56)",
+      "message": "· 单帧 {ms}/{budget}ms"
+   },
+   "diagPaceRenderHot": {
+      "description": "Diagnostics (1.2.56)",
+      "message": "· 到顶"
+   },
    "diagSkip": {
       "description": "Diagnostics (1.2.55)",
       "message": "跳帧原因"
