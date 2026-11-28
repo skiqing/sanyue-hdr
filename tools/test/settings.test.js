@@ -4939,10 +4939,13 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
   assert.match(shader, /cascadeDetail = cascadeExtraDetail\(uv, origLuma, uniforms\.dualLayerCount\)/);
   assert.ok(!/pyramid/i.test(shader), 'shader 不许残留金字塔采样');
   assert.ok(!/makePyramidShader/.test(shader));
-  // 3/4 层只叠窄带细节（0.25r / 0.5r），不再用更粗的 base 替换 fineBase ——
+  // 3/4 层只叠窄带细节（0.25r），不再用更粗的 base 替换 fineBase ——
   // 替换式写法在硬边处就是宽幅亮/暗重影。
   assert.match(shader, /extra \+= \(luma - mid\) \* 0\.55;/);
-  assert.match(shader, /extra \+= \(mid - coarse\) \* 0\.32;/);
+  // 1.3.7：4 层是同一细部频段加倍；旧的 (mid - coarse)*0.32 在 3/6/8px 纹理上
+  // 都是负贡献（4 层反而比 3 层柔），已删除。
+  assert.match(shader, /extra \+= \(luma - mid\) \* 0\.35;/);
+  assert.ok(!/extra \+= \(mid - coarse\)/.test(shader), '4 层不再叠中细部频段');
   // 1.3.5：1/2/3/4 层统一 1.2.66 的 detail 参数 ——
   //   σ 0.10 / dSoft 0.12 / 斜率不封顶 / detail 参考处理后 color。
   //   层数只决定多叠几个带通频段，不再切换 detail 的参数。
@@ -4952,9 +4955,9 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
   assert.match(shader, /let inv = 1\.0 \/ \(2\.0 \* 0\.10 \* 0\.10\);/);
   assert.match(shader, /let gain = max\(slope, 1\.0\) \* uniforms\.dualLayerDetail;/);
   assert.match(shader, /origLuma = luminance\(color \* uniforms\.exposureMultiplier\);/);
-  // 带通探针必须显式放宽范围权重，否则残差恒 0、3/4 层等于没开
-  assert.match(shader, /computeLocalBase\(uv, 0\.25, 0\.20\)/);
-  assert.match(shader, /computeLocalBase\(uv, 0\.5, 0\.20\)/);
+  // 1.3.7：带通探针的 σ 要**比主 base 更窄**（0.05）。0.20 在中低对比边缘几乎
+  // 不拒绝跨边邻居，窄带算子退化成 unsharp，边缘 2~4px 内留下 3.5% 的暗/亮带。
+  assert.match(shader, /computeLocalBase\(uv, 0\.25, 0\.05\)/);
   assert.match(shader, /bt2446aByBase\(c, toneBase\)/);
   assert.match(shader, /applyOutputStage\(color, imgBase, imgOrigLuma, imgCascade\)/);
   // 保留位 5/6/7 仍在布局里，但任何 shader 都不再声明它们（图片 shader 一直如此）

@@ -300,7 +300,7 @@
             <span class="setting-value" id="dual-layer-count-value">2</span>
           </div>
           <input type="range" id="dual-layer-count" value="2" data-range="dualLayers">
-          <p class="setting-desc">推荐 <b>2 层</b>（一键推荐值）。1 = 单层（关闭）；2 = base/detail，低频走完整色调映射、细节在末端压缩后叠加；3 = 再叠一层细部（约 r/4 带宽）；4 = 再叠一层中细部（约 r/2 带宽）。3/4 层只做<b>全分辨率</b>窄带加性细节，不替换色调映射的 base，因此加层是「更锐」而不是「换一个尺度重算」——宽幅光晕和虚影正是替换式/半分辨率重建带来的。2/3/4 层共用同一个 base，整体亮度不变。代价：3 层每像素多 9 次纹理采样、4 层多 18 次，4K 片源建议先试 3 层。仅 BT.2446a + LUT 路径生效，HDR 源接管（PQ / HLG）时整段跳过；旧分区模式固定 2 层</p>
+          <p class="setting-desc">推荐 <b>2 层</b>（一键推荐值）。1 = 单层（关闭）；2 = base/detail，低频走完整色调映射、细节在末端压缩后叠加；3 = 再叠一层细部（约 r/4 带宽，<b>4 层 = 这一层加倍</b>）。3/4 层只做<b>全分辨率</b>窄带加性细节：探针的范围权重比主 base 更窄（0.05），只放行低对比纹理、把边缘邻居挡在外面，所以强边和低对比边都不留暗带或重影；也不替换色调映射的 base，加层是「更锐」而不是「换尺度重算」。2/3/4 层共用同一个 base，整体亮度不变。代价：3 层每像素多 9 次纹理采样，4 层同样是 9 次（同一频段加倍，不额外采样）。仅 BT.2446a + LUT 路径生效，HDR 源接管（PQ / HLG）时整段跳过；旧分区模式固定 2 层</p>
         </div>
         <div class="setting-item" id="dual-radius-item">
           <div class="setting-header">

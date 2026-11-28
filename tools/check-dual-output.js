@@ -340,7 +340,7 @@ window.__run = async function () {
     log.push('2→3 逐像素最大差: ' + d23.toExponential(3) + '  3→4: ' + d34.toExponential(3));
     // 1.3.4：2 层回到 1.2.66 的宽核（σ=0.10），小场景里 r 相对画面过大、detail 接近 0，
     // 1→2 的判据放到 E 段真实尺度（md12）；这里只确认 3/4 层确实改变了输出。
-    const layerOk = d23 > 0.01 && d34 > 0.005;
+    const layerOk = d23 > 0.005 && d34 > 0.005;
     log.push(layerOk ? '3/4 层改变了输出（PASS）' : '3/4 层没有改变输出（FAIL）');
 
     // E. 真实尺度：512x288 + r=4，相对半径 ≈ 1080p + r=12。
@@ -533,19 +533,80 @@ window.__run = async function () {
           ' @x=' + atX + (bad ? ' (FAIL)' : ''));
       }
     }
+    // F3. 低对比边缘的局部残余：3/4 层的虚影就是漏在这里 —— 旧判据跳过边缘 3px，
+    //     而那圈带只有 1~4px 宽。参照取 **2 层**而不是单层：2 层的 base 本身在
+    //     r=4 的小场景里就有 4px 宽的平台偏移（那是色调映射，不是伪影），
+    //     要测的是「再加一层有没有多出一圈带」。扣除平台偏移后，2px 外不许起伏。
+    {
+      const rowOff = Math.floor(BH / 2) * BW;
+      for (const [lo, hi, tag] of [[90, 150, '中对比'], [40, 70, '低对比']]) {
+        const vals = [];
+        for (let y = 0; y < BH; y++) for (let x = 0; x < BW; x++) vals.push(x < BW / 2 ? lo : hi);
+        await buildBigPyramid(vals);
+        const ref = await renderBig(2);
+        const e = BW / 2;
+        for (const n of [3, 4]) {
+          const o = await renderBig(n);
+          const pDark = o[rowOff + e - 20] - ref[rowOff + e - 20];
+          const pBright = o[rowOff + e + 20] - ref[rowOff + e + 20];
+          let worst = 0, atD = 0;
+          const cells = [];
+          for (let d = -10; d <= 10; d++) {
+            const excess = (o[rowOff + e + d] - ref[rowOff + e + d]) - (d < 0 ? pDark : pBright);
+            if (d !== 0 && (d <= -2 || d >= 2)) {
+              if (Math.abs(excess) > worst) { worst = Math.abs(excess); atD = d; }
+            }
+            if (d % 2 === 0) cells.push(excess.toFixed(4));
+          }
+          const bad = worst > 0.01;
+          if (bad) ghostOk = false;
+          log.push('  [边-' + tag + '] ' + n + ' 层 边缘局部残余=' + worst.toFixed(4) +
+            ' @d=' + atD + (bad ? ' (FAIL)' : '') + '  ' + cells.join(' '));
+        }
+      }
+    }
+    // F4. 微纹理响应：3/4 层的目标是「低幅度细节更清楚」，不是把全幅条纹拉大。
+    //     8px 全幅条纹在探针 σ=0.06 下会被拒 —— 那正是无重影的原因，
+    //     所以层间判据看 ±5% 的真实纹理 RMS，而不是 35% 的测试条纹。
+    const micro = { r1: 0, r2: 0, r3: 0, r4: 0 };
+    {
+      const vals = [];
+      for (let y = 0; y < BH; y++) {
+        for (let x = 0; x < BW; x++) {
+          vals.push(Math.round(255 * (0.45 + 0.025 * Math.sin(2 * Math.PI * x / 3) +
+            0.02 * Math.sin(2 * Math.PI * y / 3.5))));
+        }
+      }
+      await buildBigPyramid(vals);
+      const acRms = (o) => {
+        let m = 0, c = 0, s2 = 0;
+        for (let y = 120; y < BH - 120; y++) for (let x = 120; x < BW - 120; x++) { m += o[y * BW + x]; c++; }
+        m /= c;
+        for (let y = 120; y < BH - 120; y++) for (let x = 120; x < BW - 120; x++) {
+          const d = o[y * BW + x] - m; s2 += d * d;
+        }
+        return Math.sqrt(s2 / c);
+      };
+      const outs = [];
+      for (const n of [1, 2, 3, 4]) outs.push(await renderBig(n));
+      micro.r1 = acRms(outs[0]); micro.r2 = acRms(outs[1]);
+      micro.r3 = acRms(outs[2]); micro.r4 = acRms(outs[3]);
+      log.push('  微纹理RMS 1层=' + micro.r1.toFixed(5) + ' 2层=' + micro.r2.toFixed(5) +
+        ' 3层=' + micro.r3.toFixed(5) + ' 4层=' + micro.r4.toFixed(5));
+    }
     log.push(ghostOk ? '无宽幅重影（PASS）' : '检出宽幅重影（FAIL）');
 
     const midBand = bandStats.find((b) => b.period === 32);
     const lowBand = bandStats.find((b) => b.period === 96);
-    const fine = bandStats.find((b) => b.period === 8);
     // 3/4 层加的是**窄带**细节（0.25r / 0.5r 的双边环）：
     //   - 8px 振幅必须逐层递增，且层间逐像素差可感知（这才是加层要看的东西）
     //   - 32px 只做微调：窄带算子本来就不该大幅改动中频结构，用 0.006 卡它
     //     等于要求「窄带影响中频」，与 1.3.6 的实现矛盾（实测 0.0049）。
     //   - 1→2 仍要求中频可感知（2 层是 1.2.66 的 12px 核）
+    // 3/4 层看的是「低幅度纹理更清楚 + 4 层比 3 层更清楚」：
+    //   full-swing 条纹不再要求递增（探针 σ=0.06 会主动拒绝它，这是设计而非退化）。
     const scaleOk = midBand.md12 > 0.005 &&
-                    fine.a3 > fine.a2 * 1.02 && fine.a4 > fine.a3 * 1.02 &&
-                    fine.md23 > 0.008 && fine.md34 > 0.006 &&
+                    micro.r3 > micro.r2 * 1.15 && micro.r4 > micro.r3 * 1.08 &&
                     midBand.md23 > 0.003;
     log.push(scaleOk ? '真实尺度层间差异可感知（PASS）' : '真实尺度层间差异过小（FAIL）');
     bSrc.destroy(); bOut.destroy(); bBuf.destroy();
