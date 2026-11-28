@@ -41,6 +41,7 @@
     diagToggle: document.getElementById('diag-toggle'),
     diagBody: document.getElementById('diag-body'),
     diagPath: document.getElementById('diag-path'),
+    diagSize: document.getElementById('diag-size'),
     diagPadded: document.getElementById('diag-padded'),
     diagGreen: document.getElementById('diag-green'),
     diagHdr: document.getElementById('diag-hdr'),
@@ -1698,6 +1699,22 @@
       }
     }
     add('diagPath', tr('diagPath', '取帧路径'), pathText);
+
+    // ③ 画布尺寸：1.2.51 画布会收敛到「显示尺寸 × DPR」。只报一个 canvasSize
+    //   看不出是「没生效」还是「本来就没有可省的」——所以这里直接给结论。
+    let sizeText = '';
+    if (v && v.canvasSize) {
+      const dpr = v.dpr || 1;
+      const pct = typeof v.sizeCap === 'number' ? Math.round(v.sizeCap * 100) : 100;
+      const capText = !v.displaySize
+        ? tr('diagSizeNoMeasure', '显示尺寸未测')
+        : (pct < 100
+          ? diagFill(tr('diagSizeCapped', '已收敛 {pct}%'), { pct: pct })
+          : tr('diagSizeNoCap', '无需收敛'));
+      sizeText = diagFill(tr('diagSizeValue', '{canvas} · 源 {src} · 显示 {display}@{dpr}x · {cap}'),
+        { canvas: v.canvasSize, src: v.srcSize || '?', display: v.displaySize || '?', dpr: dpr, cap: capText });
+    }
+    add('diagSize', tr('diagSize', '画布尺寸'), sizeText);
 
     // ③ 解码补齐
     let paddedText = '';

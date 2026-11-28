@@ -507,6 +507,26 @@
       "description": "Diagnostics (1.2.38)",
       "message": "{path} · {reason}"
    },
+   "diagSize": {
+      "description": "Diagnostics (1.2.52)",
+      "message": "画布尺寸"
+   },
+   "diagSizeValue": {
+      "description": "Diagnostics (1.2.52)",
+      "message": "{canvas} · 源 {src} · 显示 {display}@{dpr}x · {cap}"
+   },
+   "diagSizeCapped": {
+      "description": "Diagnostics (1.2.52)",
+      "message": "已收敛 {pct}%"
+   },
+   "diagSizeNoCap": {
+      "description": "Diagnostics (1.2.52)",
+      "message": "无需收敛"
+   },
+   "diagSizeNoMeasure": {
+      "description": "Diagnostics (1.2.52)",
+      "message": "显示尺寸未测"
+   },
    "diagPaddedYes": {
       "description": "Diagnostics (1.2.38)",
       "message": "是 · {coded} → {visible}"

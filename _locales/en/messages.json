@@ -507,6 +507,26 @@
       "description": "Diagnostics (1.2.38)",
       "message": "{path} · {reason}"
    },
+   "diagSize": {
+      "description": "Diagnostics (1.2.52)",
+      "message": "Canvas size"
+   },
+   "diagSizeValue": {
+      "description": "Diagnostics (1.2.52)",
+      "message": "{canvas} · src {src} · display {display}@{dpr}x · {cap}"
+   },
+   "diagSizeCapped": {
+      "description": "Diagnostics (1.2.52)",
+      "message": "capped to {pct}%"
+   },
+   "diagSizeNoCap": {
+      "description": "Diagnostics (1.2.52)",
+      "message": "no cap needed"
+   },
+   "diagSizeNoMeasure": {
+      "description": "Diagnostics (1.2.52)",
+      "message": "display not measured"
+   },
    "diagPaddedYes": {
       "description": "Diagnostics (1.2.38)",
       "message": "Yes · {coded} → {visible}"

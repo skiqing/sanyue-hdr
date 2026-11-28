@@ -3770,14 +3770,24 @@ test('1.2.51 行为：画布 backing 收敛到显示尺寸×DPR，只缩不放�
   assert.equal(t.width, 960);
   assert.equal(t.height, 540);
 
-  // 逃生阀：控制台里可以关掉收敛做 A/B（renderScale 归 1，剩下的就是收敛的效果）
+  // 逃生阀：控制台里可以关掉收敛做 A/B。
+  //   注意内容脚本在隔离世界，页面控制台改 window.* 到不了这里 —— 所以必须
+  //   同时认 <html data-hdr-vision-size-cap="off">（页面能写的那个信号）。
   fake.settings = { ...fake.settings, renderScale: 1 };
+  fake.video.videoWidth = 3840;
+  fake.video.videoHeight = 2160;
+  fake._displaySize = { width: 1280, height: 720 };
+  assert.equal(fake._getTargetSize().width, 1280, '默认收敛到显示尺寸');
+
+  R.ctx.document = { documentElement: { getAttribute: (n) =>
+    (n === 'data-hdr-vision-size-cap' ? 'off' : null) } };
+  assert.equal(fake._getTargetSize().width, 3840, 'DOM 开关关掉后必须回到源尺寸');
+  delete R.ctx.document;
+
   R.ctx.window.__hdrVisionSizeCap = false;
-  t = fake._getTargetSize();
-  assert.equal(t.width, 1920, '关掉收敛后应回到源尺寸');
+  assert.equal(fake._getTargetSize().width, 3840, 'window 开关在同一上下文里仍生效');
   delete R.ctx.window.__hdrVisionSizeCap;
-  t = fake._getTargetSize();
-  assert.equal(t.width, 1920, '显示尺寸与源相同，收敛本就不该缩');
+  assert.equal(fake._getTargetSize().width, 1280, '关掉开关后恢复收敛');
 });
 
 test('1.2.51 行为：_requestRepaint 一帧内合并，且不在渲染时不动画布', async () => {
@@ -3875,4 +3885,52 @@ test('1.2.51 行为：快照路径按「纹理实际尺寸」算倍率，避免�
   assert.equal(extra.sourceTexelWidth, 1 / 1280,
     '快照纹理已是目标尺寸，按源尺寸算会再叠一次 3×3 模糊');
   assert.equal(extra.sourceTexelHeight, 1 / 720);
+});
+
+test('1.2.52 行为：DPR 让显示所需像素超过源尺寸时，收敛系数必须回到 1', () => {
+  const R = loadRenderRuntime();
+  const fake = makeVideoRendererStub(R, {
+    video: { currentSrc: 'https://a/1080.mp4', src: '', readyState: 4, videoWidth: 1920, videoHeight: 1080 },
+  });
+  // 真机报的尺寸：画布 1920x1080，CSS 盒 1640x922.5 —— 16:9 源放进 1640 宽的播放区。
+  // 为什么没收敛取决于 DPR：临界点是 1920/1640 = 1.1707。
+  fake._displaySize = { width: 1640, height: 922.5 };
+
+  fake._devicePixelRatio = 1;
+  let t = fake._getTargetSize();
+  assert.equal(t.width, 1640);
+  assert.ok(fake._sizeCap < 0.9, 'DPR 1 时必须收敛');
+
+  fake._devicePixelRatio = 1.25;
+  t = fake._getTargetSize();
+  assert.equal(t.width, 1920, '125% 缩放下显示所需 2050 物理像素 > 源 1920，没有可省的');
+  assert.equal(t.height, 1080, '高度同理：1153 > 1080');
+  assert.equal(fake._sizeCap, 1);
+
+  fake._devicePixelRatio = 1.17;
+  assert.ok(fake._getTargetSize().width < 1920, '低于临界点必须收敛');
+  fake._devicePixelRatio = 1.18;
+  assert.equal(fake._getTargetSize().width, 1920, '高于临界点就回到源尺寸');
+
+  // 4K 源在同一窗口里才是真有收益的场景
+  fake.video.videoWidth = 3840;
+  fake.video.videoHeight = 2160;
+  fake._devicePixelRatio = 1.25;
+  t = fake._getTargetSize();
+  assert.equal(t.width, 2050, '3840 → 1640×1.25');
+  assert.equal(t.height, 1153);
+  assert.ok(Math.abs(fake._sizeCap - 2050 / 3840) < 0.002);
+});
+
+test('1.2.52 契约：诊断把 DPR 与收敛系数一起报出来（不然看不出「没生效」还是「没空间」）', () => {
+  const renderers = read('src/content/renderers.js');
+  const d0 = renderers.indexOf('  readDiagnostics() {');
+  const d1 = renderers.indexOf('  destroy() {', d0);
+  const diagBlock = renderers.slice(d0, d1);
+  for (const field of ['srcSize', 'canvasSize', 'displaySize', 'dpr', 'sizeCap']) {
+    assert.ok(new RegExp('\\b' + field + '\\b').test(diagBlock), '诊断字段缺失: ' + field);
+  }
+  const popup = read('src/popup/popup.js');
+  assert.match(popup, /add\('diagSize', tr\('diagSize', '画布尺寸'\)/);
+  assert.match(popup, /diagSizeCapped|diagSizeNoCap/);
 });

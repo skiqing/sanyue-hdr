@@ -97,6 +97,7 @@ class VideoRenderer {
     // ★ 1.2.51：画布尺寸收敛的输入（显示尺寸 × DPR）与按需重绘句柄
     this._displaySize = null;
     this._devicePixelRatio = 1;
+    this._sizeCap = 1;   // 上次算出的收敛系数（1 = 没有可省的，诊断自报）
     this._srcW = 0;
     this._srcH = 0;
     this._repaintHandle = 0;
@@ -271,9 +272,16 @@ class VideoRenderer {
     //   收敛规则：min(显示尺寸 × DPR)，只缩不放；单一系数，宽高比不会歪。
     //   画质靠 shader 的多点降采样（sampleVideoBase）保证，而不是靠超额分辨率。
     //   window.__hdrVisionSizeCap = false 可在控制台关掉，用于 A/B 对照。
+    //   （页面控制台改不到隔离世界，改用 <html data-hdr-vision-size-cap="off">，见下）
     let cap = 1;
     const disp = this._displaySize;
-    const capEnabled = typeof window === 'undefined' || window.__hdrVisionSizeCap !== false;
+    // A/B 逃生阀。内容脚本跑在隔离世界，页面控制台改 window.* 是改不到这里的，
+    // 所以必须同时认一个「页面能写」的信号：<html data-hdr-vision-size-cap="off">。
+    // 控制台里 `document.documentElement.dataset.hdrVisionSizeCap='off'` 再动一下窗口即可。
+    const pageOff = typeof document !== 'undefined' && document.documentElement &&
+      document.documentElement.getAttribute('data-hdr-vision-size-cap') === 'off';
+    const capEnabled = !pageOff &&
+      (typeof window === 'undefined' || window.__hdrVisionSizeCap !== false);
     // display 为 0 说明元素此刻不可见（display:none / 折叠）。这时不能收敛 ——
     // 否则会把画布压成 1×1，等它重新出现前都是糊的。
     if (disp && disp.width >= 2 && disp.height >= 2 && capEnabled) {
@@ -282,6 +290,7 @@ class VideoRenderer {
     }
 
     const scale = scaleForSize(this.settings, srcW, srcH) * cap;
+    this._sizeCap = cap;   // 诊断用：1 表示「显示所需像素已 ≥ 源」，无收敛空间
 
     if (scale >= 1.0) {
       return { width: srcW, height: srcH };
@@ -967,6 +976,10 @@ class VideoRenderer {
       displaySize: this._displaySize
         ? `${Math.round(this._displaySize.width)}x${Math.round(this._displaySize.height)}`
         : '',
+      // 1.2.52：把「为什么没收敛」也报出来。只看 canvasSize 与 displaySize 的比值
+      //   无法判断是代码没生效，还是 DPR 让显示所需像素超过了源尺寸。
+      dpr: Math.round((this._devicePixelRatio || 1) * 100) / 100,
+      sizeCap: Math.round((this._sizeCap || 1) * 1000) / 1000,
       failed: !!this.failed,
       destroyed: !!this.destroyed,
       tainted: !!this.tainted,
