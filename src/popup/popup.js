@@ -2142,6 +2142,14 @@
   async function init() {
     applyRanges();
     applyI18n();
+    // 1.3.10：设置是全局的，与当前标签页是否支持增强无关。
+    // 旧逻辑在 chrome:// / edge:// 页提前 return，既不 loadSettings 也不
+    // setupListeners —— 所有控件都是死的，面板还停在 DEFAULT_SETTINGS（2 层），
+    // 用户看到的就是「分层合成没反应」和「重开又回到 2 层」。
+    await loadSettings();
+    setupListeners();
+    renderProfiles(await readProfiles());
+
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.url || tab.url.startsWith('chrome://') || tab.url.startsWith('edge://')) {
       lastConn = { state: 'unsupported', version: '' };
@@ -2149,9 +2157,6 @@
       if (typeof renderDiagnostics === 'function') renderDiagnostics();
       return;
     }
-    await loadSettings();
-    setupListeners();
-    renderProfiles(await readProfiles());
     await fetchStatus();
   }
 

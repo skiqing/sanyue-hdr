@@ -5040,3 +5040,15 @@ test('回归 1.3.9：3/4 层 detail 亮度源与 base 同源，2 层保留 1.2 �
   assert.match(shader, /computeLocalBase\(uv, 0\.25, 0\.05\)/);
   assert.ok(!/computeLocalBase\(uv, 0\.5,/.test(shader), '0.5r 低频探针已在 1.3.7 删除');
 });
+
+test('回归 1.3.10：不支持页面仍加载设置并绑定控件', () => {
+  const src = read('src/popup/popup.js');
+  const start = src.indexOf('  async function init() {');
+  assert.ok(start > 0);
+  const init = src.slice(start, src.indexOf('\n  }', start) + 4);
+  const load = init.indexOf('await loadSettings();');
+  const setup = init.indexOf('setupListeners();');
+  const guard = init.indexOf("tab.url.startsWith('chrome://')");
+  assert.ok(load > 0 && setup > load && guard > setup,
+    'loadSettings / setupListeners 必须在 chrome:// 提前返回之前执行');
+});
