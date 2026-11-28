@@ -16,6 +16,14 @@ function scaleForSize(settings, w, h) {
 const EXTERNAL_RETRY_BASE_MS = 60000;
 const EXTERNAL_RETRY_MAX_MS = 600000;
 
+// ★ 1.2.63：external 纹理顶部的补齐行数（实测值，不是推导值）。
+//   1080p / B站 MSE 源：纹理首部有 16 行是 YUV 补齐（chroma 清零 → 纯绿）。
+//   1.2.62 按 align16 推出 8 行，裁完还剩半条 —— 因为真值就是 16。
+//   为什么推不出来：1080 的 coded 高度是 1088（8 行），但可见区又被下移了 8 行，
+//   两段合计 16 行落在纹理首部。这个偏移只有实测才能确定。
+//   16 对齐的高度（720 / 2160）没有补齐行，一个像素都不裁。
+const EXT_PAD_TOP = 16;
+
 // ★ 1.2.54：落后速率的测量窗口。
 //   太短时整数帧的抖动会被读成掉队（±1 帧 / 2s = ±0.5 帧/秒）；
 //   太长则反应慢。2s 在 30fps 下有 60 帧样本，配合「连续两个窗口才成立」足够稳。
@@ -393,6 +401,12 @@ class VideoRenderer {
   //   唯一不依赖 Chrome 内部实现的办法是按编码对齐推算：texH = align16(可见高)。
   //   多出的行落在哪一侧 API 不会说，按实测（绿边出现在上沿）算在顶部；
   //   probe 可信时以它的 visibleRect 为准 —— 那是真实答案。
+  // ★ 1.2.63：补齐行改成实测 16 行，并把「纹理高度」改成「可见区 + 顶部补齐」。
+  //   旧模型把 align16(h) 当纹理高度 → top=8、texH=1088，采样窗 [8,1088] 与真实
+  //   可见区 [16,1096] 差了整整 8 行：上方留 8 行绿（"半条"）、画面整体上移 8 行、
+  //   底部 8 行画面被吃掉。上移 8 行落在渐变/圆弧上就是一道横向台阶（"分层"）。
+  //   新模型让采样窗严格等于可见区，三者同时消失，且不依赖纹理的真实高度 ——
+  //   只要它 ≥ top + h（16 行绿 + 1080 行画面 = 1096），采样就不会越界。
   _externalPad() {
     const h = this.video?.videoHeight || this._srcH || 0;
     if (!this.useExternalTexture || !h) return { texH: 0, top: 0, bottom: 0 };
@@ -402,8 +416,10 @@ class VideoRenderer {
       const top = Math.max(0, Math.min(probe.visibleTop || 0, probe.codedHeight - h));
       return { texH: probe.codedHeight, top, bottom: probe.codedHeight - h - top };
     }
-    const texH = Math.ceil(h / 16) * 16;
-    return { texH, top: texH - h, bottom: 0 };
+    // 16 对齐就没有补齐行，不裁 —— 裁了就是白扔画面。
+    if (h % 16 === 0) return { texH: h, top: 0, bottom: 0 };
+    const top = EXT_PAD_TOP;
+    return { texH: top + h, top, bottom: 0 };
   }
 
   _updateCanvasSize() {
@@ -473,8 +489,9 @@ class VideoRenderer {
     const left = videoRect.left + borderX - containerRect.left + offsetX;
     const top = videoRect.top + borderY - containerRect.top + offsetY;
 
-    // ★ 1.2.62：只采可见区。external 纹理含 coded 补齐行时，把 uv 的纵向范围
-    //   收进 visibleRect，绿边从源头消失 —— 不换取帧路径、不读回、不改画质。
+    // ★ 1.2.63：只采可见区。external 纹理含补齐行时，把 uv 的纵向范围收进
+    //   visibleRect —— 绿边从源头消失，同时保证采样窗 = 可见区（1.2.62 用 8 行
+    //   时窗口整体错位 8 行，表现为顶部剩半条绿 + 画面横向台阶）。
     const pad = this._externalPad();
     if (pad.texH > 0 && (pad.top > 0 || pad.bottom > 0)) {
       const visH = Math.max(1, pad.texH - pad.top - pad.bottom);

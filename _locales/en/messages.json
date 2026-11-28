@@ -665,7 +665,7 @@
    },
    "diagPaddedModel": {
       "description": "Diagnostics (1.2.62)",
-      "message": "yes · trims {n} rows top (16-align)"
+      "message": "yes · trims {n} rows top (measured)"
    },
    "diagPaddedModelBottom": {
       "description": "Diagnostics (1.2.62)",

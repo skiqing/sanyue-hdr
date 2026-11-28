@@ -665,7 +665,7 @@
    },
    "diagPaddedModel": {
       "description": "Diagnostics (1.2.62)",
-      "message": "是 · 顶部裁 {n} 行（16 对齐推定）"
+      "message": "是 · 顶部裁 {n} 行（实测）"
    },
    "diagPaddedModelBottom": {
       "description": "Diagnostics (1.2.62)",

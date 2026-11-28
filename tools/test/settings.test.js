@@ -4673,8 +4673,8 @@ test('1.2.62 行为：补齐行按 16 对齐推算，4K/720 不动，非 externa
     assert.equal(got.bottom, bottom, msg + ' bottom');
   };
 
-  // B 站 1080p：coded 1088，多出的 8 行在顶部（实测绿边位置）
-  eq(pad.call(mk({ video: { videoHeight: 1080 }, _srcH: 1080 })), 1088, 8, 0, '1080p');
+  // B 站 1080p：实测顶部 16 行补齐（裁 8 行只剩半条绿线，真值就是 16）
+  eq(pad.call(mk({ video: { videoHeight: 1080 }, _srcH: 1080 })), 1096, 16, 0, '1080p');
   // 4K 2160 已经 16 对齐，不能动 —— 动了就是白裁一行画质
   eq(pad.call(mk({ video: { videoHeight: 2160 } })), 2160, 0, 0, '4K');
   eq(pad.call(mk({ video: { videoHeight: 720 } })), 720, 0, 0, '720p');
@@ -4694,7 +4694,31 @@ test('1.2.62 行为：补齐行按 16 对齐推算，4K/720 不动，非 externa
   })), 1088, 0, 8, 'probe 底部');
 });
 
-test('1.2.62 契约：uv 纵向范围必须收进 visibleRect，诊断与弹窗同步', () => {
+test('1.2.63 行为：采样窗严格等于可见区 —— 不缺行也不越界', () => {
+  const R = loadRenderRuntime();
+  const pad = R.VideoRenderer.prototype._externalPad;
+  const cases = [
+    [1080, 1096, 16],
+    [2160, 2160, 0],
+    [720, 720, 0],
+    [1080 - 4, 1092, 16],   // 任意非 16 对齐的高度
+  ];
+  for (const [h, texH, top] of cases) {
+    const p = pad.call({ useExternalTexture: true, probe: {}, video: { videoHeight: h } });
+    assert.equal(p.texH, texH, h + ' texH');
+    assert.equal(p.top, top, h + ' top');
+    // uv 映射后，输出 0..1 恰好覆盖 [top, top + h] —— 这是「不再错位」的判据
+    const scaleY = (p.texH - p.top - p.bottom) / p.texH;
+    const offsetY = p.top / p.texH;
+    assert.ok(Math.abs(scaleY * p.texH - h) < 1e-9, h + ' 采样高度必须等于源高');
+    assert.ok(Math.abs(offsetY * p.texH - top) < 1e-9, h + ' 采样起点必须等于补齐行数');
+    assert.ok((offsetY + scaleY) * p.texH <= p.texH + 1e-9, h + ' 不得越出纹理尾部');
+  }
+  // 裁 16 行必须来自常量，不能又写死成 align16
+  assert.match(read('src/content/renderers.js'), /const EXT_PAD_TOP = 16;/);
+});
+
+test('1.2.63 契约：uv 纵向范围必须收进 visibleRect，诊断与弹窗同步', () => {
   const renderers = read('src/content/renderers.js');
   // 采样范围收缩：scaleY 乘可见占比、offsetY 加顶部偏移
   assert.match(renderers, /uvScaleY \*= visH \/ pad\.texH;/);
