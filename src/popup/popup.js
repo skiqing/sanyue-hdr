@@ -42,6 +42,7 @@
     diagBody: document.getElementById('diag-body'),
     diagPath: document.getElementById('diag-path'),
     diagSize: document.getElementById('diag-size'),
+    diagPace: document.getElementById('diag-pace'),
     diagPadded: document.getElementById('diag-padded'),
     diagGreen: document.getElementById('diag-green'),
     diagHdr: document.getElementById('diag-hdr'),
@@ -1697,6 +1698,11 @@
         pathText += ' ' + diagFill(tr('diagVideoIndex', '（第 {i}/{n} 个视频）'),
           { i: diag.videoIndex || 1, n: diag.videoTotal });
       }
+      // ★ 1.2.53：降级不是永久状态了，把回切倒计时报出来（否则会被当成一直坏了）
+      if (v.retryInSec > 0) {
+        pathText += ' ' + diagFill(tr('diagExternalRetry', '· 降级中，{sec}s 后重试零拷贝'),
+          { sec: v.retryInSec });
+      }
     }
     add('diagPath', tr('diagPath', '取帧路径'), pathText);
 
@@ -1715,6 +1721,33 @@
         { canvas: v.canvasSize, src: v.srcSize || '?', display: v.displaySize || '?', dpr: dpr, cap: capText });
     }
     add('diagSize', tr('diagSize', '画布尺寸'), sizeText);
+
+    // ④ 帧时序（1.2.53）：drawn 与 presented 的差才是「我们少画了几帧」。
+    //   只看 fps 分不清是解码没给帧，还是我们没画 —— 这两个数放一起才能分清。
+    let paceText = '';
+    if (v) {
+      const drawn = v.framesDrawn || 0;
+      const fps = v.drawFps || 0;
+      if (v.paused) {
+        paceText = diagFill(tr('diagPacePaused', '暂停 · 已画 {drawn} 帧'), { drawn: drawn });
+      } else if (!drawn) {
+        paceText = tr('diagPaceIdle', '未出帧');
+      } else if (v.presentedFrames > 0) {
+        const behind = Math.max(0, v.presentedFrames - drawn);
+        paceText = diagFill(tr('diagPaceValue', '{fps} fps · 已画 {drawn} · 呈现 {presented}'),
+          { fps: fps, drawn: drawn, presented: v.presentedFrames });
+        if (behind > 2) {
+          paceText += ' ' + diagFill(tr('diagPaceBehind', '· 落后 {n} 帧'), { n: behind });
+        }
+      } else {
+        paceText = diagFill(tr('diagPaceNoMeta', '{fps} fps · 已画 {drawn}（无时序数据）'),
+          { fps: fps, drawn: drawn });
+      }
+      if (!v.paused && v.procMs > 0) {
+        paceText += ' ' + diagFill(tr('diagPaceProc', '· 解码 {ms}ms'), { ms: v.procMs });
+      }
+    }
+    add('diagPace', tr('diagPace', '帧时序'), paceText);
 
     // ③ 解码补齐
     let paddedText = '';

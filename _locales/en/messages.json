@@ -503,6 +503,38 @@
       "description": "Diagnostics (1.2.38)",
       "message": "—"
    },
+   "diagPace": {
+      "description": "Diagnostics (1.2.53)",
+      "message": "Frame pacing"
+   },
+   "diagPaceValue": {
+      "description": "Diagnostics (1.2.53)",
+      "message": "{fps} fps · drawn {drawn} · presented {presented}"
+   },
+   "diagPaceBehind": {
+      "description": "Diagnostics (1.2.53)",
+      "message": "· {n} behind"
+   },
+   "diagPacePaused": {
+      "description": "Diagnostics (1.2.53)",
+      "message": "paused · {drawn} drawn"
+   },
+   "diagPaceIdle": {
+      "description": "Diagnostics (1.2.53)",
+      "message": "no frames yet"
+   },
+   "diagPaceNoMeta": {
+      "description": "Diagnostics (1.2.53)",
+      "message": "{fps} fps · drawn {drawn} (no timing data)"
+   },
+   "diagPaceProc": {
+      "description": "Diagnostics (1.2.53)",
+      "message": "· decode {ms}ms"
+   },
+   "diagExternalRetry": {
+      "description": "Diagnostics (1.2.53)",
+      "message": "· degraded, retry zero-copy in {sec}s"
+   },
    "diagPathValue": {
       "description": "Diagnostics (1.2.38)",
       "message": "{path} · {reason}"

@@ -503,6 +503,38 @@
       "description": "Diagnostics (1.2.38)",
       "message": "—"
    },
+   "diagPace": {
+      "description": "Diagnostics (1.2.53)",
+      "message": "帧时序"
+   },
+   "diagPaceValue": {
+      "description": "Diagnostics (1.2.53)",
+      "message": "{fps} fps · 已画 {drawn} · 呈现 {presented}"
+   },
+   "diagPaceBehind": {
+      "description": "Diagnostics (1.2.53)",
+      "message": "· 落后 {n} 帧"
+   },
+   "diagPacePaused": {
+      "description": "Diagnostics (1.2.53)",
+      "message": "暂停 · 已画 {drawn} 帧"
+   },
+   "diagPaceIdle": {
+      "description": "Diagnostics (1.2.53)",
+      "message": "未出帧"
+   },
+   "diagPaceNoMeta": {
+      "description": "Diagnostics (1.2.53)",
+      "message": "{fps} fps · 已画 {drawn}（无时序数据）"
+   },
+   "diagPaceProc": {
+      "description": "Diagnostics (1.2.53)",
+      "message": "· 解码 {ms}ms"
+   },
+   "diagExternalRetry": {
+      "description": "Diagnostics (1.2.53)",
+      "message": "· 降级中，{sec}s 后重试零拷贝"
+   },
    "diagPathValue": {
       "description": "Diagnostics (1.2.38)",
       "message": "{path} · {reason}"

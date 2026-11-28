@@ -9,6 +9,13 @@ function scaleForSize(settings, w, h) {
   return userScale * globalCap;
 }
 
+// ★ 1.2.53：external 降级后的回切节奏。
+//   一次瞬时异常（换源瞬间、驱动重建、跨进程解码抖动）不应该让整个会话永久走 copy ——
+//   copy 每帧把整帧上传（1080p 8.3MB / 4K 33MB），成本比零拷贝高 30–50%。
+//   60s 起，连续失败翻倍，最长 10 分钟；一旦成功画出一帧就把计数清零。
+const EXTERNAL_RETRY_BASE_MS = 60000;
+const EXTERNAL_RETRY_MAX_MS = 600000;
+
 class VideoRenderer {
   constructor(shared, video, settings) {
     this.shared = shared;
@@ -98,6 +105,20 @@ class VideoRenderer {
     this._displaySize = null;
     this._devicePixelRatio = 1;
     this._sizeCap = 1;   // 上次算出的收敛系数（1 = 没有可省的，诊断自报）
+    // ★ 1.2.53：external 降级的回切状态（0 = 不在等待重试）
+    this._externalRetryAt = 0;
+    this._externalRetryCount = 0;   // 连续失败次数，决定退避时长
+    this._externalFails = 0;        // 累计降级次数（诊断）
+    // ★ 1.2.53：时序记账。rVFC 的 metadata 一直白扔，导致「有没有丢帧 / 延迟多少」
+    //   只能靠 rAF 侧推。这里只存标量，不分配对象，热路径成本可忽略。
+    this._rvfcBaseline = -1;        // 第一次拿到的 presentedFrames（之后才算相对增量）
+    this._rvfcPresented = 0;
+    this._framesDrawn = 0;
+    this._procSum = 0;              // processingDuration 累加（秒）
+    this._procCount = 0;
+    this._drawFps = 0;
+    this._fpsWindowStart = 0;
+    this._fpsWindowCount = 0;
     this._srcW = 0;
     this._srcH = 0;
     this._repaintHandle = 0;
@@ -111,7 +132,12 @@ class VideoRenderer {
     this._onPlay = () => this._renderFrame();
     this._onPause = () => this._renderFrame();
     this._onSeeked = () => this._renderFrame();
-    this._onLoadedData = () => this._renderFrame();
+    this._onLoadedData = () => {
+      // 新片源解码链是新的，一次失败不代表这条链仍不可用：立即给 external 一次机会
+      // （_maybeRestoreExternal 会自己跳过「用户显式选了 copy/snapshot」的情况）
+      if (this._externalRetryAt) this._externalRetryAt = Date.now();
+      this._renderFrame();
+    };
 
     this._setup();
   }
@@ -793,12 +819,15 @@ class VideoRenderer {
   }
 
   _renderWithVideoFrameCallback() {
-    const callback = () => {
+    const callback = (now, metadata) => {
       if (!this.isRendering || this.destroyed) return;
+      // ★ 1.2.53：metadata 里的 presentedFrames / processingDuration 是浏览器免费
+      //   给出的时序事实，用来区分「解码少给帧」和「我们少画帧」。
+      this._noteFrameMetadata(metadata, now);
       if (!this._isFramePending) {
         this._isFramePending = true;
         try {
-          this._renderFrame();
+          if (this._renderFrame()) this._framesDrawn++;
         } finally {
           this._isFramePending = false;
         }
@@ -809,16 +838,17 @@ class VideoRenderer {
   }
 
   _renderWithAnimationFrame() {
-    const callback = () => {
+    const callback = (now) => {
       if (!this.isRendering || this.destroyed) return;
       if (!this._isFramePending) {
         this._isFramePending = true;
         try {
-          this._renderFrame();
+          if (this._renderFrame()) this._framesDrawn++;
         } finally {
           this._isFramePending = false;
         }
       }
+      this._noteFrameMetadata(null, now);   // 只更新帧率窗口（无 metadata 可用）
       this.animationFrameId = requestAnimationFrame(callback);
     };
     this.animationFrameId = requestAnimationFrame(callback);
@@ -980,6 +1010,20 @@ class VideoRenderer {
       //   无法判断是代码没生效，还是 DPR 让显示所需像素超过了源尺寸。
       dpr: Math.round((this._devicePixelRatio || 1) * 100) / 100,
       sizeCap: Math.round((this._sizeCap || 1) * 1000) / 1000,
+      // ★ 1.2.53：降级状态与回切倒计时（0 = 没在等重试）
+      externalFails: this._externalFails || 0,
+      retryInSec: this._externalRetryAt
+        ? Math.max(0, Math.round((this._externalRetryAt - Date.now()) / 1000))
+        : 0,
+      // ★ 1.2.53：时序记账。drawn 与 presented 的差值才是「我们少画了几帧」；
+      //   只看 fps 分不清是解码没给帧，还是我们没画。
+      drawFps: Math.round((this._drawFps || 0) * 10) / 10,
+      framesDrawn: this._framesDrawn || 0,
+      presentedFrames: this._rvfcPresented || 0,
+      procMs: this._procCount
+        ? Math.round((this._procSum / this._procCount) * 10000) / 10
+        : 0,
+      paused: !!this.video?.paused,
       failed: !!this.failed,
       destroyed: !!this.destroyed,
       tainted: !!this.tainted,
@@ -1077,12 +1121,79 @@ class VideoRenderer {
     if (!this.useExternalTexture) return;
     this.useExternalTexture = false;
     this.bindGroupLayout = this.shared.getCopyLayout();
+    // ★ 1.2.53：一次异常只降级一段时间，不再永久。退避按连续失败次数翻倍。
+    this._externalFails++;
+    const wait = Math.min(
+      EXTERNAL_RETRY_BASE_MS * Math.pow(2, this._externalRetryCount),
+      EXTERNAL_RETRY_MAX_MS
+    );
+    this._externalRetryCount++;
+    this._externalRetryAt = Date.now() + wait;
     console.warn(
-      '[HDR Vision] importExternalTexture 失败，已降级到 copy 路径:',
+      '[HDR Vision] importExternalTexture 失败，已降级到 copy 路径（' +
+      Math.round(wait / 1000) + 's 后重试零拷贝）:',
       err && err.message ? err.message : err
     );
     this._configureCanvas();
     this._updateUniformBuffer(true);
+  }
+
+  // ★ 1.2.53：到点回切零拷贝。条件不满足时静默放弃，正常路径只多两次比较。
+  //   三种情况不抢回：用户显式选了 copy/snapshot、源本身要求快照（补齐帧）、还没到点。
+  _maybeRestoreExternal() {
+    if (this.useExternalTexture) return false;
+    if (!this._externalRetryAt || Date.now() < this._externalRetryAt) return false;
+    // 到点先清标记：不管这次成不成，都不要每帧重复尝试
+    this._externalRetryAt = 0;
+    // 设备/上下文已失效时重配只会抛错，等渲染器自己重建
+    if (!this.device || !this.context) return false;
+
+    const configured = this.settings?.capturePath || 'auto';
+    if (configured === 'copy' || configured === 'snapshot') return false;
+    // 补齐帧走 external 会把填充行读进来（绿边），这种源本来就该留在 snapshot
+    if (this._resolveCaptureMode().useExternal !== true) return false;
+
+    this.useExternalTexture = true;
+    this.bindGroupLayout = this.shared.getExternalLayout();
+    this._resetCopyTarget();
+    if (this.videoTexture) {
+      try { this.videoTexture.destroy(); } catch {}
+      this.videoTexture = null;
+      this._videoTextureW = 0;
+      this._videoTextureH = 0;
+      this._videoTextureFormat = null;
+    }
+    this._configureCanvas();
+    this._updateUniformBuffer(true);
+    console.info('[HDR Vision] 重试零拷贝取帧（external）');
+    return true;
+  }
+
+  // ★ 1.2.53：把 rVFC 的 metadata 记成几个标量。
+  //   presentedFrames 是元素级累计值，必须记基线才能和「我们画了几帧」相比。
+  _noteFrameMetadata(meta, now) {
+    if (meta) {
+      const presented = typeof meta.presentedFrames === 'number' ? meta.presentedFrames : 0;
+      if (this._rvfcBaseline < 0) this._rvfcBaseline = presented;
+      this._rvfcPresented = Math.max(0, presented - this._rvfcBaseline);
+
+      const pd = meta.processingDuration;
+      if (typeof pd === 'number' && isFinite(pd) && pd >= 0) {
+        this._procSum += pd;
+        this._procCount++;
+      }
+    }
+
+    const t = typeof now === 'number' ? now : 0;
+    if (t <= 0) return;
+    if (!this._fpsWindowStart) this._fpsWindowStart = t;
+    this._fpsWindowCount++;
+    const dt = t - this._fpsWindowStart;
+    if (dt >= 1000) {
+      this._drawFps = (this._fpsWindowCount * 1000) / dt;
+      this._fpsWindowStart = t;
+      this._fpsWindowCount = 0;
+    }
   }
 
   // ★ 取帧方式的唯一求解点：设置 + 探测结果 + 手动裁切 + Niji 覆盖。
@@ -1253,6 +1364,8 @@ class VideoRenderer {
     if (this.failed || this.destroyed) return false;
     // P2-6：退避窗口内不提交任何绘制（帧回调仍在跑，开销只有一次时间戳比较）
     if (this._backoffUntil && Date.now() < this._backoffUntil) return false;
+    // ★ 1.2.53：到点尝试回切零拷贝（未降级时只是一次布尔判断）
+    this._maybeRestoreExternal();
     if (!this.video || !this.device || !this.context || !this.pipeline) return false;
     if (!this.canvas || !this.canvas.width || !this.canvas.height) return false;
     if (!this.video.videoWidth || !this.video.videoHeight) return false;
@@ -1333,6 +1446,11 @@ class VideoRenderer {
       }
 
       this._resetFailureTracker();
+      // ★ 1.2.53：零拷贝真的画出帧了，退避计数才算恢复 —— 不然下次瞬时异常
+      //   会接着按旧的失败次数等更久（回切成功但立刻又失败时也不算恢复）。
+      if (this.useExternalTexture && this._externalRetryCount > 0) {
+        this._externalRetryCount = 0;
+      }
       return true;
     } catch (e) {
       if (!this._noteRenderFailure()) return false;

@@ -3934,3 +3934,124 @@ test('1.2.52 契约：诊断把 DPR 与收敛系数一起报出来（不然看�
   assert.match(popup, /add\('diagSize', tr\('diagSize', '画布尺寸'\)/);
   assert.match(popup, /diagSizeCapped|diagSizeNoCap/);
 });
+
+// ---------- 1.2.53：降级可回切 + 时序记账 ----------
+
+test('1.2.53 行为：external 降级按退避回切；用户显式选 copy / 补齐源不抢回', () => {
+  const R = loadRenderRuntime();
+  const fake = makeVideoRendererStub(R, {
+    useExternalTexture: true,
+    bindGroupLayout: 'ext',
+    device: {}, context: {},           // 回切要重配 canvas，缺设备时应拒绝
+    _externalRetryAt: 0,
+    _externalRetryCount: 0,
+    _externalFails: 0,
+    videoTexture: null,
+    settings: { capturePath: 'auto', cropTopPx: 0 },
+    _resolveCaptureMode: () => ({ useExternal: true, autoSnapshot: false, cropTopPx: 0 }),
+  });
+  const degrade = R.VideoRenderer.prototype._degradeToCopyPath;
+  const restore = R.VideoRenderer.prototype._maybeRestoreExternal;
+
+  degrade.call(fake, new Error('boom'));
+  assert.equal(fake.useExternalTexture, false);
+  assert.equal(fake.bindGroupLayout, 'copy');
+  assert.equal(fake._externalFails, 1);
+  const firstWait = fake._externalRetryAt - Date.now();
+  assert.ok(firstWait > 55000 && firstWait <= 60000,
+    '首次退避应为 60s，实际 ' + firstWait);
+  assert.equal(restore.call(fake), false, '退避未到点不许重试');
+
+  // 到点：切回 external 并清掉倒计时
+  fake._externalRetryAt = Date.now() - 1;
+  assert.equal(restore.call(fake), true);
+  assert.equal(fake.useExternalTexture, true);
+  assert.equal(fake.bindGroupLayout, 'ext');
+  assert.equal(fake._externalRetryAt, 0, '到点后必须清标记，否则每帧都会重试');
+
+  // 用户显式选了 copy：那是意图不是故障，不许抢回来
+  fake.useExternalTexture = false;
+  fake.settings = { ...fake.settings, capturePath: 'copy' };
+  fake._externalRetryAt = Date.now() - 1;
+  assert.equal(restore.call(fake), false);
+  assert.equal(fake.useExternalTexture, false);
+
+  // 补齐源本来就要走快照，回切会重新引入绿边
+  fake.settings = { ...fake.settings, capturePath: 'auto' };
+  fake._resolveCaptureMode = () => ({ useExternal: false, autoSnapshot: true, cropTopPx: 0 });
+  fake._externalRetryAt = Date.now() - 1;
+  assert.equal(restore.call(fake), false);
+
+  // 连续失败：退避翻倍，不是每分钟重撞一次
+  fake._resolveCaptureMode = () => ({ useExternal: true, autoSnapshot: false, cropTopPx: 0 });
+  fake.useExternalTexture = true;
+  fake._externalRetryCount = 1;
+  degrade.call(fake, new Error('again'));
+  const secondWait = fake._externalRetryAt - Date.now();
+  assert.ok(secondWait > 115000, '第二次退避应翻倍到 120s，实际 ' + secondWait);
+
+  // 上限 10 分钟，不能无限翻倍
+  fake.useExternalTexture = true;
+  fake._externalRetryCount = 20;
+  degrade.call(fake, new Error('many'));
+  const cappedWait = fake._externalRetryAt - Date.now();
+  assert.ok(cappedWait <= 600000, '退避必须封顶 10 分钟，实际 ' + cappedWait);
+});
+
+test('1.2.53 行为：rVFC metadata 记基线、增量与帧率窗口', () => {
+  const R = loadRenderRuntime();
+  const fake = makeVideoRendererStub(R, {
+    _rvfcBaseline: -1, _rvfcPresented: 0, _framesDrawn: 0,
+    _procSum: 0, _procCount: 0, _drawFps: 0, _fpsWindowStart: 0, _fpsWindowCount: 0,
+  });
+  const note = R.VideoRenderer.prototype._noteFrameMetadata;
+
+  note.call(fake, { presentedFrames: 1000, processingDuration: 0.004 }, 1000);
+  assert.equal(fake._rvfcBaseline, 1000, '首帧只记基线，不能当成「已呈现 1000 帧」');
+  assert.equal(fake._rvfcPresented, 0);
+
+  note.call(fake, { presentedFrames: 1060, processingDuration: 0.006 }, 1100);
+  assert.equal(fake._rvfcPresented, 60, 'presentedFrames 必须换算成相对增量');
+  assert.equal(fake._procCount, 2);
+  assert.ok(Math.abs(fake._procSum - 0.010) < 1e-9);
+
+  // 1s 窗口：从 1000 到 2000 共 11 次回调
+  for (let i = 2; i <= 10; i++) {
+    note.call(fake, { presentedFrames: 1000 + i * 10 }, 1000 + i * 100);
+  }
+  assert.ok(fake._drawFps >= 10 && fake._drawFps <= 12,
+    '1s 内 11 帧应算出约 11fps，实际 ' + fake._drawFps);
+
+  // 无 metadata（rAF 回退）也要能算帧率，不能整体失效
+  const before = fake._drawFps;
+  note.call(fake, null, 2100);
+  note.call(fake, null, 2200);
+  assert.equal(fake._drawFps, before, '窗口未满 1s 时不应改写 fps');
+
+  // 脏值不能污染统计
+  fake._procCount = 0; fake._procSum = 0;
+  note.call(fake, { presentedFrames: 2000, processingDuration: NaN }, 3000);
+  note.call(fake, { presentedFrames: 2001, processingDuration: -1 }, 3001);
+  assert.equal(fake._procCount, 0, 'NaN / 负值必须被丢弃');
+});
+
+test('1.2.53 契约：诊断报出降级倒计时与帧时序，弹窗有对应行', () => {
+  const renderers = read('src/content/renderers.js');
+  const d0 = renderers.indexOf('  readDiagnostics() {');
+  const d1 = renderers.indexOf('  destroy() {', d0);
+  const diagBlock = renderers.slice(d0, d1);
+  for (const field of ['externalFails', 'retryInSec', 'drawFps', 'framesDrawn',
+    'presentedFrames', 'procMs', 'paused']) {
+    assert.ok(new RegExp('\\b' + field + '\\b').test(diagBlock), '诊断字段缺失: ' + field);
+  }
+
+  const popup = read('src/popup/popup.js');
+  assert.match(popup, /add\('diagPace', tr\('diagPace', '帧时序'\)/);
+  assert.match(popup, /diagExternalRetry/);
+  assert.match(read('src/popup/popup.html'), /id="diag-pace"/);
+
+  // 内容脚本必须在渲染循环里真的记账，不能只是有字段
+  assert.match(renderers, /this\._noteFrameMetadata\(metadata, now\)/);
+  assert.match(renderers, /if \(this\._renderFrame\(\)\) this\._framesDrawn\+\+/);
+  assert.match(renderers, /this\._maybeRestoreExternal\(\);/);
+});
