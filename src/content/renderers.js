@@ -619,8 +619,13 @@ class VideoRenderer {
     this.device.queue.submit([encoder.finish()]);
 
     await buffer.mapAsync(GPUMapMode.READ);
-    const u16 = new Uint16Array(buffer.getMappedRange().slice(0));
-    buffer.unmap();
+    let u16;
+    try {
+      u16 = new Uint16Array(buffer.getMappedRange().slice(0));
+    } finally {
+      // 读回异常时也必须 unmap，否则缓冲永久 mapped，后续探测全部失败。
+      try { buffer.unmap(); } catch {}
+    }
     return this._countGreenRows(u16, W, H);
   }
 
@@ -721,6 +726,9 @@ class VideoRenderer {
     // ★ 1.2.64：只采可见区，全部用 uv 表达 —— 不依赖纹理真实高度。
     //   采样窗严格等于 [topUV, 1 - bottomUV]：既不缺行（绿线），也不越界（错位）。
     //   offset 要一起乘 visScale，否则 contain 留边时窗口会多移一点。
+    // 换源先作废上一份实测，否则本次会用旧片子的裁切值套新片子。
+    this._maybeProbePad(srcW, srcH);
+
     const pad = this._externalPad();
     if (pad.measured && (pad.topUV > 0 || pad.bottomUV > 0)) {
       const visScale = 1 - pad.topUV - pad.bottomUV;
@@ -728,9 +736,6 @@ class VideoRenderer {
       uvOffsetY = uvOffsetY * visScale + pad.topUV;
     }
     this._extPad = pad;
-
-    // ★ 1.2.64：源尺寸变了就重新实测一次补齐行（每源 2 个 32×32 的离屏 pass）
-    this._maybeProbePad(srcW, srcH);
 
     const prevUV = this._uvParams;
     this._uvParams = { scaleX: uvScaleX, scaleY: uvScaleY, offsetX: uvOffsetX, offsetY: uvOffsetY };
@@ -1021,8 +1026,12 @@ class VideoRenderer {
       this.device.queue.submit([encoder.finish()]);
 
       await buffer.mapAsync(GPUMapMode.READ);
-      const u16 = new Uint16Array(buffer.getMappedRange().slice(0));
-      buffer.unmap();
+      let u16;
+      try {
+        u16 = new Uint16Array(buffer.getMappedRange().slice(0));
+      } finally {
+        try { buffer.unmap(); } catch {}
+      }
 
       let above = 0;
       let n = 0;
@@ -1392,7 +1401,8 @@ class VideoRenderer {
       extPadBottom: pad.bottom || 0,
       padProbe: this._padProbeState || 'idle',
       greenRows: this._cropDetected ? (this._cropTopPx || 0) : null,
-      manualCrop: Math.round(this.settings?.cropTopPx || 0),
+      // 报真正生效的裁切值：HDR 路径下设置里的 cropTopPx 并不生效。
+      manualCrop: Math.round(this._manualCrop || 0),
       hdrMode: this.hdrMode,
       canvas: this.canvasFormat || '',
       // ★ 1.2.51：三个尺寸放在一起就能一眼看出「画布是不是白算了」——
@@ -1597,7 +1607,8 @@ class VideoRenderer {
       err && err.message ? err.message : err
     );
     this._configureCanvas();
-    this._updateUniformBuffer(true);
+    // 路径变了，补齐修正是否适用也变了：必须重算采样窗，不能只刷 uniform。
+    this._updateCanvasSize();
   }
 
   // ★ 1.2.53：到点回切零拷贝。条件不满足时静默放弃，正常路径只多两次比较。
@@ -1626,7 +1637,8 @@ class VideoRenderer {
       this._videoTextureFormat = null;
     }
     this._configureCanvas();
-    this._updateUniformBuffer(true);
+    // 回切后 external 可能带补齐行，采样窗必须按新路径重算。
+    this._updateCanvasSize();
     console.info('[HDR Vision] 重试零拷贝取帧（external）');
     return true;
   }
@@ -1835,6 +1847,14 @@ class VideoRenderer {
     this._cropSrcKey = null;
     // P2-6：旧片源的失败与退避状态不适用于新片源
     this._resetFailureTracker();
+    // presentedFrames 在新源从 0 重计；沿用旧基线会让对照值长期为 0。
+    this._rvfcBaseline = -1;
+    this._rvfcPresented = 0;
+    this._cbTotal = 0;
+    this._framesDrawn = 0;
+    this._fpsWindowStart = 0;
+    this._lastMediaTime = -1;
+    this._mediaDtMin = 0;
 
     // 新片源的补齐情况 / HDR 标记可能与上一集不同
     this.probe = probeSource(this.video);
@@ -1900,7 +1920,7 @@ class VideoRenderer {
           this.useExternalTexture = false;
           this.bindGroupLayout = this.shared.getCopyLayout();
           this._configureCanvas();
-          this._updateUniformBuffer(true);
+          this._updateCanvasSize();
         }
       }
     }

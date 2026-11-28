@@ -3394,7 +3394,7 @@ test('诊断块空态自证：连接状态逐种情况给出原因，而不是�
     pipelineError: '',
     counts: { videos: 3, hdr: 1, crossOrigin: 0, drm: 0, codecFailed: 0 },
     video: {
-      path: 'snapshot', reason: 'padded', padded: true,
+      path: 'snapshot', reason: 'padded', padded: true, padProbe: 'done',
       coded: '1920x1088', visible: '1920x1080',
       greenRows: null, manualCrop: 0, hdrMode: 0, canvas: 'rgba8unorm',
     },
@@ -4854,4 +4854,26 @@ test('1.2.64 契约：探针走共享离屏通路、有重试与不裁兜底，�
     assert.ok(zh[k] && en[k], '语言包缺少 ' + k);
   }
   assert.match(zh.diagPaddedModel.message, /GPU 实测/);
+});
+
+test('缺陷审查修复：枚举白名单、诊断不谎报实测、按需启动不误报 WebGPU', () => {
+  // 被篡改的 mappingMode 必须退回默认，不能让整条色调管线静默换曲线
+  assert.equal(S.normalizeSettings({ mappingMode: 'foo' }).mappingMode, 'bt2446a');
+  assert.equal(S.normalizeSettings({ mappingMode: 'BT2446A' }).mappingMode, 'bt2446a');
+  assert.equal(S.normalizeSettings({ mappingMode: 'power' }).mappingMode, 'power');
+
+  const popup = read('src/popup/popup.js');
+  assert.match(popup, /v\.padded && v\.padProbe === 'done'/);
+  // 检出绿边后会切到快照路径，「检出」必须排在「不适用」之前
+  assert.ok(popup.indexOf('diagGreenFound') < popup.indexOf('diagGreenMoot'));
+  assert.match(popup, /if \(timedOut\) updateStatus\(status\);/);
+
+  const controller = read('src/content/controller.js');
+  assert.match(controller, /if \(!navigator\.gpu \|\| this\._deviceLost\) return STATUS\.NO_WEBGPU;/);
+
+  const renderers = read('src/content/renderers.js');
+  // 换源先作废旧测量；路径切换必须重算采样窗；读回异常必须 unmap
+  assert.match(renderers, /_maybeProbePad\(srcW, srcH\);\s*\n\s*const pad = this\._externalPad\(\);/);
+  assert.match(renderers, /try \{ buffer\.unmap\(\); \} catch \{\}/);
+  assert.match(renderers, /this\._rvfcBaseline = -1;/);
 });

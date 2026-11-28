@@ -1858,8 +1858,8 @@
         paddedText = tr('diagPaddedProbing', '测量中…');
       } else if (v.padProbe === 'failed') {
         paddedText = tr('diagPaddedProbeFail', '未测到 · 未裁（保留原样）');
-      } else if (v.padded) {
-        // 解码器元数据说 coded 更大，但像素上一行绿都没数到 → 外部纹理已经只给可见区
+      } else if (v.padded && v.padProbe === 'done') {
+        // 只有探针真的跑完才敢说「实测无需裁」；idle / skip 并没有测量过。
         paddedText = diagFill(tr('diagPaddedNoCrop', '是 · {coded} → {visible} · 实测无需裁'),
           { coded: v.coded || '?', visible: v.visible || '?' });
       } else {
@@ -1877,6 +1877,9 @@
     if (v) {
       if (v.manualCrop > 0) {
         greenText = diagFill(tr('diagGreenManual', '手工裁切 {n}px'), { n: v.manualCrop });
+      } else if (v.greenRows > 0) {
+        // 检出后会自动切快照，path 此时不再是 external —— 不能因此说「不适用」。
+        greenText = diagFill(tr('diagGreenFound', '检出 {n}px'), { n: v.greenRows });
       } else if (v.path !== 'external') {
         greenText = tr('diagGreenMoot', '不适用 · 当前路径无填充行');
       } else if (v.extPadTop > 0) {
@@ -1884,8 +1887,6 @@
         greenText = diagFill(tr('diagGreenTrimmed', '已裁顶部 {n} 行 · 补齐'), { n: v.extPadTop });
       } else if (v.greenRows === null) {
         greenText = tr('diagGreenPending', '未检测');
-      } else if (v.greenRows > 0) {
-        greenText = diagFill(tr('diagGreenFound', '检出 {n}px'), { n: v.greenRows });
       } else {
         greenText = tr('diagGreenVisibleOnly', '未检出 · 仅可见区');
       }
@@ -1995,8 +1996,13 @@
       })();
       // 超时判定后请求仍可能晚到：晚到时补一次重绘，避免诊断块停在「未响应」；
       // 晚失败则吞掉，否则 Promise.race 已结束的 rejection 会变成 unhandled。
+      let timedOut = false;
       request.then(
-        () => { if (typeof renderDiagnostics === 'function') renderDiagnostics(); },
+        (status) => {
+          // 超时后主状态已被改成 no_receiver；晚到的成功响应要把它纠正回来。
+          if (timedOut) updateStatus(status);
+          if (typeof renderDiagnostics === 'function') renderDiagnostics();
+        },
         () => {},
       );
       const status = await Promise.race([
@@ -2007,6 +2013,7 @@
       ]);
       if (status === STATUS_SENTINEL_TIMEOUT) {
         // 1.2.39：超时也要重绘诊断，否则整块停在「—」，看不出是没回包
+        timedOut = true;
         lastDiag = null;
         lastConn = { state: 'timeout', version: '' };
         updateStatus('no_receiver');

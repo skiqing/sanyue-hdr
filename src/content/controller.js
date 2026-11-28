@@ -122,8 +122,9 @@ class HDRController {
     if (this.initPromise) return this.initPromise;
     // bfcache 恢复后重新 init：解除 destroy 标记，允许 lost 回调再次生效
     this._destroyed = false;
-    // destroy() 会清空错误回调，bfcache 恢复后需要重新挂上
+    // destroy() 会清空错误回调，bfcache 恢复后需要重新挂上；上一轮的错误不带到新一轮。
     pipelineErrorHandler = (label, text) => { this._pipelineError = text; };
+    this._pipelineError = null;
     this.initPromise = this._init().catch((e) => {
       // P1-6：init 失败不能留下永久 rejected 的 promise，否则本页再也无法重试
       console.error('[HDR Vision] init failed:', e);
@@ -672,8 +673,9 @@ class HDRController {
   getStatus() {
     // HDR 总开关关闭时优先返回 INACTIVE（P1-3 后关闭状态根本没有 device）
     if (this.settings && this.settings.enabled === false) return STATUS.INACTIVE;
-    // P0-1：device 已丢失且未恢复成功时，不再谎报 ACTIVE
-    if (this._deviceLost || !navigator.gpu || !this.device) return STATUS.NO_WEBGPU;
+    // P0-1：device 已丢失且未恢复成功时，不再谎报 ACTIVE。
+    // 无视频页面走 P4-2 按需启动，device 根本没申请过，这不是「不支持 WebGPU」。
+    if (!navigator.gpu || this._deviceLost) return STATUS.NO_WEBGPU;
     // P1-6：shader / pipeline 失败优先于「未激活」，让用户看到真实原因
     if (this._pipelineError) return STATUS.SHADER_ERROR;
 

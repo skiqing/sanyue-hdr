@@ -674,7 +674,9 @@
     const merged = deepClone(DEFAULT_SETTINGS);
     if (raw && typeof raw === 'object') {
       if (typeof raw.enabled === 'boolean') merged.enabled = raw.enabled;
-      if (typeof raw.mappingMode === 'string') merged.mappingMode = raw.mappingMode;
+      // 与其他枚举字段一样做白名单：否则 storage 里的脏值会让整条管线静默换曲线。
+      if (typeof raw.mappingMode === 'string' &&
+          ['power', 'bt2446a'].includes(raw.mappingMode)) merged.mappingMode = raw.mappingMode;
       if (typeof raw.useBT2446a === 'boolean') {
         merged.mappingMode = raw.useBT2446a ? 'bt2446a' : 'power';
       }
