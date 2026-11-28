@@ -1699,6 +1699,11 @@
         pathText += ' ' + diagFill(tr('diagVideoIndex', '（第 {i}/{n} 个视频）'),
           { i: diag.videoIndex || 1, n: diag.videoTotal });
       }
+      // ★ 1.2.59：路径名看不出成本，这个数可以。4K 下 copy 传源尺寸（66MB/帧），
+      //   snapshot 传画布尺寸（24MB/帧），external 传 0 —— 选哪条一目了然。
+      if (v.uploadMB > 0) {
+        pathText += ' ' + diagFill(tr('diagPathUpload', '· 上传 {mb}MB/帧'), { mb: v.uploadMB });
+      }
       // ★ 1.2.53：降级不是永久状态了，把回切倒计时报出来（否则会被当成一直坏了）
       if (v.retryInSec > 0) {
         pathText += ' ' + diagFill(tr('diagExternalRetry', '· 降级中，{sec}s 后重试零拷贝'),

@@ -4507,3 +4507,71 @@ test('1.2.58 契约：续订写在 catch 之后，诊断能回答「谁没出帧
     assert.ok(zh[k] && en[k], '语言包缺少 ' + k);
   }
 });
+
+// ---------- 1.2.59：路径选择的价格标签 ----------
+
+test('1.2.59 行为：uploadMB 按路径算 —— external 0，snapshot 画布尺寸，copy 源尺寸', () => {
+  const R = loadRenderRuntime();
+  const calc = R.VideoRenderer.prototype._estimateUploadMB;
+
+  // external 零拷贝：不传
+  assert.equal(calc.call({
+    useExternalTexture: true,
+    settings: { capturePath: 'auto' },
+    video: { videoWidth: 3840, videoHeight: 2160 },
+    hdrMode: 0,
+  }), 0);
+
+  // 4K 快照：纹理已是 3316x1866 rgba8 = 23.6MB
+  const snap = calc.call({
+    useExternalTexture: false,
+    settings: { capturePath: 'snapshot' },
+    _autoSnapshot: false,
+    video: { videoWidth: 3840, videoHeight: 2160 },
+    hdrMode: 0,
+    _getTargetSize: () => ({ width: 3316, height: 1866 }),
+  });
+  assert.equal(snap, 23.6, '4K 快照传的是画布尺寸');
+
+  // 4K 直拷：源尺寸 rgba16float = 63.3MB，是快照的 2.7 倍
+  const copy = calc.call({
+    useExternalTexture: false,
+    settings: { capturePath: 'copy' },
+    _autoSnapshot: false,
+    video: { videoWidth: 3840, videoHeight: 2160 },
+    hdrMode: 1,
+  });
+  assert.equal(copy, 63.3, '4K 直拷传源尺寸，16float 双倍');
+  assert.ok(copy > snap * 2.5, '4K 下直拷的带宽必须显著高于快照');
+
+  // 1080p SDR 直拷：7.9MB（MiB），这就是它平时便宜的原因
+  assert.equal(calc.call({
+    useExternalTexture: false,
+    settings: { capturePath: 'copy' },
+    _autoSnapshot: false,
+    video: { videoWidth: 1920, videoHeight: 1080 },
+    hdrMode: 0,
+  }), 7.9);
+
+  // 尺寸缺失不能除零/NaN
+  assert.equal(calc.call({
+    useExternalTexture: false, settings: { capturePath: 'copy' }, video: {}, hdrMode: 0,
+  }), 0);
+});
+
+test('1.2.59 契约：取帧路径行必须报出 uploadMB，诊断字段不能漏', () => {
+  const renderers = read('src/content/renderers.js');
+  const d0 = renderers.indexOf('  readDiagnostics() {');
+  const d1 = renderers.indexOf('  destroy() {', d0);
+  assert.ok(renderers.slice(d0, d1).indexOf('uploadMB') >= 0, '诊断缺 uploadMB');
+
+  const popup = read('src/popup/popup.js');
+  assert.match(popup, /diagPathUpload/);
+  // 上传量必须排在降级倒计时之前：先说价格，再说为什么换了路径
+  assert.ok(popup.indexOf('diagPathUpload') < popup.indexOf('diagExternalRetry'));
+
+  const zh = JSON.parse(read('_locales/zh_CN/messages.json'));
+  const en = JSON.parse(read('_locales/en/messages.json'));
+  assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
+  assert.ok(zh.diagPathUpload && en.diagPathUpload);
+});

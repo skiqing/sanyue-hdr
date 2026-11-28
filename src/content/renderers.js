@@ -1098,6 +1098,9 @@ class VideoRenderer {
       //   无法判断是代码没生效，还是 DPR 让显示所需像素超过了源尺寸。
       dpr: Math.round((this._devicePixelRatio || 1) * 100) / 100,
       sizeCap: Math.round((this._sizeCap || 1) * 1000) / 1000,
+      // ★ 1.2.59：每帧 GPU 上传量。路径选择真正的价格标签 —— 4K 下
+      //   copy 传源尺寸（66MB）、snapshot 传画布尺寸（24MB）、external 传 0。
+      uploadMB: typeof this._estimateUploadMB === 'function' ? this._estimateUploadMB() : 0,
       // ★ 1.2.53：降级状态与回切倒计时（0 = 没在等重试）
       externalFails: this._externalFails || 0,
       retryInSec: this._externalRetryAt
@@ -1169,6 +1172,27 @@ class VideoRenderer {
     const w = this.video?.videoWidth || 0;
     const h = this.video?.videoHeight || 0;
     return w * h * bytesPerPixel;
+  }
+
+  // ★ 1.2.59：每帧上传量（MB）。三条路径的 GPU 成本差异几乎全在这一个数上：
+  //   external 零拷贝 = 0；snapshot 传的是「已缩到画布尺寸」的纹理；
+  //   copy 传的是「源尺寸」纹理 —— 源远大于画布时，直拷反而最贵。
+  //   4K 实测：snapshot 24MB/帧 → 管线 207ms；copy 66MB/帧 → 315ms。
+  //   界面上只写「直拷纹理，不做 2D 快照」，听起来更直接，实际是 2.7 倍带宽。
+  _estimateUploadMB() {
+    if (this.useExternalTexture) return 0;
+    const wantSnapshot = this.settings?.capturePath === 'snapshot' || this._autoSnapshot === true;
+    if (wantSnapshot) {
+      const { width, height } = this._getTargetSize();
+      if (!(width > 0 && height > 0)) return 0;
+      // 快照纹理固定 rgba8unorm（2D canvas 是 8bit）
+      return Math.round((width * height * 4 / 1048576) * 10) / 10;
+    }
+    const srcW = this.nijiLucidCanvas ? this.nijiLucidCanvas.width : (this.video?.videoWidth || 0);
+    const srcH = this.nijiLucidCanvas ? this.nijiLucidCanvas.height : (this.video?.videoHeight || 0);
+    if (!(srcW > 0 && srcH > 0)) return 0;
+    const bytesPerPixel = this.hdrMode > 0 ? 8 : 4;
+    return Math.round((srcW * srcH * bytesPerPixel / 1048576) * 10) / 10;
   }
 
   _createCopyBindGroup(kind) {

@@ -627,6 +627,10 @@
       "description": "Diagnostics (1.2.38)",
       "message": "{path} · {reason}"
    },
+   "diagPathUpload": {
+      "description": "Diagnostics (1.2.59)",
+      "message": "· uploads {mb}MB/frame"
+   },
    "diagSize": {
       "description": "Diagnostics (1.2.52)",
       "message": "Canvas size"
