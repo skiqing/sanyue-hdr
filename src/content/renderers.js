@@ -871,8 +871,6 @@ class VideoRenderer {
       data,
       this._uniformExtra()
     );
-    // 金字塔不可用（资源/管线失败）时自动退回 2 层，shader 不会读到空纹理。
-    if (!this._pyramidReady && data[U.dualLayerCount] > 2) data[U.dualLayerCount] = 2;
     if (!force && this.lastUniformData && this._uniformDataEquals(this.lastUniformData, data)) {
       return;
     }
@@ -1278,155 +1276,6 @@ class VideoRenderer {
     this._videoTextureFormat = format;
   }
 
-  // 1.3.1：3/4 层用的两级金字塔，分辨率 1/2 与 1/4。
-  // 每级用 H/V 两次 5-tap 可分离高斯，替代原先在 2r / 4r 上各做 9-tap 双边。
-  _ensurePyramidResources(w, h) {
-    const shared = this.shared;
-    if (!shared || !this.device) return false;
-    if (!shared.getPyramidPipeline('external') || !shared.getPyramidPipeline('texture')) return false;
-    const w1 = Math.max(1, Math.floor(w / 2));
-    const h1 = Math.max(1, Math.floor(h / 2));
-    const w2 = Math.max(1, Math.floor(w / 4));
-    const h2 = Math.max(1, Math.floor(h / 4));
-    const key = w + 'x' + h;
-    try {
-      if (this._pyramidKey !== key || !this.pyramidL1) {
-        for (const t of [this.pyramidL1, this.pyramidL2, this.pyramidT1, this.pyramidT2]) {
-          if (t) t.destroy();
-        }
-        const make = (tw, th) => this.device.createTexture({
-          size: [tw, th, 1],
-          format: 'rgba16float',
-          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
-        });
-        this.pyramidL1 = make(w1, h1);
-        this.pyramidL2 = make(w2, h2);
-        this.pyramidT1 = make(w1, h1);
-        this.pyramidT2 = make(w2, h2);
-        this._pyramidKey = key;
-        this._copyBindGroup = null;   // 绑定的纹理视图变了，缓存必须失效
-      }
-      // 4 个 pass 各自一个 uniform；step 以源像素为单位换算成 UV。
-      // 1.3.3：L1 ≈ r/4、L2 ≈ r/2 的窄带，只用来给 3/4 层补细部。
-      const r = Math.max(1, Number(this.settings?.dualLayer?.radius) || 12);
-      const srcW = this.videoTexture?.width || this.video?.videoWidth || w;
-      const srcH = this.videoTexture?.height || this.video?.videoHeight || h;
-      const uv = this._uvParams || { scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0 };
-      // 步长取 0.25r（r=12 → 3px）：5-tap 在 0.25r 间距下是稠密核，
-      // 细线不会在 ±1.5r / ±3r 处被「梳状采样」复制成重影。
-      // 旧实现的 L2 还用源像素步长去采样 L1（0.5x 尺寸），实际间隔翻倍到 6r。
-      const s1 = (0.25 * r) / srcW;
-      const s2 = (0.25 * r) / srcH;
-      // 只有第一个 pass 需要 object-fit / 补齐行的 UV 窗口；后续 pass 的输入
-      // 已经是裁好的层级，再乘一次等于整体平移 —— cover 下就是错位虚影。
-      const bufs = [
-        [s1, 0, 1 / w1, 1 / h1, uv.scaleX, uv.scaleY, uv.offsetX, uv.offsetY],
-        [0, s2, 1 / w1, 1 / h1, 1, 1, 0, 0],
-        [s1, 0, 1 / w2, 1 / h2, 1, 1, 0, 0],
-        [0, s2, 1 / w2, 1 / h2, 1, 1, 0, 0],
-      ];
-      if (!this._pyramidUniforms) {
-        this._pyramidUniforms = bufs.map(() => this.device.createBuffer({
-          size: 32,
-          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-        }));
-      }
-      // 半径与源尺寸随时会变（滑块、换集），基准数据每次进入都重算并写回，
-      // 否则纹理尺寸没变时会把旧的 step 一直用下去。
-      bufs.forEach((vals, i) => {
-        this.device.queue.writeBuffer(this._pyramidUniforms[i], 0, new Float32Array(vals));
-      });
-      this._pyramidBaseData = bufs;
-      // 关键：从 2 层切回 3/4 层时纹理是复用的，这条路径也必须是 ready，
-      // 否则 uniform 里的层数被压回 2，界面上选了 3/4 层却一直是 2 层的画面。
-      this._pyramidReady = true;
-      return true;
-    } catch (e) {
-      this._pyramidReady = false;
-      console.warn('[HDR Vision] 金字塔资源创建失败，回退两层:', e && e.message ? e.message : e);
-      return false;
-    }
-  }
-
-  _pyramidBindEntries() {
-    if (this.pyramidL1 && this.pyramidL2 && this._pyramidReady) {
-      return [
-        { binding: 5, resource: this.pyramidL1.createView() },
-        { binding: 6, resource: this.pyramidL2.createView() },
-        { binding: 7, resource: this.shared.pyramidSampler },
-      ];
-    }
-    return this.shared.pyramidDummyEntries();
-  }
-
-  // 返回是否成功；失败时调用方把 uniform 里的层数压回 2，避免采样到空金字塔。
-  _encodePyramid(encoder) {
-    const shared = this.shared;
-    if (!this._pyramidReady || !this._pyramidUniforms) return false;
-    try {
-      const isExt = this.useExternalTexture;
-      const first = isExt
-        ? this.device.importExternalTexture({ source: this.video })
-        : this.videoTexture?.createView();
-      if (!first) return false;
-      const sampler = shared.sampler;
-      const uniform = this._pyramidUniforms;
-      // UV 窗口会随对象填充/补齐行裁切变化，每帧同步到金字塔 pass
-      const uv = this._uvParams || { scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0 };
-      for (let i = 0; i < uniform.length; i++) {
-        const base = this._pyramidBaseData[i];
-        // 只有源纹理那一级需要 UV 窗口；裁剪后的层级再套一次窗口会整体偏移
-        if (i === 0) {
-          base[4] = uv.scaleX; base[5] = uv.scaleY; base[6] = uv.offsetX; base[7] = uv.offsetY;
-        } else {
-          base[4] = 1; base[5] = 1; base[6] = 0; base[7] = 0;
-        }
-        this.device.queue.writeBuffer(uniform[i], 0, new Float32Array(base));
-      }
-      const jobs = [
-        { pipeline: shared.getPyramidPipeline(isExt ? 'external' : 'texture'),
-          layout: shared.getPyramidLayout(isExt ? 'external' : 'texture'),
-          source: first, u: uniform[0], target: this.pyramidT1 },
-        { pipeline: shared.getPyramidPipeline('texture'), layout: shared.getPyramidLayout('texture'),
-          source: this.pyramidT1.createView(), u: uniform[1], target: this.pyramidL1 },
-        { pipeline: shared.getPyramidPipeline('texture'), layout: shared.getPyramidLayout('texture'),
-          source: this.pyramidL1.createView(), u: uniform[2], target: this.pyramidT2 },
-        { pipeline: shared.getPyramidPipeline('texture'), layout: shared.getPyramidLayout('texture'),
-          source: this.pyramidT2.createView(), u: uniform[3], target: this.pyramidL2 },
-      ];
-      for (const j of jobs) {
-        if (!j.pipeline || !j.layout) return false;
-        const bg = this.device.createBindGroup({
-          layout: j.layout,
-          entries: [
-            { binding: 0, resource: j.source },
-            { binding: 1, resource: sampler },
-            { binding: 2, resource: { buffer: j.u } },
-          ],
-        });
-        const pass = encoder.beginRenderPass({
-          colorAttachments: [{
-            view: j.target.createView(),
-            loadOp: 'clear', storeOp: 'store',
-            clearValue: { r: 0, g: 0, b: 0, a: 1 },
-          }],
-        });
-        pass.setPipeline(j.pipeline);
-        pass.setBindGroup(0, bg);
-        pass.draw(3);
-        pass.end();
-      }
-      return true;
-    } catch (e) {
-      this._pyramidReady = false;
-      if (!this._loggedPyramidError) {
-        console.warn('[HDR Vision] 金字塔 pass 失败，回退两层:', e && e.message ? e.message : e);
-        this._loggedPyramidError = true;
-      }
-      return false;
-    }
-  }
-
   _createExternalBindGroup() {
     const externalTexture = this.device.importExternalTexture({
       source: this.video,
@@ -1439,7 +1288,7 @@ class VideoRenderer {
         { binding: 2, resource: { buffer: this.uniformBuffer } },
         { binding: 3, resource: this.shared.toneLut.view },
         { binding: 4, resource: this.shared.toneLut.sampler },
-        ...this._pyramidBindEntries(),
+        ...this.shared.pyramidDummyEntries(),
       ],
     });
   }
@@ -1561,13 +1410,12 @@ class VideoRenderer {
       manualCrop: Math.round(this._manualCrop || 0),
       hdrMode: this.hdrMode,
       canvas: this.canvasFormat || '',
-      // 1.3.2：分层合成的生效层数。配置里选了 3/4 层但金字塔不可用时会压回 2 层，
-      //   必须能看出来，否则「选了 3 层没变化」无从判断是没生效还是效果太弱。
+      // 1.3.2：分层合成的生效层数。配置值与生效值放在一起，
+      //   「选了 3 层没变化」才分得清是没生效还是效果太弱。
       layers: Math.round(Number(this.settings?.dualLayer?.layers) || 1),
       layersActive: this.lastUniformDataArray
         ? Math.round(this.lastUniformDataArray[U.dualLayerCount])
         : Math.round(Number(this.settings?.dualLayer?.layers) || 1),
-      pyramid: this._pyramidReady ? 'ready' : 'off',
       // ★ 1.2.51：三个尺寸放在一起就能一眼看出「画布是不是白算了」——
       //   正常应该 canvasSize ≈ displaySize × DPR，明显大于 displaySize 就是没收敛。
       srcSize: this.video?.videoWidth ? `${this.video.videoWidth}x${this.video.videoHeight}` : '',
@@ -1731,7 +1579,7 @@ class VideoRenderer {
               { binding: 2, resource: { buffer: this.uniformBuffer } },
               { binding: 3, resource: this.shared.toneLut.view },
               { binding: 4, resource: this.shared.toneLut.sampler },
-              ...this._pyramidBindEntries(),
+              ...this.shared.pyramidDummyEntries(),
             ],
           });
           this._copyBindGroupTexture = this.videoTexture;
@@ -2165,13 +2013,6 @@ class VideoRenderer {
       // ★ 每个片源检测一次顶部绿条（源帧自带时裁掉）；换源必须重新判定（P1-1）
       if (!this._syncSourceState()) return this._skip('source');
 
-      // 3/4 层才有金字塔；先备好资源，再写 uniform（资源不可用就自动降回 2 层）
-      const wantLayers = Math.round(Number(this.settings?.dualLayer?.layers) || 1);
-      if (wantLayers > 2) {
-        this._ensurePyramidResources(this.canvas.width, this.canvas.height);
-      } else {
-        this._pyramidReady = false;
-      }
       this._updateUniformBuffer();
 
       let bindGroup;
@@ -2207,11 +2048,6 @@ class VideoRenderer {
       }
 
       const commandEncoder = this.device.createCommandEncoder();
-      if (this.lastUniformDataArray[U.dualLayerCount] > 2 && !this._encodePyramid(commandEncoder)) {
-        // 金字塔 pass 失败：本帧立刻把 uniform 压回 2 层，再提交主 pass。
-        this.lastUniformDataArray[U.dualLayerCount] = 2;
-        this.device.queue.writeBuffer(this.uniformBuffer, 0, this.lastUniformDataArray);
-      }
       const textureView = this.context.getCurrentTexture().createView();
       const renderPass = commandEncoder.beginRenderPass({
         colorAttachments: [
@@ -2308,12 +2144,6 @@ class VideoRenderer {
       try { cancel(this._repaintHandle); } catch {}
       this._repaintHandle = 0;
     }
-    // 1.3.1：金字塔离屏纹理
-    for (const t of [this.pyramidL1, this.pyramidL2, this.pyramidT1, this.pyramidT2]) {
-      if (t) { try { t.destroy(); } catch {} }
-    }
-    this.pyramidL1 = this.pyramidL2 = this.pyramidT1 = this.pyramidT2 = null;
-    this._pyramidReady = false;
     // ★ 1.2.64：补齐行探针是延迟任务，销毁后不能再去碰 device
     if (this._padProbeTimer) {
       clearTimeout(this._padProbeTimer);

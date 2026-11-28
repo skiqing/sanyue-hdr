@@ -64,8 +64,7 @@ function extractShaders() {
   vm.createContext(ctx);
   vm.runInContext(
     src.slice(start, end) +
-      '\nthis.__out = { video: videoShaderCode, copy: videoShaderCodeCopy, image: imageShaderCode,' +
-      ' pyramidExt: pyramidShaderExternal, pyramidTex: pyramidShaderTexture };',
+      '\nthis.__out = { video: videoShaderCode, copy: videoShaderCodeCopy, image: imageShaderCode };',
     ctx
   );
   return ctx.__out;
@@ -100,7 +99,7 @@ window.__run = async function () {
     for (const m of warns.slice(0, 4)) out.push('  [W] 行' + m.lineNum + ':' + m.linePos + '  ' + m.message);
     if (errs.length) continue;
 
-    const isExternal = name === 'video' || name === 'pyramidExt';
+    const isExternal = name === 'video';
     for (const format of ['rgba16float', 'bgra8unorm', 'rgba8unorm']) {
       try {
         device.pushErrorScope('validation');

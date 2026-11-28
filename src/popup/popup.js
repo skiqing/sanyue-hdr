@@ -1916,8 +1916,8 @@
     add('diagGreen', tr('diagGreen', '绿边检测'), greenText);
 
     // ④b 分层合成：层数滑块到底有没有生效。
-    //   金字塔资源/管线不可用时会被静默压回 2 层，没有这一行就分不清
-    //   「选了 3 层但只有 2 层的效果」和「3 层本来就看不出差别」。
+    //   1.3.6 起 3/4 层走全分辨率双边环，不再有「金字塔不可用 → 压回 2 层」的降级，
+    //   生效层数恒等于配置层数；仍分开展示，方便确认旧内容脚本上报的值。
     let layersText = '';
     if (v) {
       // 内容脚本可能是旧版（还没上报 layers），退回本地设置，至少不显示「1 层」
@@ -1926,10 +1926,7 @@
       const want = v.layers || localLayers || 1;
       const got = v.layersActive || want;
       if (got > 2) {
-        layersText = diagFill(tr('diagLayersPyramid', '{n} 层 · 两级金字塔'), { n: got });
-      } else if (want > 2) {
-        layersText = diagFill(tr('diagLayersFallback', '{n} 层 → 回退 2 层（金字塔不可用）'),
-          { n: want });
+        layersText = diagFill(tr('diagLayersNarrow', '{n} 层 · 窄带细节（全分辨率）'), { n: got });
       } else if (want === 2) {
         layersText = tr('diagLayersBase', '2 层 · base/detail');
       } else {

@@ -490,7 +490,8 @@ test('P3-3：死代码已清理', () => {
 });
 
 test('P3-1 / P3-2：fragment 与 uniform/LUT 单一来源', () => {
-  assert.equal((content.match(/fn fragmentMain\(/g) || []).length, 3, 'videoFragment + image + 金字塔 pass');
+  // 1.3.6：金字塔 pass 移除后只剩 videoFragment + image 两份入口
+  assert.equal((content.match(/fn fragmentMain\(/g) || []).length, 2, 'videoFragment + image pass');
   assert.equal((content.match(/\$\{videoFragment\}/g) || []).length, 2);
   const fields = content.match(/const UNIFORM_FIELDS = \[([\s\S]*?)\];/)[1];
   assert.equal((fields.match(/'/g) || []).length / 2, 48);
@@ -4932,8 +4933,13 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
 
   const shader = read('src/content/shaders.js');
   assert.match(shader, /fn cascadeExtraDetail\(/);
-  assert.match(shader, /pyramidExtraDetail\(uv, origLuma, uniforms\.dualLayerCount\)/);
-  // 3/4 层只叠窄带细节（L1≈r/4、L2≈r/2），不再用更粗的 base 替换 fineBase ——
+  // 1.3.6：视频与图片走同一份 cascadeExtraDetail —— 3/4 层是**全分辨率双边环**。
+  // 半分辨率金字塔已整体移除：L1 双线性重建会在硬边处混色，暗侧拿到偏亮的 mid，
+  // (luma - mid) 变成 -0.1 量级的暗带，即 3/4 层的虚影。
+  assert.match(shader, /cascadeDetail = cascadeExtraDetail\(uv, origLuma, uniforms\.dualLayerCount\)/);
+  assert.ok(!/pyramid/i.test(shader), 'shader 不许残留金字塔采样');
+  assert.ok(!/makePyramidShader/.test(shader));
+  // 3/4 层只叠窄带细节（0.25r / 0.5r），不再用更粗的 base 替换 fineBase ——
   // 替换式写法在硬边处就是宽幅亮/暗重影。
   assert.match(shader, /extra \+= \(luma - mid\) \* 0\.55;/);
   assert.match(shader, /extra \+= \(mid - coarse\) \* 0\.32;/);
@@ -4949,34 +4955,19 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
   // 带通探针必须显式放宽范围权重，否则残差恒 0、3/4 层等于没开
   assert.match(shader, /computeLocalBase\(uv, 0\.25, 0\.20\)/);
   assert.match(shader, /computeLocalBase\(uv, 0\.5, 0\.20\)/);
-  // 金字塔步长必须是稠密核（0.25r），L2 的步长也不能拿源像素当 L1 纹理像素用
-  const rnd = read('src/content/renderers.js');
-  assert.match(rnd, /const s1 = \(0\.25 \* r\) \/ srcW;/);
-  assert.match(rnd, /\[0, s2, 1 \/ w1, 1 \/ h1, 1, 1, 0, 0\]/);
-  // 3/4 层走 H/V 可分离 5-tap + 两级 mip 金字塔，不再在 2r/4r 上做 9-tap 双边
-  assert.match(shader, /const makePyramidShader = \(sourceDecl, sampleExpr\)/);
-  assert.match(shader, /textureSampleBaseClampToEdge\(srcTex, pSampler/);
-  // 可分离双边：空间权重 × 亮度范围权重；亮度写三通道，避免下级再乘 0.2126
-  assert.match(shader, /exp\(-dl \* dl \* inv\)/);
-  assert.match(shader, /vec4<f32>\(v, v, v, 1\.0\)/);
   assert.match(shader, /bt2446aByBase\(c, toneBase\)/);
-  assert.match(shader, /@group\(0\) @binding\(5\) var pyramidL1/);
   assert.match(shader, /applyOutputStage\(color, imgBase, imgOrigLuma, imgCascade\)/);
+  // 保留位 5/6/7 仍在布局里，但任何 shader 都不再声明它们（图片 shader 一直如此）
+  assert.ok(!/@binding\(5\)/.test(shader), '不再有 shader 声明 binding 5');
   // 1.3.1：2/3/4 层共用同一个 base —— 层数不参与色调映射，只决定叠加几个带通频段
   assert.match(shader, /dualBase = computeLocalBase\(uv, 1\.0, 0\.10\)/);
-  const sharedRes = read('src/content/shared-resources.js');
-  assert.match(sharedRes, /getPyramidPipeline\(kind\)/);
+  // 金字塔 pass 不再存在：渲染器不许再编码 / 准备金字塔，也不许把层数压回 2
   const renderers = read('src/content/renderers.js');
-  // 从 2 层切回 3/4 层时金字塔纹理是复用的：这条路径也必须把 ready 置回 true，
-  // 否则 uniform 里的层数被压回 2，界面选了 3/4 层却一直是 2 层的画面。
-  const ensureStart = renderers.indexOf('_ensurePyramidResources(w, h)');
-  const ensureEnd = renderers.indexOf('_pyramidBindEntries()', ensureStart);
-  const ensureBlock = renderers.slice(ensureStart, ensureEnd);
-  assert.ok(ensureStart > 0 && ensureEnd > ensureStart, '必须存在金字塔资源入口');
-  assert.doesNotMatch(ensureBlock, /_pyramidReady = false;[\s\S]*?return true;/,
-    '复用路径不能把 ready 留在 false 就 return true');
-  assert.match(ensureBlock, /this\._pyramidReady = true;/);
-  // 诊断必须能看出「选了 3 层但只跑了 2 层」
+  assert.ok(!/_encodePyramid|_ensurePyramidResources|_pyramidReady/.test(renderers));
+  const sharedRes = read('src/content/shared-resources.js');
+  assert.ok(!/getPyramidPipeline|getPyramidLayout/.test(sharedRes));
+  assert.match(sharedRes, /pyramidDummyEntries\(\)/, '槽位 5/6/7 保留为 dummy，布局稳定');
+  // 诊断必须能看出「配置层数」与「生效层数」
   assert.match(renderers, /layersActive:/);
   const html = read('src/popup/popup.html');
   assert.equal((html.match(/id="dual-layer-count"/g) || []).length, 1);

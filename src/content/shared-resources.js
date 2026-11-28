@@ -1,8 +1,10 @@
 'use strict';
 // HDR Vision — shared-resources.js（从 content-script.js 拆出，Phase 3 / P3-4）
 
-// 1.3.1：金字塔 L1/L2 + 采样器在所有布局里占同一组槽位。
-// 图片 shader 不读它们，但仍需提供绑定（布局比 shader 多用几个 entry 是合法的）。
+// 1.3.6：槽位 5/6/7 是**保留位**。金字塔 pass 已移除（半分辨率重建跨边混色，
+// 正是 3/4 层虚影的来源），但布局继续留着这三个 entry：
+// 图片 shader 本来就不读，视频 shader 现在也不读，四条管线共用同一套布局，
+// bind group 不必随 shader 变体重建。绑定恒为 1×1 dummy + 同一采样器。
 function pyramidLayoutEntries() {
   return [
     { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
@@ -36,11 +38,9 @@ class SharedVideoResources {
       magFilter: 'linear',
       minFilter: 'linear',
     });
-    // 金字塔：3/4 层才用；2 层及探针绑定 dummy，避免为每条管线开两套布局。
+    // 1.3.6：槽位 5/6/7 已是纯占位（金字塔 pass 移除），保留是为了布局稳定。
     this.pyramidSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
     this.pyramidDummy = createDummyPyramidTexture(device);
-    this._pyramidPipelines = {};
-    this._pyramidLayouts = {};
     this.toneLut = new ToneLutManager(device, LUT_SIZE);
 
     // ★ external 路径：binding 0 = externalTexture
@@ -188,46 +188,9 @@ class SharedVideoResources {
     }
   }
 
-  // 1.3.1：金字塔 H/V pass。kind = 'external'（首级直接从外部纹理采样）或 'texture'。
-  getPyramidPipeline(kind) {
-    if (this._pyramidPipelines[kind] !== undefined) {
-      const p = this._pyramidPipelines[kind];
-      return (p && !invalidPipelines.has(p)) ? p : null;
-    }
-    try {
-      const isExt = kind === 'external';
-      const bgl = this.device.createBindGroupLayout({
-        entries: [
-          { binding: 0, visibility: GPUShaderStage.FRAGMENT,
-            ...(isExt ? { externalTexture: {} } : { texture: { sampleType: 'float' } }) },
-          { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
-          { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-        ],
-      });
-      const layout = this.device.createPipelineLayout({ bindGroupLayouts: [bgl] });
-      const module = this.device.createShaderModule({
-        code: isExt ? pyramidShaderExternal : pyramidShaderTexture,
-      });
-      reportShaderErrors(module, 'pyramid/' + kind);
-      this._pyramidLayouts[kind] = bgl;
-      this._pyramidPipelines[kind] = createPipelineChecked(this.device, {
-        layout,
-        vertex: { module, entryPoint: 'vertexMain' },
-        fragment: { module, entryPoint: 'fragmentMain', targets: [{ format: 'rgba16float' }] },
-        primitive: { topology: 'triangle-list' },
-      }, 'pyramid/' + kind);
-    } catch (e) {
-      this._pyramidPipelines[kind] = null;
-      console.warn('[HDR Vision] 金字塔管线创建失败:', e && e.message ? e.message : e);
-    }
-    return this._pyramidPipelines[kind];
-  }
-
-  getPyramidLayout(kind) {
-    if (!this._pyramidLayouts[kind]) this.getPyramidPipeline(kind);
-    return this._pyramidLayouts[kind] || null;
-  }
-
+  // 1.3.6：金字塔 pass 已移除（半分辨率重建会在硬边处混色，3/4 层的虚影来源）。
+  // 绑定槽 5/6/7 保留为 dummy：布局对所有 shader 变体保持稳定，图片 shader
+  // 本来就不读它们，视频 shader 现在也不读 —— 换 shader 不需要重建 bind group。
   pyramidDummyEntries() {
     const view = this.pyramidDummy.createView();
     return [

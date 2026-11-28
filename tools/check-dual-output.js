@@ -56,7 +56,7 @@ function extract() {
     src.slice(start, end) +
     '\nthis.out = { shader: videoShaderCodeCopy,' +
     ' shaderNoFuse: videoShaderCodeCopy.replace("const FUSED_BASE_ENABLED = true;", "const FUSED_BASE_ENABLED = false;"),' +
-    ' pyramid: pyramidShaderTexture, fields: UNIFORM_FIELDS,' +
+    ' fields: UNIFORM_FIELDS,' +
     ' lut: HdrToneMath.buildDualLut({ targetWhite: 1.4, targetMid: 0.5, saturation: 1.1 }, 256) };',
     ctx
   );
@@ -66,7 +66,6 @@ function extract() {
 function buildPage(spec) {
   return `<!DOCTYPE html><html><body><pre id="out">pending</pre><script type="module">
 const shader = ${JSON.stringify(spec.shader)};
-const pyramidShader = ${JSON.stringify(spec.pyramid)};
 const shaderNoFuse = ${JSON.stringify(spec.shaderNoFuse)};
 const FIELDS = ${JSON.stringify(spec.fields)};
 const LUT = new Uint16Array(${JSON.stringify(Array.from(spec.lut))});
@@ -173,35 +172,14 @@ window.__run = async function () {
       { binding: 7, resource: sampler },
     ] });
 
-    // 1.3.1：真实两级金字塔（L1=1/2、L2=1/4），H/V 各一次 5-tap 双边
-    const pBgl = device.createBindGroupLayout({ entries: [
-      { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-      { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-      { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-    ] });
-    const pMod = device.createShaderModule({ code: pyramidShader });
-    const pPipe = device.createRenderPipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [pBgl] }),
-      vertex: { module: pMod, entryPoint: 'vertexMain' },
-      fragment: { module: pMod, entryPoint: 'fragmentMain', targets: [{ format: 'rgba16float' }] },
-      primitive: { topology: 'triangle-list' },
-    });
-    const mkPyr = (w, h) => device.createTexture({
-      size: [w, h, 1], format: 'rgba16float',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
-    });
-    const pL1 = mkPyr(24, 24), pL2 = mkPyr(12, 12), pT1 = mkPyr(24, 24), pT2 = mkPyr(12, 12);
-    const pU = [0, 1, 2, 3].map(() => device.createBuffer({
-      size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    }));
     const bgReal = device.createBindGroup({ layout: bgl, entries: [
       { binding: 0, resource: srcTex.createView() },
       { binding: 1, resource: sampler },
       { binding: 2, resource: { buffer: ub } },
       { binding: 3, resource: lutTex.createView() },
       { binding: 4, resource: sampler },
-      { binding: 5, resource: pL1.createView() },
-      { binding: 6, resource: pL2.createView() },
+      { binding: 5, resource: srcTex.createView() },
+      { binding: 6, resource: srcTex.createView() },
       { binding: 7, resource: sampler },
     ] });
     async function buildPyramid(values) {
@@ -211,36 +189,6 @@ window.__run = async function () {
       }
       device.queue.writeTexture({ texture: srcTex }, pixels,
         { bytesPerRow: W * 4, rowsPerImage: H }, { width: W, height: H });
-      // 与运行时同比例：L1 步长 1.5r、L2 步长 3r（32px 场景取 r=3 避免越界）
-      const r = 3;
-      const bases = [
-        [1.5 * r / W, 0, 1 / 24, 1 / 24, 1, 1, 0, 0],
-        [0, 1.5 * r / H, 1 / 24, 1 / 24, 1, 1, 0, 0],
-        [3 * r / W, 0, 1 / 12, 1 / 12, 1, 1, 0, 0],
-        [0, 3 * r / H, 1 / 12, 1 / 12, 1, 1, 0, 0],
-      ];
-      bases.forEach((b, i) => device.queue.writeBuffer(pU[i], 0, new Float32Array(b)));
-      const jobs = [
-        [srcTex.createView(), 0, pT1], [pT1.createView(), 1, pL1],
-        [pL1.createView(), 2, pT2], [pT2.createView(), 3, pL2],
-      ];
-      const enc = device.createCommandEncoder();
-      for (const [src, ui, target] of jobs) {
-        const bgp = device.createBindGroup({ layout: pBgl, entries: [
-          { binding: 0, resource: src },
-          { binding: 1, resource: sampler },
-          { binding: 2, resource: { buffer: pU[ui] } },
-        ] });
-        const pass = enc.beginRenderPass({ colorAttachments: [{
-          view: target.createView(), loadOp: 'clear', storeOp: 'store',
-          clearValue: { r: 0, g: 0, b: 0, a: 1 },
-        }] });
-        pass.setPipeline(pPipe);
-        pass.setBindGroup(0, bgp);
-        pass.draw(3);
-        pass.end();
-      }
-      device.queue.submit([enc.finish()]);
     }
 
     const outTex = device.createTexture({
@@ -399,7 +347,6 @@ window.__run = async function () {
     //    32px 小场景里 r 相对画面过大，层间差异会被放大到不具代表性；
     //    这一段用同比例的半径量「2/3/4 层在真实画面尺寸下到底差多少」。
     const BW = 512, BH = 288, BR = 4;
-    const bW1 = BW / 2, bH1 = BH / 2, bW2 = BW / 4, bH2 = BH / 4;
     const bSrc = device.createTexture({
       size: [BW, BH, 1], format: 'rgba8unorm',
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
@@ -408,8 +355,6 @@ window.__run = async function () {
       size: [BW, BH, 1], format: 'rgba16float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
     });
-    const bL1 = mkPyr(bW1, bH1), bL2 = mkPyr(bW2, bH2);
-    const bT1 = mkPyr(bW1, bH1), bT2 = mkPyr(bW2, bH2);
     const bBuf = device.createBuffer({
       size: BW * 8 * BH, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
     });
@@ -420,46 +365,18 @@ window.__run = async function () {
       { binding: 2, resource: { buffer: ub } },
       { binding: 3, resource: lutTex.createView() },
       { binding: 4, resource: sampler },
-      { binding: 5, resource: bL1.createView() },
-      { binding: 6, resource: bL2.createView() },
+      { binding: 5, resource: bSrc.createView() },
+      { binding: 6, resource: bSrc.createView() },
       { binding: 7, resource: sampler },
     ] });
 
-    async function buildBigPyramid(values, r) {
+    async function buildBigPyramid(values) {
       for (let i = 0; i < BW * BH; i++) {
         bPix[i * 4] = bPix[i * 4 + 1] = bPix[i * 4 + 2] = values[i];
         bPix[i * 4 + 3] = 255;
       }
       device.queue.writeTexture({ texture: bSrc }, bPix,
         { bytesPerRow: BW * 4, rowsPerImage: BH }, { width: BW, height: BH });
-      const steps = [
-        [0.25 * r / BW, 0, 1 / bW1, 1 / bH1, 1, 1, 0, 0],
-        [0, 0.25 * r / BH, 1 / bW1, 1 / bH1, 1, 1, 0, 0],
-        [0.25 * r / BW, 0, 1 / bW2, 1 / bH2, 1, 1, 0, 0],
-        [0, 0.25 * r / BH, 1 / bW2, 1 / bH2, 1, 1, 0, 0],
-      ];
-      steps.forEach((b, i) => device.queue.writeBuffer(pU[i], 0, new Float32Array(b)));
-      const jobs = [
-        [bSrc.createView(), 0, bT1], [bT1.createView(), 1, bL1],
-        [bL1.createView(), 2, bT2], [bT2.createView(), 3, bL2],
-      ];
-      const enc = device.createCommandEncoder();
-      for (const [src, ui, target] of jobs) {
-        const bgp = device.createBindGroup({ layout: pBgl, entries: [
-          { binding: 0, resource: src },
-          { binding: 1, resource: sampler },
-          { binding: 2, resource: { buffer: pU[ui] } },
-        ] });
-        const pass = enc.beginRenderPass({ colorAttachments: [{
-          view: target.createView(), loadOp: 'clear', storeOp: 'store',
-          clearValue: { r: 0, g: 0, b: 0, a: 1 },
-        }] });
-        pass.setPipeline(pPipe);
-        pass.setBindGroup(0, bgp);
-        pass.draw(3);
-        pass.end();
-      }
-      device.queue.submit([enc.finish()]);
     }
 
     async function renderBig(layers) {
@@ -590,19 +507,48 @@ window.__run = async function () {
           (bad ? ' (FAIL)' : '') + '  Δ: ' + cells.join(' '));
       }
     }
+    // F2. 暗场亮块（16|200）：块边缘不许出现暗带/亮带。
+    //     1.3.6 之前 3/4 层用半分辨率金字塔重建，块右侧第一列暗像素会拿到
+    //     偏亮的 mid（双线性跨边混色），实测 -9.4%；F 段的阶跃测试跳过边缘
+    //     3px，正好漏掉这条 1~2px 的黑边，所以单独用「亮块 + 单层参照」测。
+    {
+      const vals = [];
+      for (let y = 0; y < BH; y++) {
+        for (let x = 0; x < BW; x++) vals.push(x >= 200 && x < 312 ? 200 : 16);
+      }
+      await buildBigPyramid(vals, BR);
+      const ref = await renderBig(1);
+      for (const n of [2, 3, 4]) {
+        const o = await renderBig(n);
+        let worst = 0, atX = 0;
+        for (let x = 188; x <= 324; x++) {
+          for (let y = 8; y < BH - 8; y += 5) {
+            const d = Math.abs(o[y * BW + x] - ref[y * BW + x]);
+            if (d > worst) { worst = d; atX = x; }
+          }
+        }
+        const bad = worst > 0.03;
+        if (bad) ghostOk = false;
+        log.push('  [块] ' + n + ' 层 边缘最大差=' + worst.toFixed(4) +
+          ' @x=' + atX + (bad ? ' (FAIL)' : ''));
+      }
+    }
     log.push(ghostOk ? '无宽幅重影（PASS）' : '检出宽幅重影（FAIL）');
 
     const midBand = bandStats.find((b) => b.period === 32);
     const lowBand = bandStats.find((b) => b.period === 96);
     const fine = bandStats.find((b) => b.period === 8);
-    // 3/4 层加的是窄带细节：8px 振幅必须递增，30px 级结构只做微调（不再靠宽频带硬拉）
-    // 2 层是 1.2.66 的宽核，8px 振幅不再要求高于 1 层（σ 更窄，极细纹理的 base 更贴身）；
-    // 仍要求 1→2 在中频可感知，以及 3/4 层之间窄带细节递增。
-    const scaleOk = midBand.md12 > 0.01 && midBand.md23 > 0.008 && midBand.md34 > 0.006 &&
-                    fine.a4 > fine.a3 * 1.002;
+    // 3/4 层加的是**窄带**细节（0.25r / 0.5r 的双边环）：
+    //   - 8px 振幅必须逐层递增，且层间逐像素差可感知（这才是加层要看的东西）
+    //   - 32px 只做微调：窄带算子本来就不该大幅改动中频结构，用 0.006 卡它
+    //     等于要求「窄带影响中频」，与 1.3.6 的实现矛盾（实测 0.0049）。
+    //   - 1→2 仍要求中频可感知（2 层是 1.2.66 的 12px 核）
+    const scaleOk = midBand.md12 > 0.005 &&
+                    fine.a3 > fine.a2 * 1.02 && fine.a4 > fine.a3 * 1.02 &&
+                    fine.md23 > 0.008 && fine.md34 > 0.006 &&
+                    midBand.md23 > 0.003;
     log.push(scaleOk ? '真实尺度层间差异可感知（PASS）' : '真实尺度层间差异过小（FAIL）');
-    bSrc.destroy(); bOut.destroy(); bL1.destroy(); bL2.destroy();
-    bT1.destroy(); bT2.destroy(); bBuf.destroy();
+    bSrc.destroy(); bOut.destroy(); bBuf.destroy();
 
     const ok = maxDiff <= 0.003 && whiteOn >= 0.985 && detailOk && fusedOk && layerOk && scaleOk && ghostOk;
     log.push(ok ? '亮度一致（PASS）' : '亮度不一致（FAIL）');

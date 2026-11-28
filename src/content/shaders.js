@@ -888,8 +888,12 @@ acc += L7 * w7; wsum += w7;
 return acc / wsum;
 }
 
-// ★ 1.3.3：图片路径的 N 层同样只叠窄带细节。0.25r / 0.5r 的环半径对应
-//   视频侧 L1/L2，跨边邻居被 σ=0.20 的双边权重挡住，不会在 ±r 处留下重影。
+// ★ 1.3.6：3/4 层的窄带细节改为**全分辨率双边环**，视频与图片共用这一份。
+//   0.25r / 0.5r 的环半径对应「细部 / 中细部」两个尺度。
+//   为什么放弃半分辨率金字塔：L1 是画布 1/2 尺寸的重建，主 pass 双线性取样会在
+//   硬边处把两侧颜色混在一起 —— 暗侧像素拿到偏亮的 mid，(luma - mid) 直接变成
+//   -0.1 量级的暗带，这正是 3/4 层的「虚影」。全分辨率环先用 range 权重拒掉
+//   跨边邻居再算残差，边缘处残差自然趋 0。
 fn cascadeExtraDetail(uv: vec2<f32>, luma: f32, layers: f32) -> f32 {
 var extra = 0.0;
 if (layers > 2.5) {
@@ -906,90 +910,6 @@ return extra;
 }
 `;
 
-// ★ 1.3.1：金字塔预处理着色器。H/V 两次 5-tap **可分离双边**滤波，分辨率逐级减半。
-//   普通高斯会跨边缘取样，band-pass 残差里混进「一边变亮一边变暗」的伪影 → 3/4 层发糊。
-//   这里把空间权重（1-4-6-4-1）乘上亮度范围权重 exp(-ΔL²/2σ²)，跨边缘的邻居自动失效，
-//   与旧 9-tap 双边同构；代价仍是每像素 10 次采样 + 2 次纹理读。
-//   PUniforms: step = UV 步长；invTarget = 目标尺寸倒数。
-const makePyramidShader = (sourceDecl, sampleExpr) => {
-  const tap = (offset, weight) => `
-  {
-    let sp = ${sampleExpr('uv' + offset)};
-    let dl = lum(sp) - Lc;
-    let w = ${weight}.0 * exp(-dl * dl * inv);
-    acc += sp * w;
-    wsum += w;
-  }`;
-  return `
-struct PUniforms {
-  step: vec2<f32>,
-  invTarget: vec2<f32>,
-  uvScale: vec2<f32>,
-  uvOffset: vec2<f32>,
-}
-@group(0) @binding(0) ${sourceDecl}
-@group(0) @binding(1) var pSampler: sampler;
-@group(0) @binding(2) var<uniform> p: PUniforms;
-
-@vertex
-fn vertexMain(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-  var pts = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
-  return vec4<f32>(pts[i], 0.0, 1.0);
-}
-
-fn lum(c: vec3<f32>) -> f32 {
-  return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
-}
-
-@fragment
-fn fragmentMain(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-  // 与主 pass 同一套 object-fit / 补齐行裁切窗口，否则带通残差会错位成一片糊。
-  let uv = pos.xy * p.invTarget * p.uvScale + p.uvOffset;
-  let s = p.step;
-  let Lc = lum(${sampleExpr('uv')});
-  // σ=0.20（编码域）：与 computeLocalBase 同一口径。
-  let inv = 1.0 / (2.0 * 0.20 * 0.20);
-  var acc = vec3<f32>(0.0);
-  var wsum = 0.0;
-${tap('', 6)}${tap(' + s', 4)}${tap(' - s', 4)}${tap(' + s * 2.0', 1)}${tap(' - s * 2.0', 1)}
-  // 亮度必须写进三个通道：下一级 pass 仍用 lum() 读它，只写 r 会被再乘 0.2126。
-  // 这正是 3/4 层「变糊」的根因——mid/coarse 被压到 1/5，带通残差变成反向的细节衰减。
-  let v = lum(acc / max(wsum, 1e-5));
-  return vec4<f32>(v, v, v, 1.0);
-}
-`;
-};
-
-const pyramidShaderExternal = makePyramidShader(
-  'var srcTex: texture_external;',
-  (uv) => `textureSampleBaseClampToEdge(srcTex, pSampler, ${uv}).rgb`
-);
-const pyramidShaderTexture = makePyramidShader(
-  'var srcTex: texture_2d<f32>;',
-  (uv) => `textureSampleLevel(srcTex, pSampler, ${uv}, 0.0).rgb`
-);
-
-// 视频侧从金字塔取中频/低频，叠加在 2 层已有的 base/detail 之上。
-// 关键：色调映射用的 base 在所有层数下都是同一个（dualBase），
-// 层数只决定多叠几个带通频段 —— 这样选 2/3/4 层，整体对比与亮度口径一致，
-// 加层是「多一层层次」而不是「换一个尺度重算整幅画面」。
-const pyramidExtraFn = `
-fn pyramidExtraDetail(uv: vec2<f32>, luma: f32, layers: f32) -> f32 {
-  var extra = 0.0;
-  if (layers > 2.5) {
-    // L1 ≈ r/4、L2 ≈ r/2 的窄带，只做「加性细节」。
-    // 旧写法用更粗的 base 替换 fineBase，等价于换一个尺度重算整幅画面：
-    // 硬边两侧会各多出一条 ±(base-mid) 的带，增益稍大就是宽幅亮/暗重影。
-    let mid = textureSampleLevel(pyramidL1, pyramidSampler, uv, 0.0).r * uniforms.exposureMultiplier;
-    extra += (luma - mid) * 0.55;
-    if (layers > 3.5) {
-      let coarse = textureSampleLevel(pyramidL2, pyramidSampler, uv, 0.0).r * uniforms.exposureMultiplier;
-      extra += (mid - coarse) * 0.32;
-    }
-  }
-  return extra;
-}
-`;
 
 // ★ 视频着色器：新增色度 deband + CAS 锐化
 // P3-1：video / copy 两条路径的 fragmentMain 完全相同（只有 binding 0 类型不同），
@@ -1052,7 +972,11 @@ if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   // 1.3.5：全层数统一 1.2.66 口径 —— detail 参考已 deband/CAS 的图像。
   // base 仍来自 rawColor（1.2 也是这样），差值是 1.2 观感的一部分。
   origLuma = luminance(color * uniforms.exposureMultiplier);
-  cascadeDetail = pyramidExtraDetail(uv, origLuma, uniforms.dualLayerCount);
+  // 1.3.5：金字塔纹理是**画布空间**的（L1 = canvas/2，第一级 pass 已经把
+  // object-fit / 补齐行的窗口套进去了），所以必须用 uvRaw 采样。
+  // 用源空间的 uv（乘过 uvScale 再加 uvOffset）去采，等于把 L1 整体缩放/平移一次：
+  // cover 裁切或补齐行场景下就是一条错位的亮/暗带 —— 这就是 3/4 层看到的虚影。
+  cascadeDetail = cascadeExtraDetail(uv, origLuma, uniforms.dualLayerCount);
 }
 color = applyColorPipeline(color, position.xy, dualBase, dualBase);
 
@@ -1070,15 +994,11 @@ ${uniformsDecl}
 @group(0) @binding(2) var<uniform> uniforms: Uniforms;
 @group(0) @binding(3) var toneLutTexture: texture_2d<f32>;
 @group(0) @binding(4) var toneLutSampler: sampler;
-@group(0) @binding(5) var pyramidL1: texture_2d<f32>;
-@group(0) @binding(6) var pyramidL2: texture_2d<f32>;
-@group(0) @binding(7) var pyramidSampler: sampler;
 ${vertexShader}
 ${commonFunctions}
 
 ${videoQualityFunctions}
 ${makeLocalBaseFn('videoTexture', 'videoSampler')}
-${pyramidExtraFn}
 ${videoFragment}`;
 
 // ★ copy 路径专用 shader（用于 NijiLucid canvas 接力）
@@ -1089,15 +1009,11 @@ ${uniformsDecl}
 @group(0) @binding(2) var<uniform> uniforms: Uniforms;
 @group(0) @binding(3) var toneLutTexture: texture_2d<f32>;
 @group(0) @binding(4) var toneLutSampler: sampler;
-@group(0) @binding(5) var pyramidL1: texture_2d<f32>;
-@group(0) @binding(6) var pyramidL2: texture_2d<f32>;
-@group(0) @binding(7) var pyramidSampler: sampler;
 ${vertexShader}
 ${commonFunctions}
 
 ${videoQualityFunctions}
 ${makeLocalBaseFn('videoTexture', 'videoSampler')}
-${pyramidExtraFn}
 ${videoFragment}`;
 
 const imageShaderCode = `
