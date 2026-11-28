@@ -4949,6 +4949,7 @@ test('回归：高级设置保存条吸顶，裁切框输入立即置脏', () =>
   const barStart = css.indexOf('.advanced-save-bar {');
   const barBlock = css.slice(barStart, css.indexOf('}', barStart));
   assert.match(barBlock, /position:\s*sticky/, '保存条必须吸顶');
+  assert.match(barBlock, /top:\s*var\(--sp-2\)/, '吸顶时与视口顶部留一点空隙');
   assert.match(barBlock, /z-index:\s*\d+/);
   assert.match(barBlock, /background:\s*var\(--bg-elevated\)/, '吸顶背景必须不透明');
 });
