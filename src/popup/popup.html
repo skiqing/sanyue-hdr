@@ -294,6 +294,14 @@
           </div>
           <p class="setting-desc">把画面拆成低频亮度（base）和高频细节（detail）：base 走完整色调映射压动态范围，detail 在末端压缩之后叠加，因此压高光不会连局部对比一起压平。每像素 9 次双边采样，仅 BT.2446a + LUT 路径生效；base 与单层一致，开关本身不改变整体亮度。HDR 源接管（PQ / HLG）时整段跳过</p>
         </div>
+        <div class="setting-item" id="dual-layer-count-item">
+          <div class="setting-header">
+            <label for="dual-layer-count">合成层数</label>
+            <span class="setting-value" id="dual-layer-count-value">2</span>
+          </div>
+          <input type="range" id="dual-layer-count" value="2" data-range="dualLayers">
+          <p class="setting-desc">1 = 单层；2 = 现有 base/detail；3/4 增加中频与低频带通层，只增强局部层次、不改变整体亮度。每多一层多 9 次双边采样；旧分区模式固定 2 层</p>
+        </div>
         <div class="setting-item" id="dual-radius-item">
           <div class="setting-header">
             <label for="dual-radius">局部半径</label>

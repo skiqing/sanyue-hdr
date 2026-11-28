@@ -100,7 +100,7 @@
     canvasMode: 'auto',
     capturePath: 'auto',
     outputGain: 1.05,
-    dualLayer: { enabled: true, mode: 'local', radius: 12, detail: 1.10, split: 0.5, soft: 0.15 },
+    dualLayer: { enabled: true, layers: 2, mode: 'local', radius: 12, detail: 1.10, split: 0.5, soft: 0.15 },
     deband: { enabled: true, threshold: 0.012 },
     sharpen: { enabled: false, strength: 0.5 },
   };
@@ -134,7 +134,8 @@
     maxBoost: { min: 1.0, max: 3.0, step: 0.01 },
     shadowThreshold: { min: 0.05, max: 0.30, step: 0.01, displayScale: 100 },
     shadowCrush: { min: 0.0, max: 1.0, step: 0.01 },
-    // 双层
+    // 分层合成：1 = 单层（关闭），2 = 现有 base/detail，3~4 = 多尺度级联
+    dualLayers: { min: 1, max: 4, step: 1 },
     dualRadius: { min: 4, max: 32, step: 1 },
     dualDetail: { min: 0.4, max: 2.0, step: 0.05 },
     dualSplit: { min: 0.1, max: 0.9, step: 0.01 },
@@ -519,7 +520,7 @@
     presetByMode: { power: 'standard', bt2446a: 'highDynamic' },
     powerCurve: { ...POWER_PRESETS.standard.settings },
     bt2446a: { ...HD },
-    dualLayer: { enabled: false, mode: 'local', radius: 12, detail: 1.0, split: 0.5, soft: 0.15 },
+    dualLayer: { enabled: false, layers: 1, mode: 'local', radius: 12, detail: 1.0, split: 0.5, soft: 0.15 },
     deband: { enabled: true, threshold: 0.012 },
     sharpen: { enabled: false, strength: 0.5 },
     // 系统 SDR 亮度同步记录：null 表示从未同步（旧配置 / 新装默认）
@@ -773,7 +774,15 @@
         delete merged.bt2446a.midToneLift;
       }
       if (raw.dualLayer && typeof raw.dualLayer === 'object') {
-        if (typeof raw.dualLayer.enabled === 'boolean') merged.dualLayer.enabled = raw.dualLayer.enabled;
+        // 老配置只有 enabled（开 = 2 层、关 = 1 层）；新配置以 layers 为准。
+        if (raw.dualLayer.layers !== undefined) {
+          merged.dualLayer.layers = Math.round(clampField('dualLayers', raw.dualLayer.layers, merged.dualLayer.layers));
+        } else if (typeof raw.dualLayer.enabled === 'boolean') {
+          merged.dualLayer.layers = raw.dualLayer.enabled ? 2 : 1;
+        }
+        if (typeof raw.dualLayer.enabled === 'boolean' && !raw.dualLayer.enabled) {
+          merged.dualLayer.layers = 1;
+        }
         if (raw.dualLayer.mode === 'zone' || raw.dualLayer.mode === 'local') {
           merged.dualLayer.mode = raw.dualLayer.mode;
         }
@@ -790,6 +799,11 @@
           merged.dualLayer.soft = clampField('dualSoft', raw.dualLayer.soft, merged.dualLayer.soft);
         }
       }
+      // zone（旧分区混合）只有暗/亮两层；多尺度级联只在 local 模式下有意义。
+      if (merged.dualLayer.mode === 'zone' && merged.dualLayer.layers > 2) {
+        merged.dualLayer.layers = 2;
+      }
+      merged.dualLayer.enabled = merged.dualLayer.layers > 1;
       if (raw.deband && typeof raw.deband === 'object') {
         if (typeof raw.deband.enabled === 'boolean') merged.deband.enabled = raw.deband.enabled;
         if (raw.deband.threshold !== undefined) {

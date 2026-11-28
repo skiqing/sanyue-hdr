@@ -375,8 +375,16 @@ function computeUniformData(
 
   // 末端整体强度
   out[U.outputGain] = clampUnit('outputGain', extra?.outputGain ?? settings.outputGain ?? 1.0, 1.0);
-  // 保留占位：uniform 布局偏移不变，避免下游索引整体移动
-  out[U._pad9] = 0.0;
+  // 1.3.1：复用原占位槽（索引不变，不移动下游 uniform）。
+  // 1 = 单层；2 = base/detail；3~4 = 多尺度级联。关闭时即使配置里存着 2 也按 1 渲染。
+  const layerSetting = settings.dualLayer || {};
+  // 未归一化的旧配置可能只有 enabled：开 → 2 层、关 → 1 层，与 1.2.66 行为一致。
+  const rawLayers = layerSetting.layers === undefined
+    ? (layerSetting.enabled ? 2 : 1)
+    : (Number(layerSetting.layers) || 1);
+  const layers = layerSetting.enabled === false ? 1
+    : Math.max(1, Math.min(4, Math.round(rawLayers)));
+  out[U.dualLayerCount] = layers;
   // 画布编码：1 = 输出线性值（Chrome 把 extended 画布按 scRGB 线性解释时用）
   out[U.outputLinear] = extra?.outputLinear ? 1.0 : 0.0;
   // 高光软上限（相对 SDR 白），只压高光、不动中间调。
@@ -389,7 +397,7 @@ function computeUniformData(
   );
   // V1.2.3 双层合成：40=开关 41=分界亮度 42=过渡宽度
   const dual = settings.dualLayer || {};
-  out[U.dualLayerEnabled] = dual.enabled ? 1.0 : 0.0;
+  out[U.dualLayerEnabled] = layers > 1 ? 1.0 : 0.0;
   out[U.dualLayerSplit] = clampUnit('dualSplit', dual.split ?? 0.5, 0.5);
   out[U.dualLayerSoft] = clampUnit('dualSoft', dual.soft ?? 0.15, 0.15);
   // V1.2.5 真双层：43=算法(1=base/detail 局部) 44=邻域半径(显示像素) 45=细节增益

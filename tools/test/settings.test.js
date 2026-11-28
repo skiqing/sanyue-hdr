@@ -323,7 +323,7 @@ test('P1-1：三份 shader 共用 applyOutputStage，图片不再单独叠 detai
   const img = content.match(/const imageShaderCode = `([\s\S]*?)`;/)[1];
   assert.ok(img.includes('applyOutputStage('));
   assert.ok(!img.includes('applyDetailLayer('));
-  assert.ok(img.includes('applyOutputStage(color, imgBase, imgOrigLuma)'));
+  assert.ok(img.includes('applyOutputStage(color, imgBase, imgOrigLuma, imgCascade)'));
 
   const ir0 = content.indexOf('class ImageRenderer {');
   const ir1 = content.indexOf('class ImageManager {', ir0);
@@ -406,7 +406,7 @@ test('P1-2：computeLocalBase 只在双层分支内，视频侧是融合失败�
   // 图片 shader 没有 deband，仍直接在双层分支里算 9-tap
   assert.ok(/if \(uniforms\.dualLayerEnabled > 0\.5 && uniforms\.dualLayerMode > 0\.5\) \{[\s\S]{0,160}?computeLocalBase\(/.test(content));
   // P0-2：视频侧优先复用 deband 的 r12 环，只有不能融合时才补 9-tap
-  assert.match(content, /if \(canFuse\) \{\s*\n\s*dualBase = baseFromRing12\([^)]*\);\s*\n\s*\} else \{\s*\n\s*dualBase = computeLocalBase\(uv\);/);
+  assert.match(content, /if \(canFuse\) \{\s*\n\s*dualBase = baseFromRing12\([^)]*\);\s*\n\s*\} else \{\s*\n\s*dualBase = computeLocalBase\(uv, 1\.0\);/);
   assert.ok(!content.includes('let dualBase = computeLocalBase('));
   assert.ok(!content.includes('let imgBase = computeLocalBase('));
 });
@@ -1471,7 +1471,7 @@ test('P2-5：滑杆范围只来自 RANGES，HTML 不再硬编码 min/max', () =>
   assert.ok(S.RANGES && typeof S.clampField === 'function');
   assert.ok(!/(^|\s)(min|max|step)=/.test(popupHtml), 'popup.html 不得再写死 min/max/step');
   const keys = [...popupHtml.matchAll(/data-range="([^"]+)"/g)].map((m) => m[1]);
-  assert.equal(keys.length, 21, '21 个数值控件都应带 data-range（含推荐弹层两个输入）');
+  assert.equal(keys.length, 22, '22 个数值控件都应带 data-range（含新增的分层层数与推荐弹层两个输入）');
   for (const key of keys) assert.ok(S.RANGES[key], 'RANGES 缺少 ' + key);
   assert.ok(popup.includes('function applyRanges()'));
   // 必须在 render() 读 min/max 之前注入
@@ -2416,7 +2416,7 @@ test('P0-2：deband/双边 base 复用仅在半径 12 且两条链都开启时�
   assert.match(content, /hasRing12 > 0\.5 && abs\(uniforms\.dualLayerRadius - 12\.0\) < 0\.01/);
   assert.match(content, /baseFromRing12\(ring12Samples, rawColor\)/);
   // 早退分支不带 r12 样本，必须保留原来的 9-tap 回退
-  assert.match(content, /else \{\s*\n\s*dualBase = computeLocalBase\(uv\);/);
+  assert.match(content, /else \{\s*\n\s*dualBase = computeLocalBase\(uv, 1\.0\);/);
 });
 
 test('回归：HDR 开关等即时路径在未标脏时也必须真正写盘', async () => {
@@ -4876,4 +4876,44 @@ test('缺陷审查修复：枚举白名单、诊断不谎报实测、按需启�
   assert.match(renderers, /_maybeProbePad\(srcW, srcH\);\s*\n\s*const pad = this\._externalPad\(\);/);
   assert.match(renderers, /try \{ buffer\.unmap\(\); \} catch \{\}/);
   assert.match(renderers, /this\._rvfcBaseline = -1;/);
+});
+
+test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射', () => {
+  assert.equal(S.DEFAULT_SETTINGS.dualLayer.layers, 1, '新装默认单层');
+  assert.equal(S.GLOBAL_RECOMMENDED.dualLayer.layers, 2, '应用推荐仍是原来的 2 层');
+  const normalized = (o) => S.normalizeSettings(o).dualLayer;
+  assert.equal(normalized({ dualLayer: { enabled: true } }).layers, 2, '旧配置开 → 2 层');
+  assert.equal(normalized({ dualLayer: { enabled: false } }).layers, 1, '旧配置关 → 1 层');
+  assert.equal(normalized({ dualLayer: { enabled: false, layers: 4 } }).layers, 1, '关闭时恒为 1 层');
+  assert.equal(normalized({ dualLayer: { enabled: true, layers: 99 } }).layers, 4, '上限 4 层');
+  assert.equal(normalized({ dualLayer: { enabled: true, mode: 'zone', layers: 4 } }).layers, 2,
+    'zone 旧分区模式只有两层');
+
+  const R = loadRenderRuntime();
+  const out = new Float32Array(R.UNIFORM_FLOATS);
+  for (const [cfg, expected] of [[{ enabled: true, layers: 3 }, 3], [{ enabled: false, layers: 4 }, 1]]) {
+    out.fill(0);
+    const settings = S.normalizeSettings({ dualLayer: cfg });
+    R.computeUniformData(settings, 1920, 1080, 1 / 1920, 1 / 1080, 0, null, out, {
+      outputIsHDR: false, hdrMode: 0,
+    });
+    assert.equal(out[R.U.dualLayerCount], expected, '层数必须写进复用原占位槽的 uniform');
+  }
+  out.fill(0);
+  // 未经 normalizeSettings 的旧配置（直接读 storage 的路径）也必须保持旧行为
+  const legacy = S.normalizeSettings({});
+  delete legacy.dualLayer.layers;
+  legacy.dualLayer.enabled = true;
+  R.computeUniformData(legacy, 1920, 1080, 1 / 1920, 1 / 1080, 0, null, out, {
+    outputIsHDR: false, hdrMode: 0,
+  });
+  assert.equal(out[R.U.dualLayerCount], 2);
+  assert.equal(out[R.U.dualLayerEnabled], 1);
+
+  const shader = read('src/content/shaders.js');
+  assert.match(shader, /fn cascadeExtraDetail\(/);
+  assert.match(shader, /cascadeExtraDetail\(uv, dualBase, uniforms\.dualLayerCount\)/);
+  assert.match(shader, /applyOutputStage\(color, imgBase, imgOrigLuma, imgCascade\)/);
+  const html = read('src/popup/popup.html');
+  assert.equal((html.match(/id="dual-layer-count"/g) || []).length, 1);
 });

@@ -2,7 +2,7 @@
 // HDR Vision — shaders.js（从 content-script.js 拆出，Phase 3 / P3-4）
 
 const UNIFORM_FIELDS = [
-  'exposureMultiplier', 'saturation', 'peakBrightness', 'skipSaturation', 'brightnessThreshold', 'maxBoost', 'shadowThreshold', 'shadowCrush', 'skipBoost', 'skipShadow', 'useBT2446a', 'bt2446aBoost', 'pHDR', 'logPHDR', 'midToneLift', 'debandThreshold', 'debandEnabled', 'useLUT', '_pad3', 'frameSeed', 'canvasWidth', 'canvasHeight', 'texelWidth', 'texelHeight', 'uvScaleX', 'uvScaleY', 'uvOffsetX', 'uvOffsetY', 'sharpenEnabled', 'sharpenStrength', 'outputIsHDR', 'inputTransfer', 'inputBT2020', 'refWhiteNits', 'displayPeakNits', 'hdrSourceMode', 'outputGain', '_pad9', 'outputLinear', 'highlightCeiling', 'dualLayerEnabled', 'dualLayerSplit', 'dualLayerSoft', 'dualLayerMode', 'dualLayerRadius', 'dualLayerDetail',
+  'exposureMultiplier', 'saturation', 'peakBrightness', 'skipSaturation', 'brightnessThreshold', 'maxBoost', 'shadowThreshold', 'shadowCrush', 'skipBoost', 'skipShadow', 'useBT2446a', 'bt2446aBoost', 'pHDR', 'logPHDR', 'midToneLift', 'debandThreshold', 'debandEnabled', 'useLUT', '_pad3', 'frameSeed', 'canvasWidth', 'canvasHeight', 'texelWidth', 'texelHeight', 'uvScaleX', 'uvScaleY', 'uvOffsetX', 'uvOffsetY', 'sharpenEnabled', 'sharpenStrength', 'outputIsHDR', 'inputTransfer', 'inputBT2020', 'refWhiteNits', 'displayPeakNits', 'hdrSourceMode', 'outputGain', 'dualLayerCount', 'outputLinear', 'highlightCeiling', 'dualLayerEnabled', 'dualLayerSplit', 'dualLayerSoft', 'dualLayerMode', 'dualLayerRadius', 'dualLayerDetail',
   // ★ 1.2.51：源纹理 texel（1/源宽、1/源高）。原来这两个是 _padA/_padB 占位。
   //   画布收敛到显示尺寸后，shader 需要知道「一个画布像素跨了几个源像素」才能
   //   正确地多点降采样；deband 的环形半径也改用它，才不随 renderScale 漂移。
@@ -191,7 +191,7 @@ return color * (mapped / luma);
 //   0.94~1.0 的层次只剩约 1.3%，观感就是「只有暗部有细节」。
 //   现在不预压 base：base 与单层完全一致，只在叠加正向 detail 时
 //   按剩余 headroom 平滑饱和（room*d/(d+room)），负向 detail 不衰减。
-fn applyDetailLayer(color: vec3<f32>, base: f32, origLuma: f32) -> vec3<f32> {
+fn applyDetailLayer(color: vec3<f32>, base: f32, origLuma: f32, extraDetail: f32) -> vec3<f32> {
 let l = luminance(color);
 if (l < 1e-5) { return color; }
 let bc = clamp(base, 0.0, 1.0);
@@ -205,8 +205,9 @@ let slope = (toneAt(b1) - toneAt(b0)) / max(b1 - b0, 1e-4);
 // 压缩区不许把 detail 一起压平 → 下限锁 1；非压缩区跟着 LUT 一起拉伸
 let gain = max(slope, 1.0) * uniforms.dualLayerDetail;
 
-// detail 软限幅：强边缘 |d| 大，线性放大必出光晕；tanh 把过冲收敛
-let d = origLuma - bc;
+// detail 软限幅：强边缘 |d| 大，线性放大必出光晕；tanh 把过冲收敛。
+// extraDetail 是 3/4 层时的中频/低频带通残差；2 层时为 0，输出与旧版逐位一致。
+let d = origLuma - bc + extraDetail;
 let dSoft = 0.12 * tanh(d / 0.12);
 
 let cap = select(1.0, uniforms.highlightCeiling, uniforms.outputIsHDR > 0.5);
@@ -403,7 +404,7 @@ return cIn * (mappedL / l);
 //   顺序固定：8bit 软膝 / HDR 高光上限 → 真双层 detail → 线性编码 → 整体增益。
 //   在此之前图片着色器漏掉了这整段，导致「整体强度」「高光上限」「线性编码」
 //   对图片无效，且 8bit 下高光被硬裁剪。
-fn applyOutputStage(colorIn: vec3<f32>, base: f32, origLuma: f32) -> vec3<f32> {
+fn applyOutputStage(colorIn: vec3<f32>, base: f32, origLuma: f32, extraDetail: f32) -> vec3<f32> {
 var color = colorIn;
 if (uniforms.outputIsHDR < 0.5) {
   color = compressSDRHeadroom(color);
@@ -411,7 +412,7 @@ if (uniforms.outputIsHDR < 0.5) {
   color = softCeiling(color, uniforms.highlightCeiling);
 }
 if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
-  color = applyDetailLayer(color, base, origLuma);
+  color = applyDetailLayer(color, base, origLuma, extraDetail);
 }
 if (uniforms.outputLinear > 0.5) {
   color = srgbDecodeVec(color);
@@ -817,9 +818,10 @@ return sharpened * lumaScale;
 //   纹理绑定名三份 shader 各不相同，故用工厂函数生成。
 const makeLocalBaseFn = (tex, samp) => `
 // ★ 真双层：base = 双边滤波后的低频亮度（结果已乘 exposure，与管线同域）
-fn computeLocalBase(uv: vec2<f32>) -> f32 {
+fn computeLocalBase(uv: vec2<f32>, radiusScale: f32) -> f32 {
 let e = uniforms.exposureMultiplier;
-let r = max(uniforms.dualLayerRadius, 1.0);
+// radiusScale=1 → 2 层（与旧版逐位一致）；2/4 → 3/4 层的中频/低频尺度。
+let r = max(uniforms.dualLayerRadius, 1.0) * radiusScale;
 // ★ 1.2.51：半径按源像素算（原来是画布像素，画布收敛后会变成更大的源范围）
 let t = vec2<f32>(uniforms.sourceTexelWidth * r, uniforms.sourceTexelHeight * r);
 
@@ -877,6 +879,22 @@ acc += L6 * w6; wsum += w6;
 acc += L7 * w7; wsum += w7;
 return acc / wsum;
 }
+
+// ★ 1.3.1：N 层合成。fineBase 是已算好的尺度 1 低频；新增层用更粗尺度的
+// 带通残差叠加，toneAt 仍按 fineBase 查表 —— 改层数不改变整体亮度。
+// 增量增益按 1/2、1/4 递减，避免多尺度把同一条边缘叠成光晕。
+fn cascadeExtraDetail(uv: vec2<f32>, fineBase: f32, layers: f32) -> f32 {
+var extra = 0.0;
+if (layers > 2.5) {
+  let mid = computeLocalBase(uv, 2.0);
+  extra += (fineBase - mid) * 0.5;
+  if (layers > 3.5) {
+    let coarse = computeLocalBase(uv, 4.0);
+    extra += (mid - coarse) * 0.25;
+  }
+}
+return extra;
+}
 `;
 
 // ★ 视频着色器：新增色度 deband + CAS 锐化
@@ -924,6 +942,7 @@ if (uniforms.sharpenEnabled > 0.5) {
 // 默认配置（双层关闭）每像素白付这 9 次，占默认路径 43 次采样的 21%。
 // 条件是 uniform，整个 draw 的控制流一致，可安全放入分支。
 var dualBase = 0.0;
+var cascadeDetail = 0.0;
 var origLuma = 0.0;
 if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   // P0-2：只有半径恰好 12 时 deband 的 r12 环才与原 9-tap 采样坐标一致；
@@ -933,14 +952,15 @@ if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   if (canFuse) {
     dualBase = baseFromRing12(ring12Samples, rawColor);
   } else {
-    dualBase = computeLocalBase(uv);
+    dualBase = computeLocalBase(uv, 1.0);
   }
+  cascadeDetail = cascadeExtraDetail(uv, dualBase, uniforms.dualLayerCount);
   origLuma = luminance(color * uniforms.exposureMultiplier);
 }
 color = applyColorPipeline(color, position.xy, dualBase);
 
 // ★ P1-1：与图片共用同一末端阶段（软膝/高光上限/detail/线性编码/整体增益）
-color = applyOutputStage(color, dualBase, origLuma);
+color = applyOutputStage(color, dualBase, origLuma, cascadeDetail);
 return vec4<f32>(color, 1.0);
 }
 
@@ -1001,14 +1021,16 @@ if (sampleUV.x < 0.0 || sampleUV.x > 1.0 || sampleUV.y < 0.0 || sampleUV.y > 1.0
 }
 // P1-2：图片同样只在真双层开启时做 9-tap base
 var imgBase = 0.0;
+var imgCascade = 0.0;
 var imgOrigLuma = 0.0;
 if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
-  imgBase = computeLocalBase(sampleUV);
+  imgBase = computeLocalBase(sampleUV, 1.0);
+  imgCascade = cascadeExtraDetail(sampleUV, imgBase, uniforms.dualLayerCount);
   imgOrigLuma = luminance(sampled.rgb * uniforms.exposureMultiplier);
 }
 var color = applyColorPipeline(sampled.rgb, position.xy, imgBase);
 // P1-1：与视频共用同一末端（8bit 软膝 / HDR 高光上限 / detail / 线性编码 / 整体增益）
-color = applyOutputStage(color, imgBase, imgOrigLuma);
+color = applyOutputStage(color, imgBase, imgOrigLuma, imgCascade);
 let a = sampled.a;
 return vec4<f32>(color * a, a);
 }
