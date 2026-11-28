@@ -563,6 +563,14 @@
       "description": "Diagnostics (1.2.56)",
       "message": "· at limit"
    },
+   "diagPaceDrop": {
+      "description": "Diagnostics (1.2.57)",
+      "message": "· browser drops {n}/s"
+   },
+   "diagPaceDecode": {
+      "description": "Diagnostics (1.2.57)",
+      "message": "· decoded {n}/s"
+   },
    "diagSkip": {
       "description": "Diagnostics (1.2.55)",
       "message": "Skip reasons"

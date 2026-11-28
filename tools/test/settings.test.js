@@ -4357,3 +4357,68 @@ test('1.2.56 契约：诊断报出 playbackRate/srcFps/renderMs，弹窗先报�
   assert.equal((renderers.match(/_recordRenderCost\(performance\.now\(\) - t0\)/g) || []).length, 2,
     'rVFC 与 rAF 两条循环都必须计时');
 });
+
+// ---------- 1.2.57：浏览器丢的帧不会进回调，只能问浏览器 ----------
+
+test('1.2.57 行为：丢帧率按 getVideoPlaybackQuality 累计值求差，换源归零只重设基线', () => {
+  const R = loadRenderRuntime();
+  const fake = makePaceStub(R);
+  Object.assign(fake, {
+    _pqPrev: null, _dropFps: 0, _decodedFps: 0, _droppedTotal: 0, _decodedTotal: 0,
+  });
+  const sync = R.VideoRenderer.prototype._syncPlaybackQuality;
+
+  let q = { totalVideoFrames: 1000, droppedVideoFrames: 100 };
+  fake.video = { getVideoPlaybackQuality: () => q };
+
+  sync.call(fake, 1000);
+  assert.equal(fake._dropFps, 0, '第一次采样只记基线，不能拿历史累计值当速率');
+
+  q = { totalVideoFrames: 1060, droppedVideoFrames: 115 };
+  sync.call(fake, 1000);
+  assert.equal(fake._decodedFps, 60, '1s 内解码 60 帧');
+  assert.equal(fake._dropFps, 15, '1s 内丢 15 帧');
+  assert.equal(fake._droppedTotal, 115);
+
+  // 换源 / 重建解码器会把计数清零
+  q = { totalVideoFrames: 3, droppedVideoFrames: 0 };
+  sync.call(fake, 1000);
+  assert.equal(fake._dropFps, 15, '归零时保留旧读数，不能用负数覆盖');
+  assert.equal(fake._decodedFps, 60);
+
+  // 从新基线继续
+  q = { totalVideoFrames: 63, droppedVideoFrames: 10 };
+  sync.call(fake, 1000);
+  assert.equal(fake._decodedFps, 60);
+  assert.equal(fake._dropFps, 10);
+
+  // 不支持该 API 的环境不能抛
+  fake.video = {};
+  sync.call(fake, 1000);
+  assert.equal(fake._dropFps, 10, '无 API 时保持原值，不影响渲染');
+});
+
+test('1.2.57 契约：诊断报出 dropFps/decodedFps，弹窗区分「浏览器丢」与「解码不足」', () => {
+  const renderers = read('src/content/renderers.js');
+  const d0 = renderers.indexOf('  readDiagnostics() {');
+  const d1 = renderers.indexOf('  destroy() {', d0);
+  const diagBlock = renderers.slice(d0, d1);
+  for (const field of ['dropFps', 'decodedFps', 'droppedFrames', 'decodedFrames']) {
+    assert.ok(new RegExp('\\b' + field + '\\b').test(diagBlock), '诊断字段缺失: ' + field);
+  }
+  assert.match(renderers, /this\._syncPlaybackQuality\(dt\);/,
+    '必须真的在 1s 窗口里采样，否则字段永远是 0');
+
+  const popup = read('src/popup/popup.js');
+  assert.match(popup, /diagPaceDrop/);
+  assert.match(popup, /diagPaceDecode/);
+  // 丢帧必须排在跳帧原因之前输出：先解释「谁丢的」，再解释「我们跳了多少」
+  assert.ok(popup.indexOf('diagPaceDrop') < popup.indexOf("add('diagSkip'"));
+
+  const zh = JSON.parse(read('_locales/zh_CN/messages.json'));
+  const en = JSON.parse(read('_locales/en/messages.json'));
+  assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
+  for (const k of ['diagPaceDrop', 'diagPaceDecode']) {
+    assert.ok(zh[k] && en[k], '语言包缺少 ' + k);
+  }
+});

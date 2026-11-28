@@ -563,6 +563,14 @@
       "description": "Diagnostics (1.2.56)",
       "message": "· 到顶"
    },
+   "diagPaceDrop": {
+      "description": "Diagnostics (1.2.57)",
+      "message": "· 浏览器丢 {n} 帧/秒"
+   },
+   "diagPaceDecode": {
+      "description": "Diagnostics (1.2.57)",
+      "message": "· 解码 {n} 帧/秒"
+   },
    "diagSkip": {
       "description": "Diagnostics (1.2.55)",
       "message": "跳帧原因"

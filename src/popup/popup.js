@@ -1751,6 +1751,18 @@
           paceText += diagFill(tr('diagPaceSrcFps', '（源 {src}）'), { src: v.srcFps });
         }
         paceText += ' ' + diagFill(tr('diagPaceDrawn', '· 已画 {drawn}'), { drawn: drawn });
+        // ★ 1.2.57：浏览器侧丢帧。rVFC 只对上了屏的帧回调，被丢的帧不进回调，
+        //   所以「少掉的那部分」必须由浏览器自己的计数器解释，不能算进跳帧原因。
+        if (v.dropFps >= 1) {
+          paceText += ' ' + diagFill(tr('diagPaceDrop', '· 浏览器丢 {n} 帧/秒'),
+            { n: v.dropFps.toFixed(1) });
+        } else if (v.decodedFps > 0 && v.srcFps > 0 && (v.playbackRate || 1) > 1.05 &&
+          v.decodedFps < v.srcFps * (v.playbackRate || 1) * 0.85) {
+          // dropFps 为 0 但解码产出不足：解码器在倍速下自己跳帧（省 CPU），
+          // 这里只报事实，不下「不足」的结论 —— 源可能是变帧率的。
+          paceText += ' ' + diagFill(tr('diagPaceDecode', '· 解码 {n} 帧/秒'),
+            { n: v.decodedFps.toFixed(1) });
+        }
         // presented 只作对照：它可能包含同一帧的重复上屏，和回调数不必相等
         if (v.presentedFrames > 0 && Math.abs(v.presentedFrames - drawn) > 2) {
           paceText += ' ' + diagFill(tr('diagPacePresented', '· 呈现 {n}'), { n: v.presentedFrames });

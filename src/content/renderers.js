@@ -159,6 +159,13 @@ class VideoRenderer {
     this._renderMsSum = 0;
     this._renderMsCount = 0;
     this._renderMsMax = 0;
+    // ★ 1.2.57：浏览器侧丢帧。rVFC 只对「上屏了的帧」回调，被丢的帧不进回调，
+    //   所以缺的那部分只能靠 getVideoPlaybackQuality() 的累计值求差。
+    this._pqPrev = null;            // 上一次采样的 { total, dropped }
+    this._dropFps = 0;              // 每秒丢弃（解码了但没上屏）
+    this._decodedFps = 0;           // 每秒解码产出（低 = 解码器自己跳帧）
+    this._droppedTotal = 0;
+    this._decodedTotal = 0;
     this._srcW = 0;
     this._srcH = 0;
     this._repaintHandle = 0;
@@ -1095,6 +1102,12 @@ class VideoRenderer {
       frameBudgetMs: this._cbFps > 0
         ? Math.round((1000 / this._cbFps) * 10) / 10
         : 0,
+      // ★ 1.2.57：浏览器侧丢帧。dropFps>0 = 解码了没上屏；decodedFps 低于应到
+      //   帧率 = 解码器自己跳帧。两者都解释「为什么回调率不到 源×倍速」。
+      dropFps: Math.round((this._dropFps || 0) * 10) / 10,
+      decodedFps: Math.round((this._decodedFps || 0) * 10) / 10,
+      droppedFrames: this._droppedTotal || 0,
+      decodedFrames: this._decodedTotal || 0,
       paused: !!this.video?.paused,
       failed: !!this.failed,
       destroyed: !!this.destroyed,
@@ -1290,6 +1303,7 @@ class VideoRenderer {
     this._fpsWindowCount++;
     const dt = t - this._fpsWindowStart;
     if (dt >= 1000) {
+      this._syncPlaybackQuality(dt);
       this._cbFps = (this._fpsWindowCount * 1000) / dt;
       this._drawFps = (((this._framesDrawn || 0) - this._winDrawn0) * 1000) / dt;
       // ★ 1.2.56：源帧率按窗口内的最小媒体差值换算，过一个窗口就重采一次 ——
@@ -1350,6 +1364,30 @@ class VideoRenderer {
     this._renderMsSum += ms;
     this._renderMsCount++;
     if (ms > this._renderMsMax) this._renderMsMax = ms;
+  }
+
+  // ★ 1.2.57：浏览器自己丢了多少帧 —— 这个数只有浏览器知道。
+  //   rVFC 只在帧真正上屏时才回调，被丢掉的帧根本不会回调，所以从回调侧
+  //   永远看不见它们：2× 播放 30fps 源应到 60/s，实测 45/s，缺的 15 帧
+  //   只能从 getVideoPlaybackQuality() 里查。两种机制要分开看：
+  //   - decodedFps 低了 → 解码器就没产出（跳帧解码，省 CPU）
+  //   - dropFps 高了   → 产出了但没来得及上屏（合成/GPU 拥堵）
+  _syncPlaybackQuality(dt) {
+    const v = this.video;
+    if (!v || typeof v.getVideoPlaybackQuality !== 'function' || !(dt > 0)) return;
+    let q;
+    try { q = v.getVideoPlaybackQuality(); } catch { return; }
+    if (!q) return;
+    const total = q.totalVideoFrames | 0;
+    const dropped = q.droppedVideoFrames | 0;
+    const prev = this._pqPrev;
+    this._pqPrev = { total, dropped };
+    // 第一次只记基线；换源会重建解码器、计数归零，增量变负时同样只重设基线
+    if (!prev || total < prev.total || dropped < prev.dropped) return;
+    this._dropFps = ((dropped - prev.dropped) * 1000) / dt;
+    this._decodedFps = ((total - prev.total) * 1000) / dt;
+    this._droppedTotal = dropped;
+    this._decodedTotal = total;
   }
 
   // ★ 取帧方式的唯一求解点：设置 + 探测结果 + 手动裁切 + Niji 覆盖。
