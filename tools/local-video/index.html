@@ -55,14 +55,57 @@
     v.style.display = 'block';
     drop.style.display = 'none';
     v.play().catch(function () {});
+    startSampling();
+  }
+
+  // ★ 页面自己的 rVFC 采样，与扩展的采样并行（rVFC 支持多播，互不影响）。
+  //   processingDuration 是「解码器提交 → 可呈现」的媒体管线耗时，和「谁在画」
+  //   无关 —— 所以扩展开着也读到同一个数。它就是判断「延迟是不是扩展造成的」
+  //   的那把尺子：把这里的「管线」和扩展诊断里的「管线」对一下就知道。
+  const native = { start: 0, count: 0, procSum: 0, procCount: 0, fps: 0, proc: 0, frames: 0 };
+  let sampling = false;
+
+  function startSampling() {
+    if (sampling || !('requestVideoFrameCallback' in HTMLVideoElement.prototype)) return;
+    sampling = true;
+    v.requestVideoFrameCallback(nativeSample);
+  }
+
+  function nativeSample(now, md) {
+    if (!v.paused) {
+      if (!native.start) native.start = now;
+      native.count++;
+      native.frames++;
+      if (md && typeof md.processingDuration === 'number' && md.processingDuration >= 0) {
+        native.procSum += md.processingDuration;
+        native.procCount++;
+      }
+      const dt = now - native.start;
+      if (dt >= 1000) {
+        native.fps = native.count * 1000 / dt;
+        native.proc = native.procCount ? native.procSum / native.procCount : 0;
+        native.start = now;
+        native.count = 0;
+        native.procSum = 0;
+        native.procCount = 0;
+        report();
+      }
+    }
+    v.requestVideoFrameCallback(nativeSample);
   }
 
   function report() {
     if (!v.videoWidth) return;
-    meta.innerHTML = '源 <b>' + v.videoWidth + '×' + v.videoHeight + '</b>' +
+    let html = '源 <b>' + v.videoWidth + '×' + v.videoHeight + '</b>' +
       ' · 元素 <b>' + Math.round(v.clientWidth) + '×' + Math.round(v.clientHeight) + '</b>' +
       ' · DPR <b>' + (window.devicePixelRatio || 1) + '</b>' +
       ' · 时长 <b>' + (isFinite(v.duration) ? v.duration.toFixed(1) + 's' : '?') + '</b>';
+    if (native.fps > 0) {
+      html += '<br>原生 <b>' + native.fps.toFixed(1) + ' fps</b>' +
+        ' · 管线 <b>' + native.proc.toFixed(1) + 'ms</b>' +
+        ' · 呈现 <b>' + native.frames + ' 帧</b>';
+    }
+    meta.innerHTML = html;
   }
   v.addEventListener('loadedmetadata', report);
   v.addEventListener('resize', report);

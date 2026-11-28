@@ -4575,3 +4575,23 @@ test('1.2.59 契约：取帧路径行必须报出 uploadMB，诊断字段不能�
   assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
   assert.ok(zh.diagPathUpload && en.diagPathUpload);
 });
+
+// ---------- 1.2.60：管线是谁的，要能自证 ----------
+
+test('1.2.60 契约：管线标注「媒体侧」，测试台自带同源对照读数', () => {
+  const zh = JSON.parse(read('_locales/zh_CN/messages.json'));
+  const en = JSON.parse(read('_locales/en/messages.json'));
+  assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
+  // 用户已经两次把管线延迟当成扩展开销，文案必须自己说明归属
+  assert.match(zh.diagPaceProc.message, /媒体侧/);
+  assert.match(en.diagPaceProc.message, /media/);
+
+  // 测试台的 rVFC 与扩展并行（多播），读的是同一个 processingDuration，
+  // 扩展开着关掉都能测 —— 这是唯一能把「固有延迟」和「我们造成的延迟」分开的办法
+  const page = read('tools/local-video/index.html');
+  assert.match(page, /function nativeSample/);
+  assert.match(page, /processingDuration/);
+  assert.match(page, /startSampling/);
+  assert.match(page, /原生/);
+  assert.match(page, /管线/);
+});
