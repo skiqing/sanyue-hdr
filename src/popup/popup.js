@@ -43,6 +43,7 @@
     diagPath: document.getElementById('diag-path'),
     diagSize: document.getElementById('diag-size'),
     diagPace: document.getElementById('diag-pace'),
+    diagSkip: document.getElementById('diag-skip'),
     diagPadded: document.getElementById('diag-padded'),
     diagGreen: document.getElementById('diag-green'),
     diagHdr: document.getElementById('diag-hdr'),
@@ -1727,17 +1728,25 @@
     let paceText = '';
     if (v) {
       const drawn = v.framesDrawn || 0;
-      const fps = v.drawFps || 0;
+      // ★ 1.2.55：回调率（机会）与实画率（结果）分开报。
+      //   只报一个 fps 时，看不出「源只给 15 帧」和「给了 30 帧我们只画了 15 帧」。
+      const cbFps = v.cbFps || v.drawFps || 0;
+      const drawFps = v.cbFps ? (v.drawFps || 0) : 0;
       if (v.paused) {
         paceText = diagFill(tr('diagPacePaused', '暂停 · 已画 {drawn} 帧'), { drawn: drawn });
-      } else if (!drawn) {
+      } else if (!drawn && !cbFps) {
         paceText = tr('diagPaceIdle', '未出帧');
-      } else if (v.presentedFrames > 0) {
-        paceText = diagFill(tr('diagPaceValue', '{fps} fps · 已画 {drawn} · 呈现 {presented}'),
-          { fps: fps, drawn: drawn, presented: v.presentedFrames });
+      } else {
+        paceText = Math.abs(cbFps - drawFps) < 0.6
+          ? diagFill(tr('diagPaceRate', '{fps} fps'), { fps: cbFps.toFixed(1) })
+          : diagFill(tr('diagPaceRates', '回调 {cb} · 实画 {draw}'),
+            { cb: cbFps.toFixed(1), draw: drawFps.toFixed(1) });
+        paceText += ' ' + diagFill(tr('diagPaceDrawn', '· 已画 {drawn}'), { drawn: drawn });
+        // presented 只作对照：它可能包含同一帧的重复上屏，和回调数不必相等
+        if (v.presentedFrames > 0 && Math.abs(v.presentedFrames - drawn) > 2) {
+          paceText += ' ' + diagFill(tr('diagPacePresented', '· 呈现 {n}'), { n: v.presentedFrames });
+        }
         // ★ 1.2.54：先看「还在不在掉队」，再看累计漏画多少。
-        //   绝对差里含启动阶段（readyState / canvas 未就位）漏画的固定偏移，它不增长，
-        //   直接当告警会把「开机漏了 4 帧」误报成「正在丢帧」。
         const drift = v.paceDrift || 0;
         const gap = Math.max(0, v.paceGap || 0);
         if (drift >= 0.5) {
@@ -1746,15 +1755,29 @@
         } else if (gap > 2) {
           paceText += ' ' + diagFill(tr('diagPaceGap', '· 漏画 {n} 帧（已跟上）'), { n: gap });
         }
-      } else {
-        paceText = diagFill(tr('diagPaceNoMeta', '{fps} fps · 已画 {drawn}（无时序数据）'),
-          { fps: fps, drawn: drawn });
       }
       if (!v.paused && v.procMs > 0) {
         paceText += ' ' + diagFill(tr('diagPaceProc', '· 管线 {ms}ms'), { ms: v.procMs });
       }
     }
     add('diagPace', tr('diagPace', '帧时序'), paceText);
+
+    // ④ 跳帧原因（1.2.55）：全零说明每个回调都画出来了，问题在别处。
+    let skipText = '';
+    if (v) {
+      const sk = v.skips || {};
+      const other = (sk.nodev || 0) + (sk.nosize || 0) + (sk.source || 0) + (sk.dead || 0);
+      const parts = [];
+      if (sk.notready) parts.push(diagFill(tr('diagSkipNotReady', '未就绪 {n}'), { n: sk.notready }));
+      if (sk.backoff) parts.push(diagFill(tr('diagSkipBackoff', '退避 {n}'), { n: sk.backoff }));
+      if (sk.error) parts.push(diagFill(tr('diagSkipError', '出错 {n}'), { n: sk.error }));
+      if (other) parts.push(diagFill(tr('diagSkipOther', '其他 {n}'), { n: other }));
+      skipText = parts.length ? parts.join(' · ') : tr('diagSkipNone', '无（每个回调都画了）');
+      if (v.backoffInSec > 0) {
+        skipText += ' ' + diagFill(tr('diagSkipBackoffCountdown', '· {sec}s 后恢复'), { sec: v.backoffInSec });
+      }
+    }
+    add('diagSkip', tr('diagSkip', '跳帧原因'), skipText);
 
     // ③ 解码补齐
     let paddedText = '';

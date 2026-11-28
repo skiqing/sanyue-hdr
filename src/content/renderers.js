@@ -124,9 +124,16 @@ class VideoRenderer {
     this._framesDrawn = 0;
     this._procSum = 0;              // processingDuration 累加（秒）
     this._procCount = 0;
-    this._drawFps = 0;
+    this._drawFps = 0;              // 每秒「真的画出来」的帧数
+    this._cbFps = 0;                // 每秒收到的帧回调数（= 源给我们多少机会）
+    this._cbTotal = 0;
     this._fpsWindowStart = 0;
     this._fpsWindowCount = 0;
+    // ★ 1.2.55：_renderFrame() 有七条提前返回路径，全都不留痕迹 —— 于是
+    //   「少画了 195 帧」只能靠猜。逐条计数，跳帧原因才可归因。
+    this._skips = { dead: 0, backoff: 0, nodev: 0, nosize: 0, notready: 0, source: 0, error: 0 };
+    this._winDrawn0 = 0;
+    this._winPresented0 = 0;
     // ★ 1.2.54：落后速率。绝对差（presented - drawn）里含启动阶段漏画的固定
     //   偏移（readyState / canvas 未就位时会跳过几帧），它不增长；真正该报警的
     //   是「每秒少画多少帧」。所以另开一个 2s 窗口量速率差，并要求连续两个
@@ -134,6 +141,7 @@ class VideoRenderer {
     this._paceWindowStart = 0;
     this._pacePresented0 = 0;
     this._paceDrawn0 = 0;
+    this._paceCb0 = 0;
     this._paceDrift = 0;            // 帧/秒，>0 = 我们在掉队
     this._paceLast = null;          // 上一个窗口的瞬时值（用于「连续才算」）
     this._srcW = 0;
@@ -857,6 +865,9 @@ class VideoRenderer {
   _renderWithAnimationFrame() {
     const callback = (now) => {
       if (!this.isRendering || this.destroyed) return;
+      // ★ 1.2.55：必须与 rVFC 同序（先记账再画），否则采样口径差 1 帧，
+      //   速率差会恒定偏 0.5 帧/秒，正好压在告警阈值上。
+      this._noteFrameMetadata(null, now);
       if (!this._isFramePending) {
         this._isFramePending = true;
         try {
@@ -865,7 +876,6 @@ class VideoRenderer {
           this._isFramePending = false;
         }
       }
-      this._noteFrameMetadata(null, now);   // 只更新帧率窗口（无 metadata 可用）
       this.animationFrameId = requestAnimationFrame(callback);
     };
     this.animationFrameId = requestAnimationFrame(callback);
@@ -1036,11 +1046,18 @@ class VideoRenderer {
       //   只看 fps 分不清是解码没给帧，还是我们没画。
       // ★ 1.2.54：差值只是累计口径（启动阶段 readyState 未就位会漏几帧，之后
       //   不再增长）。是否还在掉队要看 paceDrift —— 每秒少画几帧。
-      drawFps: Math.round((this._drawFps || 0) * 10) / 10,
+      drawFps: Math.round((this._drawFps || 0) * 10) / 10,   // 真的画出来多少
+      cbFps: Math.round((this._cbFps || 0) * 10) / 10,       // 回调给了多少次机会
       framesDrawn: this._framesDrawn || 0,
-      presentedFrames: this._rvfcPresented || 0,
-      paceGap: Math.max(0, (this._rvfcPresented || 0) - (this._framesDrawn || 0)),
+      cbFrames: this._cbTotal || 0,
+      presentedFrames: this._rvfcPresented || 0,             // 仅对照用（可能含重复上屏）
+      paceGap: Math.max(0, (this._cbTotal || 0) - (this._framesDrawn || 0)),
       paceDrift: Math.round((this._paceDrift || 0) * 100) / 100,
+      // 跳帧原因（累计）。全零 = 每个回调都画出来了。
+      skips: { ...(this._skips || {}) },
+      backoffInSec: this._backoffUntil
+        ? Math.max(0, Math.round((this._backoffUntil - Date.now()) / 1000))
+        : 0,
       // processingDuration 是「提交解码 → 可呈现」的管线耗时，不是每帧 CPU 成本；
       // 它是流水线深度指标（30fps 下 73ms ≈ 2 帧在途），别当成卡顿证据。
       procMs: this._procCount
@@ -1212,18 +1229,30 @@ class VideoRenderer {
 
     const t = typeof now === 'number' ? now : 0;
     if (t <= 0) return;
-    if (!this._fpsWindowStart) this._fpsWindowStart = t;
+
+    // ★ 1.2.55：分母必须是「回调次数」，不是 presentedFrames。
+    //   presented 可能包含非回调呈现（同一帧重复上屏、元素不可见期间的呈现），
+    //   拿它当分母会凭空算出掉队 —— 上一版就是这么误报的。
+    this._cbTotal++;
+    if (!this._fpsWindowStart) {
+      this._fpsWindowStart = t;
+      this._fpsWindowCount = 0;
+      this._winDrawn0 = this._framesDrawn || 0;
+      this._winPresented0 = this._rvfcPresented;
+    }
     this._fpsWindowCount++;
     const dt = t - this._fpsWindowStart;
     if (dt >= 1000) {
-      this._drawFps = (this._fpsWindowCount * 1000) / dt;
+      this._cbFps = (this._fpsWindowCount * 1000) / dt;
+      this._drawFps = (((this._framesDrawn || 0) - this._winDrawn0) * 1000) / dt;
       this._fpsWindowStart = t;
       this._fpsWindowCount = 0;
+      this._winDrawn0 = this._framesDrawn || 0;
+      this._winPresented0 = this._rvfcPresented;
     }
 
-    // ★ 1.2.54：落后速率（帧/秒）。只有真见过 metadata 才成立 —— rAF 回退路径
-    //   presented 恒为 0，参与计算会把每个回调都算成「我们超了一帧」。
-    if (this._rvfcBaseline < 0) return;
+    // ★ 1.2.54/1.2.55：落后速率（帧/秒）。口径是「回调数 − 实画数」：
+    //   每次回调都是一次绘制机会，没画出来就是漏了一帧，与 presented 无关。
     if (!this._paceWindowStart) {
       this._beginPaceWindow(t);
       return;
@@ -1235,9 +1264,9 @@ class VideoRenderer {
         this._beginPaceWindow(t);
         return;
       }
-      const dPresented = this._rvfcPresented - this._pacePresented0;
+      const dCb = this._cbTotal - this._paceCb0;
       const dDrawn = (this._framesDrawn || 0) - this._paceDrawn0;
-      const inst = ((dPresented - dDrawn) * 1000) / pdt;
+      const inst = ((dCb - dDrawn) * 1000) / pdt;
       // ★ 只有连续两个窗口都在掉队才算数：取本窗口与上一窗口的较小值。
       //   单窗口 ±1 帧的整数抖动（0.5 帧/秒）因此不可能触发告警，
       //   而真掉队会在 2~4s 内稳定显现；一旦跟上又立刻归零。
@@ -1253,7 +1282,8 @@ class VideoRenderer {
   // 不会因为我们自己少记了一帧而引入固定偏置。
   _beginPaceWindow(t) {
     this._paceWindowStart = t;
-    this._pacePresented0 = this._rvfcPresented;
+    this._pacePresented0 = this._rvfcPresented;   // 只用于诊断对照，不参与判定
+    this._paceCb0 = this._cbTotal;
     this._paceDrawn0 = this._framesDrawn || 0;
   }
 
@@ -1421,16 +1451,24 @@ class VideoRenderer {
     this._backoffCount = 0;
   }
 
+  // ★ 1.2.55：跳帧计数。返回 false 的每条路径都要留痕，否则「少画了 N 帧」
+  //   只能靠猜。热路径上只有一次整数自增，可忽略。
+  _skip(code) {
+    const s = this._skips;
+    if (s) s[code] = (s[code] || 0) + 1;
+    return false;
+  }
+
   _renderFrame() {
-    if (this.failed || this.destroyed) return false;
+    if (this.failed || this.destroyed) return this._skip('dead');
     // P2-6：退避窗口内不提交任何绘制（帧回调仍在跑，开销只有一次时间戳比较）
-    if (this._backoffUntil && Date.now() < this._backoffUntil) return false;
+    if (this._backoffUntil && Date.now() < this._backoffUntil) return this._skip('backoff');
     // ★ 1.2.53：到点尝试回切零拷贝（未降级时只是一次布尔判断）
     this._maybeRestoreExternal();
-    if (!this.video || !this.device || !this.context || !this.pipeline) return false;
-    if (!this.canvas || !this.canvas.width || !this.canvas.height) return false;
-    if (!this.video.videoWidth || !this.video.videoHeight) return false;
-    if (this.video.readyState < 2) return false;
+    if (!this.video || !this.device || !this.context || !this.pipeline) return this._skip('nodev');
+    if (!this.canvas || !this.canvas.width || !this.canvas.height) return this._skip('nosize');
+    if (!this.video.videoWidth || !this.video.videoHeight) return this._skip('nosize');
+    if (this.video.readyState < 2) return this._skip('notready');
 
     try {
       // ★ 种子只服务 deband 抖动；关闭时保持常量，让 uniform 比较得以命中去重
@@ -1440,7 +1478,7 @@ class VideoRenderer {
       this._updateUniformBuffer();
 
       // ★ 每个片源检测一次顶部绿条（源帧自带时裁掉）；换源必须重新判定（P1-1）
-      if (!this._syncSourceState()) return false;
+      if (!this._syncSourceState()) return this._skip('source');
 
       let bindGroup;
       if (this.useExternalTexture) {
@@ -1514,7 +1552,7 @@ class VideoRenderer {
       }
       return true;
     } catch (e) {
-      if (!this._noteRenderFailure()) return false;
+      if (!this._noteRenderFailure()) return this._skip('error');
       if (this.tainted || isTaintError(e)) {
         // 跨域污染：重试无意义，直接从画布撤掉、恢复原视频
         console.info('[HDR Vision] 视频受跨域限制，已停止处理该视频');

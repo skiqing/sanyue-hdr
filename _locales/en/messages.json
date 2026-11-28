@@ -507,10 +507,6 @@
       "description": "Diagnostics (1.2.53)",
       "message": "Frame pacing"
    },
-   "diagPaceValue": {
-      "description": "Diagnostics (1.2.53)",
-      "message": "{fps} fps · drawn {drawn} · presented {presented}"
-   },
    "diagPaceGap": {
       "description": "Diagnostics (1.2.54)",
       "message": "· missed {n} (caught up)"
@@ -527,10 +523,6 @@
       "description": "Diagnostics (1.2.53)",
       "message": "no frames yet"
    },
-   "diagPaceNoMeta": {
-      "description": "Diagnostics (1.2.53)",
-      "message": "{fps} fps · drawn {drawn} (no timing data)"
-   },
    "diagPaceProc": {
       "description": "Diagnostics (1.2.54)",
       "message": "· pipeline {ms}ms"
@@ -538,6 +530,50 @@
    "diagExternalRetry": {
       "description": "Diagnostics (1.2.53)",
       "message": "· degraded, retry zero-copy in {sec}s"
+   },
+   "diagPaceRate": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "{fps} fps"
+   },
+   "diagPaceRates": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "cb {cb} · drawn {draw}"
+   },
+   "diagPaceDrawn": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "· drawn {drawn}"
+   },
+   "diagPacePresented": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "· presented {n} (may include repeats)"
+   },
+   "diagSkip": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "Skip reasons"
+   },
+   "diagSkipNone": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "none (every callback drawn)"
+   },
+   "diagSkipNotReady": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "not ready {n}"
+   },
+   "diagSkipBackoff": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "backoff {n}"
+   },
+   "diagSkipError": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "error {n}"
+   },
+   "diagSkipOther": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "other {n}"
+   },
+   "diagSkipBackoffCountdown": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "· resume in {sec}s"
    },
    "diagPathValue": {
       "description": "Diagnostics (1.2.38)",

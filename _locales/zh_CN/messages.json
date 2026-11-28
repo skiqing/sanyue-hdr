@@ -507,10 +507,6 @@
       "description": "Diagnostics (1.2.53)",
       "message": "帧时序"
    },
-   "diagPaceValue": {
-      "description": "Diagnostics (1.2.53)",
-      "message": "{fps} fps · 已画 {drawn} · 呈现 {presented}"
-   },
    "diagPaceGap": {
       "description": "Diagnostics (1.2.54)",
       "message": "· 漏画 {n} 帧（已跟上）"
@@ -527,10 +523,6 @@
       "description": "Diagnostics (1.2.53)",
       "message": "未出帧"
    },
-   "diagPaceNoMeta": {
-      "description": "Diagnostics (1.2.53)",
-      "message": "{fps} fps · 已画 {drawn}（无时序数据）"
-   },
    "diagPaceProc": {
       "description": "Diagnostics (1.2.54)",
       "message": "· 管线 {ms}ms"
@@ -538,6 +530,50 @@
    "diagExternalRetry": {
       "description": "Diagnostics (1.2.53)",
       "message": "· 降级中，{sec}s 后重试零拷贝"
+   },
+   "diagPaceRate": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "{fps} fps"
+   },
+   "diagPaceRates": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "回调 {cb} · 实画 {draw}"
+   },
+   "diagPaceDrawn": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "· 已画 {drawn}"
+   },
+   "diagPacePresented": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "· 呈现 {n}（可能含重复上屏）"
+   },
+   "diagSkip": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "跳帧原因"
+   },
+   "diagSkipNone": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "无（每个回调都画了）"
+   },
+   "diagSkipNotReady": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "未就绪 {n}"
+   },
+   "diagSkipBackoff": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "退避 {n}"
+   },
+   "diagSkipError": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "出错 {n}"
+   },
+   "diagSkipOther": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "其他 {n}"
+   },
+   "diagSkipBackoffCountdown": {
+      "description": "Diagnostics (1.2.55)",
+      "message": "· {sec}s 后恢复"
    },
    "diagPathValue": {
       "description": "Diagnostics (1.2.38)",

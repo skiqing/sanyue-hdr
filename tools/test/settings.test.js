@@ -4001,8 +4001,9 @@ test('1.2.53 行为：external 降级按退避回切；用户显式选 copy / �
 test('1.2.53 行为：rVFC metadata 记基线、增量与帧率窗口', () => {
   const R = loadRenderRuntime();
   const fake = makeVideoRendererStub(R, {
-    _rvfcBaseline: -1, _rvfcPresented: 0, _framesDrawn: 0,
+    _rvfcBaseline: -1, _rvfcPresented: 0, _framesDrawn: 0, _cbTotal: 0, _cbFps: 0,
     _procSum: 0, _procCount: 0, _drawFps: 0, _fpsWindowStart: 0, _fpsWindowCount: 0,
+    _winDrawn0: 0, _winPresented0: 0,
   });
   const note = R.VideoRenderer.prototype._noteFrameMetadata;
 
@@ -4010,18 +4011,23 @@ test('1.2.53 行为：rVFC metadata 记基线、增量与帧率窗口', () => {
   // 1.2.54：基线取首帧 -1，让第一帧也计入（否则每会话少算 1 帧，速率差恒负）
   assert.equal(fake._rvfcBaseline, 999, '首帧不能当成「已呈现 1000 帧」');
   assert.equal(fake._rvfcPresented, 1);
+  fake._framesDrawn = 1;
 
   note.call(fake, { presentedFrames: 1060, processingDuration: 0.006 }, 1100);
   assert.equal(fake._rvfcPresented, 61, 'presentedFrames 必须换算成相对增量');
   assert.equal(fake._procCount, 2);
   assert.ok(Math.abs(fake._procSum - 0.010) < 1e-9);
+  fake._framesDrawn = 2;
 
-  // 1s 窗口：从 1000 到 2000 共 11 次回调
+  // 1s 窗口：从 1000 到 2000 共 11 次回调，每次都画出来
   for (let i = 2; i <= 10; i++) {
     note.call(fake, { presentedFrames: 1000 + i * 10 }, 1000 + i * 100);
+    fake._framesDrawn = i + 1;
   }
+  assert.ok(fake._cbFps >= 10 && fake._cbFps <= 12,
+    '回调率应约 11/s，实际 ' + fake._cbFps);
   assert.ok(fake._drawFps >= 10 && fake._drawFps <= 12,
-    '1s 内 11 帧应算出约 11fps，实际 ' + fake._drawFps);
+    '每帧都画时实画率也应约 11/s，实际 ' + fake._drawFps);
 
   // 无 metadata（rAF 回退）也要能算帧率，不能整体失效
   const before = fake._drawFps;
@@ -4063,7 +4069,9 @@ function makePaceStub(R) {
   return makeVideoRendererStub(R, {
     _rvfcBaseline: -1, _rvfcPresented: 0, _framesDrawn: 0,
     _procSum: 0, _procCount: 0, _drawFps: 0, _fpsWindowStart: 0, _fpsWindowCount: 0,
-    _paceWindowStart: 0, _pacePresented0: 0, _paceDrawn0: 0, _paceDrift: 0,
+    _cbTotal: 0, _cbFps: 0, _winDrawn0: 0, _winPresented0: 0,
+    _paceWindowStart: 0, _pacePresented0: 0, _paceDrawn0: 0, _paceCb0: 0, _paceDrift: 0,
+    _paceLast: null,
   });
 }
 
@@ -4145,11 +4153,12 @@ test('1.2.54 行为：暂停/seek 的长间隔作废样本；无 metadata 时不
   assert.equal(fake._paceDrift, before, '长间隔只重开窗口，不改写既有结论');
   assert.equal(fake._paceDrawn0, fake._framesDrawn);
 
-  // rAF 回退（meta = null）：presented 恒为 0，若参与计算会算出负值
+  // rAF 回退（meta = null）：没有 presented，但「回调 vs 实画」仍然成立
   const raf = makePaceStub(R);
   for (let i = 0; i < 60; i++) { raf._framesDrawn = i + 1; note.call(raf, null, 1000 + i * 33); }
-  assert.equal(raf._paceDrift, 0, 'rAF 回退没有 presented，不能凭空报掉队');
-  assert.equal(raf._paceWindowStart, 0, '没有 metadata 时连窗口都不该开');
+  assert.equal(raf._paceDrift, 0, '每个回调都画了，不能凭空报掉队');
+  assert.ok(raf._paceWindowStart > 0, '回调口径不依赖 metadata，窗口照开');
+  assert.equal(raf._cbTotal, 60, '回调次数必须逐次累计');
 });
 
 test('1.2.54 契约：诊断分开报「漏画总量」与「掉队速率」，弹窗按速率报警', () => {
@@ -4176,6 +4185,90 @@ test('1.2.54 契约：诊断分开报「漏画总量」与「掉队速率」，�
   const en = JSON.parse(read('_locales/en/messages.json'));
   assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
   for (const k of ['diagPaceGap', 'diagPaceDrift']) {
+    assert.ok(zh[k] && en[k], '语言包缺少 ' + k);
+  }
+});
+
+// ---------- 1.2.55：跳帧必须可归因（每条提前返回都计数）----------
+
+test('1.2.55 行为：六条提前返回各自计数，且 _skip 返回 false', () => {
+  const R = loadRenderRuntime();
+  const render = R.VideoRenderer.prototype._renderFrame;
+  const skip0 = () => ({ dead: 0, backoff: 0, nodev: 0, nosize: 0, notready: 0, source: 0, error: 0 });
+  const stub = (o) => makeVideoRendererStub(R, Object.assign({ _skips: skip0() }, o));
+
+  let f = stub({ failed: true });
+  assert.equal(render.call(f), false);
+  assert.equal(f._skips.dead, 1, '已停止的渲染器必须记 dead');
+
+  f = stub({ _backoffUntil: Date.now() + 5000 });
+  assert.equal(render.call(f), false);
+  assert.equal(f._skips.backoff, 1, '退避窗口内必须记 backoff');
+
+  f = stub({ device: null, context: null, pipeline: null });
+  assert.equal(render.call(f), false);
+  assert.equal(f._skips.nodev, 1, '缺设备/管线必须记 nodev');
+
+  f = stub({ device: {}, context: {}, pipeline: {}, canvas: null });
+  assert.equal(render.call(f), false);
+  assert.equal(f._skips.nosize, 1, '画布还没尺寸必须记 nosize');
+
+  f = stub({
+    device: {}, context: {}, pipeline: {},
+    canvas: { width: 640, height: 360 },
+    video: { currentSrc: 'https://a/1.mp4', src: '', readyState: 1, videoWidth: 1920, videoHeight: 1080 },
+  });
+  assert.equal(render.call(f), false);
+  assert.equal(f._skips.notready, 1, 'readyState<2 必须记 notready');
+
+  // 计数不能互相污染
+  assert.equal(f._skips.dead + f._skips.backoff + f._skips.nodev + f._skips.nosize, 0);
+
+  // catch 分支也要留痕（正则钉住，避免以后被改回裸 return false）
+  const src = read('src/content/renderers.js');
+  assert.match(src, /if \(!this\._noteRenderFailure\(\)\) return this\._skip\('error'\);/);
+  assert.doesNotMatch(src, /if \(this\.failed \|\| this\.destroyed\) return false;/,
+    '失败/销毁路径必须计数');
+});
+
+test('1.2.55 行为：回调 30/s、实画 15/s 时，两个率与掉队速率自洽', () => {
+  const R = loadRenderRuntime();
+  const fake = makePaceStub(R);
+  const note = R.VideoRenderer.prototype._noteFrameMetadata;
+  let t = 1000;
+  let drawn = 0;
+  for (let i = 0; i < 180; i++) {          // 约 6 秒的 30fps 回调
+    note.call(fake, { presentedFrames: 1000 + i }, t);
+    if (i % 2 === 1) fake._framesDrawn = ++drawn;   // 一半回调被跳过
+    t += 33;
+  }
+  assert.ok(Math.abs(fake._cbFps - 30) < 2, '回调率应约 30/s，实际 ' + fake._cbFps);
+  assert.ok(Math.abs(fake._drawFps - 15) < 2, '实画率应约 15/s，实际 ' + fake._drawFps);
+  assert.ok(Math.abs(fake._paceDrift - 15) < 2,
+    '掉队速率应等于两者之差 15 帧/秒，实际 ' + fake._paceDrift);
+  // 累计漏画 = 回调数 - 实画数
+  assert.equal(fake._cbTotal - fake._framesDrawn, 90);
+});
+
+test('1.2.55 契约：诊断报出 cbFps/skips/backoffInSec，弹窗有跳帧原因行', () => {
+  const renderers = read('src/content/renderers.js');
+  const d0 = renderers.indexOf('  readDiagnostics() {');
+  const d1 = renderers.indexOf('  destroy() {', d0);
+  const diagBlock = renderers.slice(d0, d1);
+  for (const field of ['cbFps', 'cbFrames', 'skips', 'backoffInSec', 'paceGap', 'paceDrift']) {
+    assert.ok(new RegExp('\\b' + field + '\\b').test(diagBlock), '诊断字段缺失: ' + field);
+  }
+
+  const popup = read('src/popup/popup.js');
+  assert.match(popup, /add\('diagSkip', tr\('diagSkip', '跳帧原因'\)/);
+  assert.match(popup, /diagSkipNotReady/);
+  assert.match(popup, /diagSkipBackoff/);
+  assert.match(read('src/popup/popup.html'), /id="diag-skip"/);
+
+  const zh = JSON.parse(read('_locales/zh_CN/messages.json'));
+  const en = JSON.parse(read('_locales/en/messages.json'));
+  assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
+  for (const k of ['diagSkip', 'diagSkipNone', 'diagSkipNotReady', 'diagPaceRates', 'diagPaceRate']) {
     assert.ok(zh[k] && en[k], '语言包缺少 ' + k);
   }
 });
