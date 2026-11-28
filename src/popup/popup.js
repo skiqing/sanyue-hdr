@@ -1152,6 +1152,8 @@
 
       input.value = newValue;
       input.dispatchEvent(new Event('input', { bubbles: true }));
+      // 滚轮没有原生 change 事件，补一个让「松手即保存」同样覆盖滚轮调节
+      input.dispatchEvent(new Event('change', { bubbles: true }));
     }, { passive: false });
   }
 
@@ -1510,15 +1512,24 @@
       el.advancedSave.addEventListener('click', () => { flushSave(); });
     }
 
-    // ★ 关闭 popup 时兜底：有未保存改动就写盘，避免用户调了参数却丢失。
-    //   这样「滑动中不保存」消除误触，同时不牺牲配置不丢。
+    // ★ 关闭 popup 时兜底：有未保存改动就写盘。
+    //   1.3.8 起滑块已经在 change（松手）时直接写盘，这里只剩键盘输入等
+    //   少数路径；popup 销毁时异步 sendMessage 不保证送达，不能依赖它。
     window.addEventListener('pagehide', () => { if (advancedDirty) flushSave(); });
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden' && advancedDirty) flushSave();
     });
 
-    // ★ 给所有滑块加滚轮支持
-    document.querySelectorAll('input[type="range"]').forEach(setupWheelForRange);
+    // ★ 所有滑块：滚轮支持 + 松手即写盘
+    //   1.3.8：以前滑块只 markDirty，写盘依赖「保存设置」或关闭 popup 的
+    //   pagehide 兜底。popup 一旦销毁，pagehide 里的异步 sendMessage 很可能
+    //   发不出去 —— 用户拖完层数直接关窗，重开就回到旧值（3/4 层 → 2 层）。
+    //   change（松手 / 键盘一次调整 / 滚轮一格）立即 flushSave：拖动过程中
+    //   仍然不写盘，误触不会产生半途配置。
+    document.querySelectorAll('input[type="range"]').forEach((node) => {
+      setupWheelForRange(node);
+      node.addEventListener('change', () => { if (advancedDirty) flushSave(); });
+    });
   }
 
   // ===== 保存状态机（P0-4）=====

@@ -5001,3 +5001,28 @@ test('回归：高级设置保存条吸顶，裁切框输入立即置脏', () =>
   assert.match(barBlock, /z-index:\s*\d+/);
   assert.match(barBlock, /background:\s*var\(--bg-elevated\)/, '吸顶背景必须不透明');
 });
+
+test('回归 1.3.8：滑块松手即写盘，不依赖 popup 关闭兜底', () => {
+  const src = read('src/popup/popup.js');
+
+  // 滚轮没有原生 change，必须补发，否则滚轮调的层数又只停在内存里
+  const wheelStart = src.indexOf('function setupWheelForRange');
+  const wheelEnd = src.indexOf('function setupListeners', wheelStart);
+  assert.ok(wheelStart > 0 && wheelEnd > wheelStart);
+  assert.match(src.slice(wheelStart, wheelEnd), /new Event\('change'/);
+
+  // 所有 range 滑块：change（松手 / 键盘 / 滚轮）时 flushSave
+  const bindStart = src.indexOf(`document.querySelectorAll('input[type="range"]')`);
+  assert.ok(bindStart > 0);
+  const bind = src.slice(bindStart, bindStart + 700);
+  assert.match(bind, /addEventListener\('change'/);
+  assert.match(bind, /advancedDirty/);
+  assert.match(bind, /flushSave\(\)/);
+
+  // 拖动过程中仍然不写盘：层数 input handler 只标脏
+  const dStart = src.indexOf("el.dualLayerCount.addEventListener('input'");
+  const dEnd = src.indexOf("el.dualRadius.addEventListener('input'", dStart);
+  const dBlock = src.slice(dStart, dEnd);
+  assert.match(dBlock, /markDirty\(\)/);
+  assert.doesNotMatch(dBlock, /\bsave\(\)|flushSave\(\)/);
+});
