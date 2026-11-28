@@ -1733,18 +1733,25 @@
       } else if (!drawn) {
         paceText = tr('diagPaceIdle', '未出帧');
       } else if (v.presentedFrames > 0) {
-        const behind = Math.max(0, v.presentedFrames - drawn);
         paceText = diagFill(tr('diagPaceValue', '{fps} fps · 已画 {drawn} · 呈现 {presented}'),
           { fps: fps, drawn: drawn, presented: v.presentedFrames });
-        if (behind > 2) {
-          paceText += ' ' + diagFill(tr('diagPaceBehind', '· 落后 {n} 帧'), { n: behind });
+        // ★ 1.2.54：先看「还在不在掉队」，再看累计漏画多少。
+        //   绝对差里含启动阶段（readyState / canvas 未就位）漏画的固定偏移，它不增长，
+        //   直接当告警会把「开机漏了 4 帧」误报成「正在丢帧」。
+        const drift = v.paceDrift || 0;
+        const gap = Math.max(0, v.paceGap || 0);
+        if (drift >= 0.5) {
+          paceText += ' ' + diagFill(tr('diagPaceDrift', '· 掉队 {n} 帧/秒'),
+            { n: drift.toFixed(1) });
+        } else if (gap > 2) {
+          paceText += ' ' + diagFill(tr('diagPaceGap', '· 漏画 {n} 帧（已跟上）'), { n: gap });
         }
       } else {
         paceText = diagFill(tr('diagPaceNoMeta', '{fps} fps · 已画 {drawn}（无时序数据）'),
           { fps: fps, drawn: drawn });
       }
       if (!v.paused && v.procMs > 0) {
-        paceText += ' ' + diagFill(tr('diagPaceProc', '· 解码 {ms}ms'), { ms: v.procMs });
+        paceText += ' ' + diagFill(tr('diagPaceProc', '· 管线 {ms}ms'), { ms: v.procMs });
       }
     }
     add('diagPace', tr('diagPace', '帧时序'), paceText);

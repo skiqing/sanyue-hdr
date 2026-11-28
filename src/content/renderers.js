@@ -16,6 +16,14 @@ function scaleForSize(settings, w, h) {
 const EXTERNAL_RETRY_BASE_MS = 60000;
 const EXTERNAL_RETRY_MAX_MS = 600000;
 
+// ★ 1.2.54：落后速率的测量窗口。
+//   太短时整数帧的抖动会被读成掉队（±1 帧 / 2s = ±0.5 帧/秒）；
+//   太长则反应慢。2s 在 30fps 下有 60 帧样本，配合「连续两个窗口才成立」足够稳。
+const PACE_WINDOW_MS = 2000;
+// 超过这个间隔说明中间断过（暂停 / seek / 切标签页），窗口直接重开，
+// 否则「暂停 10 分钟」会被算成一次巨大的追赶。
+const PACE_WINDOW_MAX_GAP_MS = 6000;
+
 class VideoRenderer {
   constructor(shared, video, settings) {
     this.shared = shared;
@@ -119,6 +127,15 @@ class VideoRenderer {
     this._drawFps = 0;
     this._fpsWindowStart = 0;
     this._fpsWindowCount = 0;
+    // ★ 1.2.54：落后速率。绝对差（presented - drawn）里含启动阶段漏画的固定
+    //   偏移（readyState / canvas 未就位时会跳过几帧），它不增长；真正该报警的
+    //   是「每秒少画多少帧」。所以另开一个 2s 窗口量速率差，并要求连续两个
+    //   窗口都在掉队才算结论（见 _noteFrameMetadata）。
+    this._paceWindowStart = 0;
+    this._pacePresented0 = 0;
+    this._paceDrawn0 = 0;
+    this._paceDrift = 0;            // 帧/秒，>0 = 我们在掉队
+    this._paceLast = null;          // 上一个窗口的瞬时值（用于「连续才算」）
     this._srcW = 0;
     this._srcH = 0;
     this._repaintHandle = 0;
@@ -1017,9 +1034,15 @@ class VideoRenderer {
         : 0,
       // ★ 1.2.53：时序记账。drawn 与 presented 的差值才是「我们少画了几帧」；
       //   只看 fps 分不清是解码没给帧，还是我们没画。
+      // ★ 1.2.54：差值只是累计口径（启动阶段 readyState 未就位会漏几帧，之后
+      //   不再增长）。是否还在掉队要看 paceDrift —— 每秒少画几帧。
       drawFps: Math.round((this._drawFps || 0) * 10) / 10,
       framesDrawn: this._framesDrawn || 0,
       presentedFrames: this._rvfcPresented || 0,
+      paceGap: Math.max(0, (this._rvfcPresented || 0) - (this._framesDrawn || 0)),
+      paceDrift: Math.round((this._paceDrift || 0) * 100) / 100,
+      // processingDuration 是「提交解码 → 可呈现」的管线耗时，不是每帧 CPU 成本；
+      // 它是流水线深度指标（30fps 下 73ms ≈ 2 帧在途），别当成卡顿证据。
       procMs: this._procCount
         ? Math.round((this._procSum / this._procCount) * 10000) / 10
         : 0,
@@ -1174,7 +1197,10 @@ class VideoRenderer {
   _noteFrameMetadata(meta, now) {
     if (meta) {
       const presented = typeof meta.presentedFrames === 'number' ? meta.presentedFrames : 0;
-      if (this._rvfcBaseline < 0) this._rvfcBaseline = presented;
+      // ★ 1.2.54：基线取「首帧 - 1」，让第一帧也计入相对增量。
+      //   否则每次会话都会少算 1 帧，presented 永远比 drawn 小 1，
+      //   在速率差上表现为恒定的负偏置（30fps 下 -0.33 帧/秒）。
+      if (this._rvfcBaseline < 0) this._rvfcBaseline = presented > 0 ? presented - 1 : 0;
       this._rvfcPresented = Math.max(0, presented - this._rvfcBaseline);
 
       const pd = meta.processingDuration;
@@ -1194,6 +1220,41 @@ class VideoRenderer {
       this._fpsWindowStart = t;
       this._fpsWindowCount = 0;
     }
+
+    // ★ 1.2.54：落后速率（帧/秒）。只有真见过 metadata 才成立 —— rAF 回退路径
+    //   presented 恒为 0，参与计算会把每个回调都算成「我们超了一帧」。
+    if (this._rvfcBaseline < 0) return;
+    if (!this._paceWindowStart) {
+      this._beginPaceWindow(t);
+      return;
+    }
+    const pdt = t - this._paceWindowStart;
+    if (pdt >= PACE_WINDOW_MS) {
+      if (pdt > PACE_WINDOW_MAX_GAP_MS) {
+        this._paceLast = null;      // 中途断过，样本作废
+        this._beginPaceWindow(t);
+        return;
+      }
+      const dPresented = this._rvfcPresented - this._pacePresented0;
+      const dDrawn = (this._framesDrawn || 0) - this._paceDrawn0;
+      const inst = ((dPresented - dDrawn) * 1000) / pdt;
+      // ★ 只有连续两个窗口都在掉队才算数：取本窗口与上一窗口的较小值。
+      //   单窗口 ±1 帧的整数抖动（0.5 帧/秒）因此不可能触发告警，
+      //   而真掉队会在 2~4s 内稳定显现；一旦跟上又立刻归零。
+      this._paceDrift = typeof this._paceLast === 'number'
+        ? Math.min(inst, this._paceLast)
+        : 0;
+      this._paceLast = inst;
+      this._beginPaceWindow(t);
+    }
+  }
+
+  // 采样点固定在「本帧绘制之前」，两次采样之间的口径因此一致，
+  // 不会因为我们自己少记了一帧而引入固定偏置。
+  _beginPaceWindow(t) {
+    this._paceWindowStart = t;
+    this._pacePresented0 = this._rvfcPresented;
+    this._paceDrawn0 = this._framesDrawn || 0;
   }
 
   // ★ 取帧方式的唯一求解点：设置 + 探测结果 + 手动裁切 + Niji 覆盖。

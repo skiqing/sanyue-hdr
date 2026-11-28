@@ -511,9 +511,13 @@
       "description": "Diagnostics (1.2.53)",
       "message": "{fps} fps · 已画 {drawn} · 呈现 {presented}"
    },
-   "diagPaceBehind": {
-      "description": "Diagnostics (1.2.53)",
-      "message": "· 落后 {n} 帧"
+   "diagPaceGap": {
+      "description": "Diagnostics (1.2.54)",
+      "message": "· 漏画 {n} 帧（已跟上）"
+   },
+   "diagPaceDrift": {
+      "description": "Diagnostics (1.2.54)",
+      "message": "· 掉队 {n} 帧/秒"
    },
    "diagPacePaused": {
       "description": "Diagnostics (1.2.53)",
@@ -528,8 +532,8 @@
       "message": "{fps} fps · 已画 {drawn}（无时序数据）"
    },
    "diagPaceProc": {
-      "description": "Diagnostics (1.2.53)",
-      "message": "· 解码 {ms}ms"
+      "description": "Diagnostics (1.2.54)",
+      "message": "· 管线 {ms}ms"
    },
    "diagExternalRetry": {
       "description": "Diagnostics (1.2.53)",

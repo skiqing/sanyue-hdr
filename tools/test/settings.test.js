@@ -4007,11 +4007,12 @@ test('1.2.53 行为：rVFC metadata 记基线、增量与帧率窗口', () => {
   const note = R.VideoRenderer.prototype._noteFrameMetadata;
 
   note.call(fake, { presentedFrames: 1000, processingDuration: 0.004 }, 1000);
-  assert.equal(fake._rvfcBaseline, 1000, '首帧只记基线，不能当成「已呈现 1000 帧」');
-  assert.equal(fake._rvfcPresented, 0);
+  // 1.2.54：基线取首帧 -1，让第一帧也计入（否则每会话少算 1 帧，速率差恒负）
+  assert.equal(fake._rvfcBaseline, 999, '首帧不能当成「已呈现 1000 帧」');
+  assert.equal(fake._rvfcPresented, 1);
 
   note.call(fake, { presentedFrames: 1060, processingDuration: 0.006 }, 1100);
-  assert.equal(fake._rvfcPresented, 60, 'presentedFrames 必须换算成相对增量');
+  assert.equal(fake._rvfcPresented, 61, 'presentedFrames 必须换算成相对增量');
   assert.equal(fake._procCount, 2);
   assert.ok(Math.abs(fake._procSum - 0.010) < 1e-9);
 
@@ -4054,4 +4055,127 @@ test('1.2.53 契约：诊断报出降级倒计时与帧时序，弹窗有对应�
   assert.match(renderers, /this\._noteFrameMetadata\(metadata, now\)/);
   assert.match(renderers, /if \(this\._renderFrame\(\)\) this\._framesDrawn\+\+/);
   assert.match(renderers, /this\._maybeRestoreExternal\(\);/);
+});
+
+// ---------- 1.2.54：落后要按「速率差」算，不能按绝对差值 ----------
+
+function makePaceStub(R) {
+  return makeVideoRendererStub(R, {
+    _rvfcBaseline: -1, _rvfcPresented: 0, _framesDrawn: 0,
+    _procSum: 0, _procCount: 0, _drawFps: 0, _fpsWindowStart: 0, _fpsWindowCount: 0,
+    _paceWindowStart: 0, _pacePresented0: 0, _paceDrawn0: 0, _paceDrift: 0,
+  });
+}
+
+test('1.2.54 行为：1:1 跟上时速率差为 0，采样口径不引入固定偏置', () => {
+  const R = loadRenderRuntime();
+  const fake = makePaceStub(R);
+  const note = R.VideoRenderer.prototype._noteFrameMetadata;
+
+  // 模拟真实调用顺序：先记账（此时本帧还没画），再 drawn++
+  let presented = 1000;
+  let drawn = 0;
+  let t = 2000;
+  for (let i = 0; i < 90; i++) {
+    presented++;
+    note.call(fake, { presentedFrames: presented, processingDuration: 0.073 }, t);
+    drawn++;
+    fake._framesDrawn = drawn;
+    t += 33;
+  }
+  assert.equal(fake._rvfcPresented, 90);
+  assert.equal(fake._framesDrawn, 90);
+  // 两次采样点都在「本帧绘制之前」，所以 dDrawn 与 dPresented 口径一致，无 1 帧偏置
+  assert.ok(Math.abs(fake._paceDrift) < 0.2,
+    '1:1 跟上是 0，不能因采样顺序差出固定偏置，实际 ' + fake._paceDrift);
+});
+
+test('1.2.54 行为：真掉队时给出帧/秒，启动阶段的一次性漏画会自行衰减', () => {
+  const R = loadRenderRuntime();
+  const note = R.VideoRenderer.prototype._noteFrameMetadata;
+
+  // A：启动漏画 4 帧 → 之后完全跟上。绝对差恒为 4，但速率差必须衰减到 0
+  let fake = makePaceStub(R);
+  let presented = 500;
+  let drawn = 0;
+  let t = 1000;
+  for (let i = 0; i < 4; i++) { presented++; note.call(fake, { presentedFrames: presented }, t); fake._framesDrawn = ++drawn; t += 33; }
+  // 前 4 帧只呈现不画（相当于 readyState 未就位）
+  for (let i = 0; i < 4; i++) { presented++; note.call(fake, { presentedFrames: presented }, t); t += 33; }
+  for (let i = 0; i < 300; i++) { presented++; note.call(fake, { presentedFrames: presented }, t); fake._framesDrawn = ++drawn; t += 33; }
+  assert.equal(fake._rvfcPresented, 308);
+  assert.equal(fake._framesDrawn, 304);
+  assert.equal(fake._rvfcPresented - fake._framesDrawn, 4, '绝对差确实停在 4');
+  assert.ok(Math.abs(fake._paceDrift) < 0.5,
+    '一次性漏画不能长期报警，实际 ' + fake._paceDrift);
+
+  // B：持续每 2 帧只画 1 帧 → 15 帧/秒
+  fake = makePaceStub(R);
+  presented = 0;
+  drawn = 0;
+  t = 1000;
+  for (let i = 0; i < 180; i++) {          // 约 6 秒的呈现帧
+    presented++;
+    note.call(fake, { presentedFrames: presented }, t);
+    if (i % 2 === 1) fake._framesDrawn = ++drawn;
+    t += 33;
+  }
+  assert.ok(fake._paceDrift > 10,
+    '少画一半应报约 15 帧/秒，实际 ' + fake._paceDrift);
+});
+
+test('1.2.54 行为：暂停/seek 的长间隔作废样本；无 metadata 时不参与计算', () => {
+  const R = loadRenderRuntime();
+  const note = R.VideoRenderer.prototype._noteFrameMetadata;
+
+  // 一个窗口（2s / 约 60 帧）还不足以定性：单窗口的整数抖动不算结论
+  const fake = makePaceStub(R);
+  let presented = 0;
+  let t = 1000;
+  for (let i = 0; i < 61; i++) { presented++; note.call(fake, { presentedFrames: presented }, t); t += 33; }
+  assert.equal(fake._paceDrift, 0, '第一个窗口不许报警，必须连续两个窗口');
+  // 继续到第二个窗口结束：一帧不画应稳定报约 30 帧/秒
+  for (let i = 0; i < 130; i++) { presented++; note.call(fake, { presentedFrames: presented }, t); t += 33; }
+  assert.ok(fake._paceDrift > 20, '一帧不画应报约 30 帧/秒，实际 ' + fake._paceDrift);
+  const before = fake._paceDrift;
+
+  // 暂停 10 分钟后恢复：窗口必须重开，不能把这段算成一次追赶
+  presented += 1;
+  note.call(fake, { presentedFrames: presented }, t + 600000);
+  assert.equal(fake._paceDrift, before, '长间隔只重开窗口，不改写既有结论');
+  assert.equal(fake._paceDrawn0, fake._framesDrawn);
+
+  // rAF 回退（meta = null）：presented 恒为 0，若参与计算会算出负值
+  const raf = makePaceStub(R);
+  for (let i = 0; i < 60; i++) { raf._framesDrawn = i + 1; note.call(raf, null, 1000 + i * 33); }
+  assert.equal(raf._paceDrift, 0, 'rAF 回退没有 presented，不能凭空报掉队');
+  assert.equal(raf._paceWindowStart, 0, '没有 metadata 时连窗口都不该开');
+});
+
+test('1.2.54 契约：诊断分开报「漏画总量」与「掉队速率」，弹窗按速率报警', () => {
+  const renderers = read('src/content/renderers.js');
+  const d0 = renderers.indexOf('  readDiagnostics() {');
+  const d1 = renderers.indexOf('  destroy() {', d0);
+  const diagBlock = renderers.slice(d0, d1);
+  for (const field of ['paceGap', 'paceDrift']) {
+    assert.ok(new RegExp('\\b' + field + '\\b').test(diagBlock), '诊断字段缺失: ' + field);
+  }
+  // 窗口常量必须存在，否则 magic number 会被改坏
+  assert.match(renderers, /const PACE_WINDOW_MS = 2000;/);
+  assert.match(renderers, /Math\.min\(inst, this\._paceLast\)/,
+    '必须要求连续两个窗口都掉队，单窗口抖动不能报警');
+
+  const popup = read('src/popup/popup.js');
+  assert.match(popup, /drift >= 0\.5/, '报警阈值必须作用在速率上');
+  assert.match(popup, /diagPaceDrift/);
+  assert.match(popup, /diagPaceGap/);
+  assert.doesNotMatch(popup, /diagPaceBehind/, '旧的绝对差文案必须移除');
+
+  // 两个语言包的键必须一致，且新键都在
+  const zh = JSON.parse(read('_locales/zh_CN/messages.json'));
+  const en = JSON.parse(read('_locales/en/messages.json'));
+  assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
+  for (const k of ['diagPaceGap', 'diagPaceDrift']) {
+    assert.ok(zh[k] && en[k], '语言包缺少 ' + k);
+  }
 });
