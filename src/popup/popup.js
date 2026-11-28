@@ -117,7 +117,6 @@
     shadowCrushValue: document.getElementById('shadow-crush-value'),
 
     // V1.2.5 真双层
-    dualLayerToggle: document.getElementById('dual-layer-toggle'),
     dualLayerCount: document.getElementById('dual-layer-count'),
     dualLayerCountValue: document.getElementById('dual-layer-count-value'),
     dualLayerCountItem: document.getElementById('dual-layer-count-item'),
@@ -904,13 +903,13 @@
     el.sharpenStrength.disabled = !sharpenOn || debandOn;
   }
 
-  // ★ 双层子项：开关关闭时半径/细节没有作用对象，置灰避免「拧了没反应」
+  // ★ 层数滑块是唯一入口：1 层时半径/细节没有作用对象，置灰避免「拧了没反应」
   function updateDualState() {
-    const on = !!settings.dualLayer?.enabled;
-    el.dualLayerCountItem?.classList.toggle('disabled', !on);
+    const on = (settings.dualLayer?.layers || 1) > 1;
+    el.dualLayerCountItem?.classList.remove('disabled');
+    if (el.dualLayerCount) el.dualLayerCount.disabled = false;
     el.dualRadiusItem.classList.toggle('disabled', !on);
     el.dualDetailItem.classList.toggle('disabled', !on);
-    if (el.dualLayerCount) el.dualLayerCount.disabled = !on;
     el.dualRadius.disabled = !on;
     el.dualDetail.disabled = !on;
   }
@@ -976,13 +975,10 @@
     el.shadowCrush.value = settings.powerCurve.shadowCrush;
     el.shadowCrushValue.textContent = settings.powerCurve.shadowCrush.toFixed(2);
 
-    // V1.2.5 真双层回显
-    if (el.dualLayerToggle && settings.dualLayer) {
-      el.dualLayerToggle.checked = settings.dualLayer.enabled;
-      if (el.dualLayerCount) {
-        el.dualLayerCount.value = settings.dualLayer.layers;
-        el.dualLayerCountValue.textContent = String(settings.dualLayer.layers);
-      }
+    // 分层合成回显：层数滑块即唯一开关
+    if (el.dualLayerCount && settings.dualLayer) {
+      el.dualLayerCount.value = settings.dualLayer.layers;
+      el.dualLayerCountValue.textContent = String(settings.dualLayer.layers);
       el.dualRadius.value = settings.dualLayer.radius;
       el.dualRadiusValue.textContent = String(Math.round(settings.dualLayer.radius));
       el.dualDetail.value = settings.dualLayer.detail;
@@ -1351,33 +1347,15 @@
       markDirty();
     });
 
-    // V1.2.5 真双层事件（走 markDirty，与其他高级设置一致）
-    if (el.dualLayerToggle) {
-      el.dualLayerToggle.addEventListener('change', () => {
-        settings.dualLayer.enabled = el.dualLayerToggle.checked;
-        // 打开时若还停在 1 层，提到 2 层；关闭时记 1 层，开关与层数保持单一状态。
-        if (settings.dualLayer.enabled && settings.dualLayer.layers < 2) {
-          settings.dualLayer.layers = 2;
-        } else if (!settings.dualLayer.enabled) {
-          settings.dualLayer.layers = 1;
-        }
-        if (el.dualLayerCount) {
-          el.dualLayerCount.value = settings.dualLayer.layers;
-          el.dualLayerCountValue.textContent = String(settings.dualLayer.layers);
-        }
+    // 分层合成：层数滑块是唯一入口，enabled 由层数派生（1 层即关闭）
+    if (el.dualLayerCount) {
+      el.dualLayerCount.addEventListener('input', () => {
+        settings.dualLayer.layers = parseInt(el.dualLayerCount.value, 10);
+        settings.dualLayer.enabled = settings.dualLayer.layers > 1;
+        el.dualLayerCountValue.textContent = String(settings.dualLayer.layers);
         updateDualState();
         markDirty();
       });
-      if (el.dualLayerCount) {
-        el.dualLayerCount.addEventListener('input', () => {
-          settings.dualLayer.layers = parseInt(el.dualLayerCount.value, 10);
-          settings.dualLayer.enabled = settings.dualLayer.layers > 1;
-          el.dualLayerCountValue.textContent = String(settings.dualLayer.layers);
-          el.dualLayerToggle.checked = settings.dualLayer.enabled;
-          updateDualState();
-          markDirty();
-        });
-      }
       el.dualRadius.addEventListener('input', () => {
         settings.dualLayer.radius = parseInt(el.dualRadius.value, 10);
         el.dualRadiusValue.textContent = String(Math.round(settings.dualLayer.radius));

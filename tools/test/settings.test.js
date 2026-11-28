@@ -735,7 +735,7 @@ test('P4-2：没有媒体时不申请 GPU，出现后再启动', () => {
   assert.ok(content.includes("this._cleanupFns.push(() => {\n      this._videoWatch?.disconnect();"));
 });
 
-test('1.2.16：双层子项随开关置灰，文案与当前实现一致', () => {
+test('1.2.16：分层子项随层数置灰，文案与当前实现一致', () => {
   const fn = popup.match(/ {2}function updateDualState\(\) \{([\s\S]*?)\n {2}\}/);
   assert.ok(fn, 'updateDualState 应存在');
   assert.ok(/el\.dualDetail\.disabled = !on/.test(fn[1]), '双层关闭时细节增益应禁用');
@@ -744,8 +744,11 @@ test('1.2.16：双层子项随开关置灰，文案与当前实现一致', () =>
 
   // 1.2.15 修复后 base 不再预压，白点不再下降 —— 旧文案必须删掉，否则前后矛盾
   assert.ok(!/白点会从 0\.99 降到约 0\.95/.test(popupHtml), '过期文案应移除');
-  assert.ok(/base 与单层一致/.test(popupHtml));
-  assert.ok(/只在「双层合成」开启时生效/.test(popupHtml), '细节增益需说明生效条件');
+  assert.ok(/低频走完整色调映射/.test(popupHtml));
+  assert.ok(/只在分层合成层数大于 1 时生效/.test(popupHtml), '细节增益需说明生效条件');
+  // 层数滑块是唯一入口，旧的双层开关已去掉
+  assert.ok(!popupHtml.includes('dual-layer-toggle'), '不应再保留重复的双层开关');
+  assert.ok(!popup.includes('dualLayerToggle'), 'popup.js 不应再引用旧开关');
   assert.ok(/排在软膝\/高光上限之后/.test(popupHtml), '整体强度需说明作用位置');
 });
 
