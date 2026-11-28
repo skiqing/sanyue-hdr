@@ -16,13 +16,25 @@ function scaleForSize(settings, w, h) {
 const EXTERNAL_RETRY_BASE_MS = 60000;
 const EXTERNAL_RETRY_MAX_MS = 600000;
 
-// ★ 1.2.63：external 纹理顶部的补齐行数（实测值，不是推导值）。
-//   1080p / B站 MSE 源：纹理首部有 16 行是 YUV 补齐（chroma 清零 → 纯绿）。
-//   1.2.62 按 align16 推出 8 行，裁完还剩半条 —— 因为真值就是 16。
-//   为什么推不出来：1080 的 coded 高度是 1088（8 行），但可见区又被下移了 8 行，
-//   两段合计 16 行落在纹理首部。这个偏移只有实测才能确定。
-//   16 对齐的高度（720 / 2160）没有补齐行，一个像素都不裁。
-const EXT_PAD_TOP = 16;
+// ★ 1.2.64：补齐行改成 GPU 实测，不再用常量。
+//   1.2.62 按 align16 推 8 行（裁完还剩半条），1.2.63 换成手工实测的 16 行 ——
+//   两者都只对「被测过的那一种源」成立。换机器、换编码器、换平台，coded 高度
+//   与 visibleRect 的偏移都可能不同，常量一定会错一次，而错一次的代价是整幅
+//   画面平移 + 纵向拉伸（比顶部一条绿线严重得多）。
+//   补齐行的物理特征很稳定：色度平面被清零 → 转 RGB 是纯绿，且整行均匀。
+//   做法：把纹理首/尾各 32 行渲染到离屏目标读回来，数「整行绿偏」的行数。
+//   探不到时一律不裁 —— 宁可留一条绿线，不可让画面错位。
+const PAD_PROBE_COLS = 32;
+const PAD_PROBE_ROWS = 32;
+// uniform 数组下标（顺序由 shaders.js 的 UNIFORM_FIELDS 决定，测试钉住）
+const UF_EXPOSURE = 0;
+const UF_SATURATION = 1;
+const UF_SKIP_SATURATION = 3;
+const UF_UV_SCALE_X = 24;
+const UF_UV_SCALE_Y = 25;
+const UF_UV_OFFSET_X = 26;
+const UF_UV_OFFSET_Y = 27;
+const UF_OUTPUT_GAIN = 36;
 
 // ★ 1.2.54：落后速率的测量窗口。
 //   太短时整数帧的抖动会被读成掉队（±1 帧 / 2s = ±0.5 帧/秒）；
@@ -401,25 +413,246 @@ class VideoRenderer {
   //   唯一不依赖 Chrome 内部实现的办法是按编码对齐推算：texH = align16(可见高)。
   //   多出的行落在哪一侧 API 不会说，按实测（绿边出现在上沿）算在顶部；
   //   probe 可信时以它的 visibleRect 为准 —— 那是真实答案。
-  // ★ 1.2.63：补齐行改成实测 16 行，并把「纹理高度」改成「可见区 + 顶部补齐」。
-  //   旧模型把 align16(h) 当纹理高度 → top=8、texH=1088，采样窗 [8,1088] 与真实
-  //   可见区 [16,1096] 差了整整 8 行：上方留 8 行绿（"半条"）、画面整体上移 8 行、
-  //   底部 8 行画面被吃掉。上移 8 行落在渐变/圆弧上就是一道横向台阶（"分层"）。
-  //   新模型让采样窗严格等于可见区，三者同时消失，且不依赖纹理的真实高度 ——
-  //   只要它 ≥ top + h（16 行绿 + 1080 行画面 = 1096），采样就不会越界。
+  // ★ 1.2.64：补齐行的唯一来源是实测（_padUV）。没有测量结果就不裁。
+  //   1.2.63 的模型本身是对的（采样窗 = 可见区），错的只是那个 16 —— 它是常量。
+  //   现在 top/bottom 用 uv 表达，采样时完全不需要知道纹理真实高度，
+  //   只在显示时按「内容占可见高度」反推 texH，把 uv 换算成行给人看。
   _externalPad() {
     const h = this.video?.videoHeight || this._srcH || 0;
-    if (!this.useExternalTexture || !h) return { texH: 0, top: 0, bottom: 0 };
+    const none = { texH: 0, top: 0, bottom: 0, topUV: 0, bottomUV: 0, measured: false };
+    if (!this.useExternalTexture || !h) return none;
     const probe = this.probe || {};
     const probeH = probe.visibleHeight || 0;
+    // 探针（VideoFrame）能给出 visibleRect 时优先用它：那是解码器自己报的偏移，
+    // 比像素测量更权威（像素测量只能看到「绿」，看不到「为什么绿」）。
     if (probe.padded && probe.codedHeight > h && Math.abs(probeH - h) <= 1) {
       const top = Math.max(0, Math.min(probe.visibleTop || 0, probe.codedHeight - h));
-      return { texH: probe.codedHeight, top, bottom: probe.codedHeight - h - top };
+      return {
+        texH: probe.codedHeight,
+        top,
+        bottom: probe.codedHeight - h - top,
+        topUV: top / probe.codedHeight,
+        bottomUV: (probe.codedHeight - h - top) / probe.codedHeight,
+        measured: true,
+      };
     }
-    // 16 对齐就没有补齐行，不裁 —— 裁了就是白扔画面。
-    if (h % 16 === 0) return { texH: h, top: 0, bottom: 0 };
-    const top = EXT_PAD_TOP;
-    return { texH: top + h, top, bottom: 0 };
+    // 16 对齐的高度没有补齐行，一个像素都不裁（4K / 720p 走这里）。
+    if (h % 16 === 0) return { texH: h, top: 0, bottom: 0, topUV: 0, bottomUV: 0, measured: true };
+    const uv = this._padUV;
+    if (!uv || !(uv.top > 0 || uv.bottom > 0)) {
+      return { texH: h, top: 0, bottom: 0, topUV: 0, bottomUV: 0, measured: false };
+    }
+    const visScale = Math.max(0.05, 1 - uv.top - uv.bottom);
+    const texH = Math.round(h / visScale);
+    const top = Math.round(uv.top * texH);
+    return {
+      texH,
+      top,
+      bottom: Math.max(0, texH - h - top),
+      topUV: uv.top,
+      bottomUV: uv.bottom,
+      measured: true,
+    };
+  }
+
+  // ★ 1.2.64：探一次补齐行。只在「外部纹理 + 高度非 16 对齐」时可能发生，
+  //   每次源尺寸变化跑一遍（32×32 像素 ×2），失败重试 3 次后放弃并保持不裁。
+  _maybeProbePad(srcW, srcH) {
+    const h = srcH || 0;
+    if (!this.useExternalTexture || !h) return;
+    if (h % 16 === 0) {
+      this._padUV = null;
+      this._padProbeKey = null;
+      this._padProbeState = 'skip';
+      return;
+    }
+    // 键里必须带源地址：同为 1080p 的两个片源，编码不同则补齐行数可能不同
+    // （H.264 常见 16 行，HEVC 可能 0 行）。只按尺寸缓存会跨集沿用旧测量。
+    const srcUrl = this.video?.currentSrc || this.video?.src || '';
+    const key = srcUrl + '|' + srcW + 'x' + h;
+    if (this._padProbeKey === key) return;
+    this._padProbeKey = key;
+    this._padProbeRetries = 0;
+    this._padUV = null;                 // 源变了，上一份测量作废
+    this._padProbeState = 'running';
+    // 等解码器出第一帧：importExternalTexture 在没有可用帧时会抛，属于正常时序。
+    this._schedulePadProbe(key, 60);
+  }
+
+  _schedulePadProbe(key, delay) {
+    if (this._padProbeTimer) clearTimeout(this._padProbeTimer);
+    this._padProbeTimer = setTimeout(() => {
+      this._padProbeTimer = null;
+      this._runPadProbe(key);
+    }, delay);
+  }
+
+  async _runPadProbe(key) {
+    if (this.destroyed || key !== this._padProbeKey) return;
+    const shared = this.shared;
+    if (!shared || shared._disposed || typeof shared.withProbeLock !== 'function') return;
+    let top = 0;
+    let bottom = 0;
+    let ok = false;
+    try {
+      const res = await shared.withProbeLock(async () => ({
+        top: await this._probePadStrip(1),
+        bottom: await this._probePadStrip(-1),
+      }));
+      if (res) {
+        top = res.top || 0;
+        bottom = res.bottom || 0;
+        ok = true;
+      }
+    } catch (e) {
+      ok = false;
+    }
+    if (this.destroyed || key !== this._padProbeKey) return;
+    if (!ok) {
+      this._padProbeRetries = (this._padProbeRetries || 0) + 1;
+      if (this._padProbeRetries <= 3) {
+        this._schedulePadProbe(key, 400 * this._padProbeRetries);
+        return;
+      }
+      this._padProbeState = 'failed';
+      this._padUV = null;
+      return;
+    }
+    // 整条探针都是绿 → 不可信（纯绿画面，或采样越界），退回不裁
+    if (top >= PAD_PROBE_ROWS || bottom >= PAD_PROBE_ROWS ||
+        top + bottom >= PAD_PROBE_ROWS) {
+      top = 0;
+      bottom = 0;
+    }
+    const h = this._srcH || this.video?.videoHeight || 1080;
+    // 探针把 32 行铺在 32/texH0 的 uv 区间里 → 每行占 1/texH0。
+    // texH0 只用来把「行」换算成 uv，纹理真实高度不需要知道。
+    const texH0 = Math.max(16, Math.ceil(h / 16) * 16);
+    const perRow = 1 / texH0;
+    this._padUV = (top || bottom)
+      ? { top: top * perRow, bottom: bottom * perRow }
+      : null;
+    this._padProbeState = 'done';
+    this._padRows = { top, bottom };
+    this._updateCanvasSize();
+    this._updateUniformBuffer(true);
+    this._requestRepaint();
+  }
+
+  // 渲染纹理首（dir>0）或尾（dir<0）32 行并读回，返回「从边缘起连续绿偏的行数」
+  async _probePadStrip(dir) {
+    const shared = this.shared;
+    const pipeline = shared.getProbePipeline(this.useExternalTexture);
+    if (!pipeline) return 0;
+    const W = PAD_PROBE_COLS;
+    const H = PAD_PROBE_ROWS;
+    const { texture, buffer } = shared.getProbeTargets();
+    if (!this._probeUniform) {
+      this._probeUniform = this.device.createBuffer({
+        size: UNIFORM_BYTES,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+    }
+    const data = new Float32Array(UNIFORM_FLOATS);
+    const lutReady = shared.toneLut.update(this.settings.bt2446a);
+    computeUniformData(this.settings, W, H, 1 / W, 1 / H, 0, null, data, {
+      outputIsHDR: true,
+      hdrMode: this.hdrMode,
+      inputBT2020: this.probe?.bt2020 === true,
+      lutReady,
+    });
+    // 纯测量：去掉曝光 / 饱和度 / 整体增益，只看解码结果的色相
+    data[UF_EXPOSURE] = 1.0;
+    data[UF_SATURATION] = 1.0;
+    data[UF_SKIP_SATURATION] = 1.0;
+    data[UF_OUTPUT_GAIN] = 1.0;
+    // uv 覆盖首（或尾）32 行：每行 1/texH0，行内整宽
+    const h = this._srcH || this.video?.videoHeight || 1080;
+    const texH0 = Math.max(16, Math.ceil(h / 16) * 16);
+    data[UF_UV_SCALE_X] = 1.0;
+    data[UF_UV_OFFSET_X] = 0.0;
+    data[UF_UV_SCALE_Y] = dir * (H / texH0);
+    data[UF_UV_OFFSET_Y] = dir > 0 ? 0.0 : 1.0;
+    this.device.queue.writeBuffer(this._probeUniform, 0, data);
+
+    let bindGroup;
+    if (this.useExternalTexture) {
+      const ext = this.device.importExternalTexture({ source: this.video });
+      bindGroup = this.device.createBindGroup({
+        layout: shared.getExternalLayout(),
+        entries: [
+          { binding: 0, resource: ext },
+          { binding: 1, resource: shared.sampler },
+          { binding: 2, resource: { buffer: this._probeUniform } },
+          { binding: 3, resource: shared.toneLut.view },
+          { binding: 4, resource: shared.toneLut.sampler },
+        ],
+      });
+    } else {
+      if (!this.videoTexture) return 0;
+      bindGroup = this.device.createBindGroup({
+        layout: shared.getCopyLayout(),
+        entries: [
+          { binding: 0, resource: this.videoTexture.createView() },
+          { binding: 1, resource: shared.sampler },
+          { binding: 2, resource: { buffer: this._probeUniform } },
+          { binding: 3, resource: shared.toneLut.view },
+          { binding: 4, resource: shared.toneLut.sampler },
+        ],
+      });
+    }
+
+    const encoder = this.device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{
+        view: texture.createView(),
+        loadOp: 'clear',
+        storeOp: 'store',
+        clearValue: { r: 0, g: 0, b: 0, a: 1 },
+      }],
+    });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.draw(3);
+    pass.end();
+    encoder.copyTextureToBuffer(
+      { texture },
+      { buffer, bytesPerRow: W * 8, rowsPerImage: H },
+      { width: W, height: H, depthOrArrayLayers: 1 }
+    );
+    this.device.queue.submit([encoder.finish()]);
+
+    await buffer.mapAsync(GPUMapMode.READ);
+    const u16 = new Uint16Array(buffer.getMappedRange().slice(0));
+    buffer.unmap();
+    return this._countGreenRows(u16, W, H);
+  }
+
+  // 补齐行 = 色度平面被清零 → 转 RGB 是纯绿。判据用「色相 + 整行一致」，
+  // 不用固定色值：补齐行的亮度会跟着最后一行画面走（有的很亮，有的接近黑），
+  // 但 R/B 恒近 0、G 明显更高。整行 32 列都要满足，避免把绿色画面当成补齐。
+  _countGreenRows(u16, W, H) {
+    // R/B 必须几乎为 0（8bit 下 < 1），G 只要不为黑 —— 补齐行的亮度会跟最后一行
+    // 画面走，从接近黑到很亮都可能，钉死色值必然漏判。
+    const RB_MAX = 0.004;
+    const G_MIN = 0.003;
+    let n = 0;
+    for (let y = 0; y < H; y++) {
+      let all = true;
+      for (let x = 0; x < W; x++) {
+        const i = (y * W + x) * 4;
+        const r = halfToFloat(u16[i]);
+        const b = halfToFloat(u16[i + 2]);
+        const g = halfToFloat(u16[i + 1]);
+        if (!(r < RB_MAX && b < RB_MAX && g > G_MIN)) {
+          all = false;
+          break;
+        }
+      }
+      if (!all) break;
+      n++;
+    }
+    return n;
   }
 
   _updateCanvasSize() {
@@ -489,16 +722,19 @@ class VideoRenderer {
     const left = videoRect.left + borderX - containerRect.left + offsetX;
     const top = videoRect.top + borderY - containerRect.top + offsetY;
 
-    // ★ 1.2.63：只采可见区。external 纹理含补齐行时，把 uv 的纵向范围收进
-    //   visibleRect —— 绿边从源头消失，同时保证采样窗 = 可见区（1.2.62 用 8 行
-    //   时窗口整体错位 8 行，表现为顶部剩半条绿 + 画面横向台阶）。
+    // ★ 1.2.64：只采可见区，全部用 uv 表达 —— 不依赖纹理真实高度。
+    //   采样窗严格等于 [topUV, 1 - bottomUV]：既不缺行（绿线），也不越界（错位）。
+    //   offset 要一起乘 visScale，否则 contain 留边时窗口会多移一点。
     const pad = this._externalPad();
-    if (pad.texH > 0 && (pad.top > 0 || pad.bottom > 0)) {
-      const visH = Math.max(1, pad.texH - pad.top - pad.bottom);
-      uvScaleY *= visH / pad.texH;
-      uvOffsetY += pad.top / pad.texH;
+    if (pad.measured && (pad.topUV > 0 || pad.bottomUV > 0)) {
+      const visScale = 1 - pad.topUV - pad.bottomUV;
+      uvScaleY *= visScale;
+      uvOffsetY = uvOffsetY * visScale + pad.topUV;
     }
     this._extPad = pad;
+
+    // ★ 1.2.64：源尺寸变了就重新实测一次补齐行（每源 2 个 32×32 的离屏 pass）
+    this._maybeProbePad(srcW, srcH);
 
     const prevUV = this._uvParams;
     this._uvParams = { scaleX: uvScaleX, scaleY: uvScaleY, offsetX: uvOffsetX, offsetY: uvOffsetY };
@@ -1160,6 +1396,10 @@ class VideoRenderer {
       extPadTop: pad.top || 0,
       extPadBottom: pad.bottom || 0,
       extPadCoded: pad.texH || 0,
+      // ★ 1.2.64：补齐行是实测还是未知。未知时一个像素都不裁，绿线会留着 ——
+      //   「没裁」和「不该裁」必须能分开，否则又是一句「未检出」。
+      extPadMeasured: !!pad.measured,
+      padProbe: this._padProbeState || 'idle',
       greenRows: this._cropDetected ? (this._cropTopPx || 0) : null,
       manualCrop: Math.round(this.settings?.cropTopPx || 0),
       hdrMode: this.hdrMode,
@@ -1880,6 +2120,11 @@ class VideoRenderer {
       const cancel = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout;
       try { cancel(this._repaintHandle); } catch {}
       this._repaintHandle = 0;
+    }
+    // ★ 1.2.64：补齐行探针是延迟任务，销毁后不能再去碰 device
+    if (this._padProbeTimer) {
+      clearTimeout(this._padProbeTimer);
+      this._padProbeTimer = null;
     }
     if (this.video && this._videoResizeHandler) {
       this.video.removeEventListener('loadedmetadata', this._videoResizeHandler);

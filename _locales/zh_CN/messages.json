@@ -665,11 +665,19 @@
    },
    "diagPaddedModel": {
       "description": "Diagnostics (1.2.62)",
-      "message": "是 · 顶部裁 {n} 行（实测）"
+      "message": "是 · 顶部裁 {n} 行（GPU 实测）"
+   },
+   "diagPaddedProbing": {
+      "description": "Diagnostics (1.2.64)",
+      "message": "测量中…"
+   },
+   "diagPaddedProbeFail": {
+      "description": "Diagnostics (1.2.64)",
+      "message": "未测到 · 未裁（保留原样）"
    },
    "diagPaddedModelBottom": {
       "description": "Diagnostics (1.2.62)",
-      "message": "是 · 底部裁 {n} 行"
+      "message": "是 · 底部裁 {n} 行（GPU 实测）"
    },
    "diagGreenTrimmed": {
       "description": "Diagnostics (1.2.62)",

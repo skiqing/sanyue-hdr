@@ -1851,11 +1851,17 @@
         paddedText = diagFill(tr('diagPaddedYes', '是 · {coded} → {visible}'),
           { coded: v.coded || '?', visible: v.visible || '?' });
       } else if (v.extPadTop > 0) {
-        paddedText = diagFill(tr('diagPaddedModel', '是 · 顶部裁 {n} 行（16 对齐推定）'),
+        paddedText = diagFill(tr('diagPaddedModel', '是 · 顶部裁 {n} 行（GPU 实测）'),
           { n: v.extPadTop });
       } else if (v.extPadBottom > 0) {
-        paddedText = diagFill(tr('diagPaddedModelBottom', '是 · 底部裁 {n} 行'),
+        paddedText = diagFill(tr('diagPaddedModelBottom', '是 · 底部裁 {n} 行（GPU 实测）'),
           { n: v.extPadBottom });
+      } else if (v.padProbe === 'running') {
+        // ★ 1.2.64：补齐行是实测的，测量还没回来时不能报「否」——那会被读成
+        //   「已确认没有补齐」，而实际上此时一个像素都没裁。
+        paddedText = tr('diagPaddedProbing', '测量中…');
+      } else if (v.padProbe === 'failed') {
+        paddedText = tr('diagPaddedProbeFail', '未测到 · 未裁（保留原样）');
       } else {
         paddedText = tr('diagPaddedNo', '否');
       }

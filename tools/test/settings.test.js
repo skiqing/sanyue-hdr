@@ -4660,89 +4660,140 @@ test('1.2.61 契约：峰值只在离群时出现，语言包与弹窗同步', (
   assert.match(page, /procN/);
 });
 
-// ---------- 1.2.62：external 纹理的补齐行 ----------
+// ---------- 1.2.64：补齐行由 GPU 实测，不再有常量 ----------
 
-test('1.2.62 行为：补齐行按 16 对齐推算，4K/720 不动，非 external 一律不裁', () => {
+// float32 → float16 位模式（测试里要造 rgba16float 的回读数据）
+function toHalf(v) {
+  const f32 = new Float32Array([v]);
+  const u32 = new Uint32Array(f32.buffer)[0];
+  const sign = (u32 >>> 16) & 0x8000;
+  let exp = ((u32 >>> 23) & 0xff) - 127 + 15;
+  const frac = u32 & 0x7fffff;
+  if (exp <= 0) return sign;
+  if (exp >= 31) return sign | 0x7c00;
+  return sign | (exp << 10) | (frac >>> 13);
+}
+
+test('1.2.64 行为：没有实测结果就一个像素都不裁，有结果才按行裁', () => {
   const R = loadRenderRuntime();
   const pad = R.VideoRenderer.prototype._externalPad;
   const mk = (o) => Object.assign({ useExternalTexture: true, probe: {} }, o);
-  // vm 里造出来的对象原型与测试域不同，逐个字段比，不用 deepEqual
-  const eq = (got, texH, top, bottom, msg) => {
-    assert.equal(got.texH, texH, msg + ' texH');
-    assert.equal(got.top, top, msg + ' top');
-    assert.equal(got.bottom, bottom, msg + ' bottom');
+
+  // 1.2.63 在这里返回「顶部裁 16」，而 16 只是个常量：换个源就可能裁错，
+  // 而裁错的代价是整幅画面平移 + 纵向拉伸。未测到 → 不裁。
+  const unknown = pad.call(mk({ video: { videoHeight: 1080 }, _srcH: 1080 }));
+  assert.equal(unknown.top, 0, '未测到不得裁');
+  assert.equal(unknown.topUV, 0);
+  assert.equal(unknown.measured, false, '必须能区分「没裁」与「不该裁」');
+
+  // 实测：1096 行纹理里顶部 16 行是补齐 → 采样窗 [16/1096, 1]
+  const measured = pad.call(mk({
+    video: { videoHeight: 1080 }, _srcH: 1080, _padUV: { top: 16 / 1088, bottom: 0 },
+  }));
+  assert.equal(measured.measured, true);
+  assert.equal(measured.top, 16, '实测 16 行 → 显示也是 16 行');
+  assert.equal(measured.bottom, 0);
+  // texH 由「内容占可见高度」反推：1080 / (1 - 16/1088)
+  assert.ok(Math.abs(measured.texH - 1096) <= 1, 'texH 反推值 ' + measured.texH);
+  assert.ok(Math.abs(measured.topUV - 16 / 1088) < 1e-9);
+
+  // 底部补齐同样支持
+  const bottom = pad.call(mk({
+    video: { videoHeight: 1080 }, _srcH: 1080, _padUV: { top: 0, bottom: 8 / 1088 },
+  }));
+  assert.equal(bottom.top, 0);
+  assert.equal(bottom.bottom, 8);
+
+  // 16 对齐的高度本来就没有补齐行：不裁，且算「已确认」
+  for (const h of [720, 2160]) {
+    const p = pad.call(mk({ video: { videoHeight: h }, _srcH: h, _padUV: { top: 0.5, bottom: 0 } }));
+    assert.equal(p.top, 0, h + ' 不该被裁');
+    assert.equal(p.measured, true, h + ' 属于「已确认无需裁」');
+  }
+  // 非 external 路径没有补齐行，更不该裁
+  assert.equal(pad.call(mk({
+    video: { videoHeight: 1080 }, useExternalTexture: false, _padUV: { top: 0.02, bottom: 0 },
+  })).top, 0);
+});
+
+test('1.2.64 行为：_countGreenRows 只数「从边缘起连续、整行绿偏」的行', () => {
+  const R = loadRenderRuntime();
+  const count = R.VideoRenderer.prototype._countGreenRows;
+  const W = 8;
+  const H = 8;
+
+  const build = (rows) => {
+    const u16 = new Uint16Array(W * H * 4);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const i = (y * W + x) * 4;
+        const px = rows[y] || [0.2, 0.4, 0.7];
+        u16[i] = toHalf(px[0]);
+        u16[i + 1] = toHalf(px[1]);
+        u16[i + 2] = toHalf(px[2]);
+        u16[i + 3] = toHalf(1);
+      }
+    }
+    return u16;
   };
 
-  // B 站 1080p：实测顶部 16 行补齐（裁 8 行只剩半条绿线，真值就是 16）
-  eq(pad.call(mk({ video: { videoHeight: 1080 }, _srcH: 1080 })), 1096, 16, 0, '1080p');
-  // 4K 2160 已经 16 对齐，不能动 —— 动了就是白裁一行画质
-  eq(pad.call(mk({ video: { videoHeight: 2160 } })), 2160, 0, 0, '4K');
-  eq(pad.call(mk({ video: { videoHeight: 720 } })), 720, 0, 0, '720p');
-  // 直拷/快照没有外部纹理，裁了就会切掉真画面
-  eq(pad.call(mk({ video: { videoHeight: 1080 }, useExternalTexture: false })), 0, 0, 0, '非 external');
-  eq(pad.call(mk({ video: {}, _srcH: 0 })), 0, 0, 0, '无元数据');
+  // 顶部 3 行补齐，亮度各不相同（补齐行的亮度跟着最后一行画面走）
+  assert.equal(count.call({}, build([[0, 0.2, 0], [0, 0.6, 0], [0, 0.03, 0], [0.3, 0.3, 0.3]]), W, H), 3);
+  assert.equal(count.call({}, build([[0, 0.9, 0], [0.3, 0.3, 0.3]]), W, H), 1);
+  assert.equal(count.call({}, build([[0.3, 0.3, 0.3]]), W, H), 0, '没有补齐行 → 0');
 
-  // probe 可信时以 visibleRect 为准：顶部偏移 8 → 裁顶部
-  eq(pad.call(mk({
-    video: { videoHeight: 1080 },
-    probe: { padded: true, codedHeight: 1088, visibleHeight: 1080, visibleTop: 8 },
-  })), 1088, 8, 0, 'probe 顶部');
-  // visibleRect 顶对齐 → 补齐在底部
-  eq(pad.call(mk({
-    video: { videoHeight: 1080 },
-    probe: { padded: true, codedHeight: 1088, visibleHeight: 1080, visibleTop: 0 },
-  })), 1088, 0, 8, 'probe 底部');
+  // 一行里只要有一列不是绿的，这一行就不算 —— 防止把绿色画面当成补齐
+  const oneOff = build([[0, 0.5, 0], [0, 0.5, 0], [0.9, 0.1, 0.1]]);
+  assert.equal(count.call({}, oneOff, W, H), 2, '第三行是红色内容，必须停在那里');
+
+  // 灰阶（R≈B≈G）不是补齐：色度没被清零时不会偏绿
+  assert.equal(count.call({}, build([[0.5, 0.5, 0.5]]), W, H), 0);
 });
 
-test('1.2.63 行为：采样窗严格等于可见区 —— 不缺行也不越界', () => {
-  const R = loadRenderRuntime();
-  const pad = R.VideoRenderer.prototype._externalPad;
-  const cases = [
-    [1080, 1096, 16],
-    [2160, 2160, 0],
-    [720, 720, 0],
-    [1080 - 4, 1092, 16],   // 任意非 16 对齐的高度
-  ];
-  for (const [h, texH, top] of cases) {
-    const p = pad.call({ useExternalTexture: true, probe: {}, video: { videoHeight: h } });
-    assert.equal(p.texH, texH, h + ' texH');
-    assert.equal(p.top, top, h + ' top');
-    // uv 映射后，输出 0..1 恰好覆盖 [top, top + h] —— 这是「不再错位」的判据
-    const scaleY = (p.texH - p.top - p.bottom) / p.texH;
-    const offsetY = p.top / p.texH;
-    assert.ok(Math.abs(scaleY * p.texH - h) < 1e-9, h + ' 采样高度必须等于源高');
-    assert.ok(Math.abs(offsetY * p.texH - top) < 1e-9, h + ' 采样起点必须等于补齐行数');
-    assert.ok((offsetY + scaleY) * p.texH <= p.texH + 1e-9, h + ' 不得越出纹理尾部');
-  }
-  // 裁 16 行必须来自常量，不能又写死成 align16
-  assert.match(read('src/content/renderers.js'), /const EXT_PAD_TOP = 16;/);
-});
-
-test('1.2.63 契约：uv 纵向范围必须收进 visibleRect，诊断与弹窗同步', () => {
+test('1.2.64 契约：探针走共享离屏通路、有重试与不裁兜底，诊断与弹窗同步', () => {
   const renderers = read('src/content/renderers.js');
-  // 采样范围收缩：scaleY 乘可见占比、offsetY 加顶部偏移
-  assert.match(renderers, /uvScaleY \*= visH \/ pad\.texH;/);
-  assert.match(renderers, /uvOffsetY \+= pad\.top \/ pad\.texH;/);
-  // uv 变了但画布尺寸没变时，必须强制刷新 uniform，否则裁切下一帧才生效
-  assert.match(renderers, /if \(this\.pipeline && prevUV &&/);
+
+  // 常量必须已经消失 —— 它的存在本身就是「靠猜」的证据
+  assert.ok(renderers.indexOf('EXT_PAD_TOP') < 0, '不许再留补齐行常量');
+  // 探针要复用共享的离屏目标与串行锁，不能自己再建一套
+  assert.match(renderers, /shared\.withProbeLock\(/);
+  assert.match(renderers, /getProbeTargets\(\)/);
+  assert.match(renderers, /getProbePipeline\(this\.useExternalTexture\)/);
+  assert.match(renderers, /importExternalTexture\(\{ source: this\.video \}\)/);
+  // 探针写 uniform 的下标必须与 UNIFORM_FIELDS 对得上
+  const R = loadRenderRuntime();
+  assert.equal(R.U.uvScaleX, 24);
+  assert.equal(R.U.uvScaleY, 25);
+  assert.equal(R.U.uvOffsetX, 26);
+  assert.equal(R.U.uvOffsetY, 27);
+  assert.equal(R.U.outputGain, 36);
+  // 失败要重试，最终失败也必须保持「不裁」
+  assert.match(renderers, /_padProbeRetries <= 3/);
+  assert.match(renderers, /this\._padUV = null;/);
+
+  // 采样窗用 uv 表达，offset 一起乘 visScale（contain 留边时不多移）
+  assert.match(renderers, /uvScaleY \*= visScale;/);
+  assert.match(renderers, /uvOffsetY = uvOffsetY \* visScale \+ pad\.topUV;/);
 
   const d0 = renderers.indexOf('  readDiagnostics() {');
   const d1 = renderers.indexOf('  destroy() {', d0);
   const diagBlock = renderers.slice(d0, d1);
-  for (const f of ['extPadTop', 'extPadBottom', 'extPadCoded']) {
+  for (const f of ['extPadTop', 'extPadBottom', 'extPadMeasured', 'padProbe']) {
     assert.ok(diagBlock.indexOf(f) >= 0, '诊断缺 ' + f);
   }
 
   const popup = read('src/popup/popup.js');
-  assert.match(popup, /diagPaddedModel/);
-  assert.match(popup, /diagGreenTrimmed/);
-  // 绿边的说明必须排在「未检出 · 仅可见区」之前，否则新读数被旧文案盖住
+  assert.match(popup, /diagPaddedProbing/);
+  assert.match(popup, /diagPaddedProbeFail/);
+  // 绿边的说明必须排在「未检出 · 仅可见区」之前
   assert.ok(popup.indexOf('diagGreenTrimmed') < popup.indexOf('diagGreenVisibleOnly'));
 
   const zh = JSON.parse(read('_locales/zh_CN/messages.json'));
   const en = JSON.parse(read('_locales/en/messages.json'));
   assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
-  for (const k of ['diagPaddedModel', 'diagPaddedModelBottom', 'diagGreenTrimmed']) {
+  for (const k of ['diagPaddedModel', 'diagPaddedModelBottom', 'diagPaddedProbing',
+    'diagPaddedProbeFail', 'diagGreenTrimmed']) {
     assert.ok(zh[k] && en[k], '语言包缺少 ' + k);
   }
+  assert.match(zh.diagPaddedModel.message, /GPU 实测/);
 });

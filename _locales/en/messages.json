@@ -665,11 +665,19 @@
    },
    "diagPaddedModel": {
       "description": "Diagnostics (1.2.62)",
-      "message": "yes · trims {n} rows top (measured)"
+      "message": "yes · trims {n} rows top (GPU measured)"
+   },
+   "diagPaddedProbing": {
+      "description": "Diagnostics (1.2.64)",
+      "message": "measuring…"
+   },
+   "diagPaddedProbeFail": {
+      "description": "Diagnostics (1.2.64)",
+      "message": "not measured · not cropped"
    },
    "diagPaddedModelBottom": {
       "description": "Diagnostics (1.2.62)",
-      "message": "yes · trims {n} rows bottom"
+      "message": "yes · trims {n} rows bottom (GPU measured)"
    },
    "diagGreenTrimmed": {
       "description": "Diagnostics (1.2.62)",
