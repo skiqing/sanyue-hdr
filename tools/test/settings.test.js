@@ -4917,6 +4917,10 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
   // 3/4 层走 H/V 可分离 5-tap + 两级 mip 金字塔，不再在 2r/4r 上做 9-tap 双边
   assert.match(shader, /const makePyramidShader = \(sourceDecl, sampleExpr\)/);
   assert.match(shader, /textureSampleBaseClampToEdge\(srcTex, pSampler/);
+  // 可分离双边：空间权重 × 亮度范围权重；亮度写三通道，避免下级再乘 0.2126
+  assert.match(shader, /exp\(-dl \* dl \* inv\)/);
+  assert.match(shader, /vec4<f32>\(v, v, v, 1\.0\)/);
+  assert.match(shader, /bt2446aByBase\(c, toneBase\)/);
   assert.match(shader, /@group\(0\) @binding\(5\) var pyramidL1/);
   assert.match(shader, /applyOutputStage\(color, imgBase, imgOrigLuma, imgCascade\)/);
   const sharedRes = read('src/content/shared-resources.js');

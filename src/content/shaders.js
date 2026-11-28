@@ -338,7 +338,7 @@ if (midToneLift > 0.001 && outputLuma > 1e-5) {
 return result;
 }
 
-fn applyColorPipeline(color: vec3<f32>, coords: vec2<f32>, base: f32) -> vec3<f32> {
+fn applyColorPipeline(color: vec3<f32>, coords: vec2<f32>, base: f32, toneBase: f32) -> vec3<f32> {
 var c = color * uniforms.exposureMultiplier;
 if (uniforms.useBT2446a > 0.5) {
   if (uniforms.useLUT > 0.5) {
@@ -346,7 +346,8 @@ if (uniforms.useBT2446a > 0.5) {
     if (uniforms.dualLayerEnabled > 0.5) {
       if (uniforms.dualLayerMode > 0.5) {
         // 只做 base 的色调映射；detail 由 fragmentMain 在末端压缩之后叠加
-        c = bt2446aByBase(c, base);
+        // 3/4 层用更粗的低频做色调映射：暗部按大范围邻域抬升，细节带仍在末端补回。
+        c = bt2446aByBase(c, toneBase);
       } else {
         c = bt2446aDualLayer(c);
       }
@@ -882,7 +883,7 @@ return acc / wsum;
 
 // ★ 1.3.1：N 层合成。fineBase 是已算好的尺度 1 低频；新增层用更粗尺度的
 // 带通残差叠加，toneAt 仍按 fineBase 查表 —— 改层数不改变整体亮度。
-// 增量增益按 1/2、1/4 递减，避免多尺度把同一条边缘叠成光晕。
+// 带通增益 1.2 / 0.8 由光栅实测标定（check-dual-output D 段）：锐度上升且不越界。
 fn cascadeExtraDetail(uv: vec2<f32>, fineBase: f32, layers: f32) -> f32 {
 var extra = 0.0;
 if (layers > 2.5) {
@@ -897,13 +898,26 @@ return extra;
 }
 `;
 
-// ★ 1.3.1：金字塔预处理着色器。H/V 两次 5-tap 可分离高斯，分辨率逐级减半，
-//   代替原先在 3/4 层里对源纹理做 2r / 4r 的 9-tap 双边采样（18~27 taps → 10 taps + 2 次纹理读）。
-//   PUniforms: step = 源纹理 UV 步长；invTarget = 目标尺寸倒数。
-const makePyramidShader = (sourceDecl, sampleExpr) => `
+// ★ 1.3.1：金字塔预处理着色器。H/V 两次 5-tap **可分离双边**滤波，分辨率逐级减半。
+//   普通高斯会跨边缘取样，band-pass 残差里混进「一边变亮一边变暗」的伪影 → 3/4 层发糊。
+//   这里把空间权重（1-4-6-4-1）乘上亮度范围权重 exp(-ΔL²/2σ²)，跨边缘的邻居自动失效，
+//   与旧 9-tap 双边同构；代价仍是每像素 10 次采样 + 2 次纹理读。
+//   PUniforms: step = UV 步长；invTarget = 目标尺寸倒数。
+const makePyramidShader = (sourceDecl, sampleExpr) => {
+  const tap = (offset, weight) => `
+  {
+    let sp = ${sampleExpr('uv' + offset)};
+    let dl = lum(sp) - Lc;
+    let w = ${weight}.0 * exp(-dl * dl * inv);
+    acc += sp * w;
+    wsum += w;
+  }`;
+  return `
 struct PUniforms {
   step: vec2<f32>,
   invTarget: vec2<f32>,
+  uvScale: vec2<f32>,
+  uvOffset: vec2<f32>,
 }
 @group(0) @binding(0) ${sourceDecl}
 @group(0) @binding(1) var pSampler: sampler;
@@ -921,17 +935,22 @@ fn lum(c: vec3<f32>) -> f32 {
 
 @fragment
 fn fragmentMain(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-  let uv = pos.xy * p.invTarget;
+  // 与主 pass 同一套 object-fit / 补齐行裁切窗口，否则带通残差会错位成一片糊。
+  let uv = pos.xy * p.invTarget * p.uvScale + p.uvOffset;
   let s = p.step;
-  // 5-tap 高斯：1 4 6 4 1 / 16。两次一维 pass 等价于 5×5  separable blur（25 taps）。
-  var acc = ${sampleExpr('uv')} * 6.0;
-  acc += ${sampleExpr('uv + s')} * 4.0;
-  acc += ${sampleExpr('uv - s')} * 4.0;
-  acc += ${sampleExpr('uv + s * 2.0')} * 1.0;
-  acc += ${sampleExpr('uv - s * 2.0')} * 1.0;
-  return vec4<f32>(lum(acc / 16.0), 0.0, 0.0, 1.0);
+  let Lc = lum(${sampleExpr('uv')});
+  // σ=0.10（编码域）：与 computeLocalBase 同一口径，亮度差 0.30 时权重降到 ~0.011。
+  let inv = 1.0 / (2.0 * 0.10 * 0.10);
+  var acc = vec3<f32>(0.0);
+  var wsum = 0.0;
+${tap('', 6)}${tap(' + s', 4)}${tap(' - s', 4)}${tap(' + s * 2.0', 1)}${tap(' - s * 2.0', 1)}
+  // 亮度必须写进三个通道：下一级 pass 仍用 lum() 读它，只写 r 会被再乘 0.2126。
+  // 这正是 3/4 层「变糊」的根因——mid/coarse 被压到 1/5，带通残差变成反向的细节衰减。
+  let v = lum(acc / max(wsum, 1e-5));
+  return vec4<f32>(v, v, v, 1.0);
 }
 `;
+};
 
 const pyramidShaderExternal = makePyramidShader(
   'var srcTex: texture_external;',
@@ -944,17 +963,22 @@ const pyramidShaderTexture = makePyramidShader(
 
 // 视频侧从金字塔取中频/低频；2 层时 mid/coarse 分支不执行，输出与旧实现逐位一致。
 const pyramidExtraFn = `
-fn pyramidExtraDetail(uv: vec2<f32>, fineBase: f32, layers: f32) -> f32 {
+// 返回 x = 带通残差，y = 色调映射用的低频（层数越多，低频尺度越粗）。
+fn pyramidExtraDetail(uv: vec2<f32>, fineBase: f32, layers: f32) -> vec2<f32> {
   var extra = 0.0;
+  var toneBase = fineBase;
   if (layers > 2.5) {
     let mid = textureSampleLevel(pyramidL1, pyramidSampler, uv, 0.0).r * uniforms.exposureMultiplier;
-    extra += (fineBase - mid) * 0.5;
+    extra += (fineBase - mid) * 1.2;
+    // 粗低频查表会让暗部按邻域抬升；+0.015 补偿 detail 的负向偏置（实测见 check-dual-output D 段）
+    toneBase = min(mid + 0.015, 1.0);
     if (layers > 3.5) {
       let coarse = textureSampleLevel(pyramidL2, pyramidSampler, uv, 0.0).r * uniforms.exposureMultiplier;
-      extra += (mid - coarse) * 0.25;
+      extra += (mid - coarse) * 0.8;
+      toneBase = min(coarse + 0.015, 1.0);
     }
   }
-  return extra;
+  return vec2<f32>(extra, toneBase);
 }
 `;
 
@@ -1003,7 +1027,7 @@ if (uniforms.sharpenEnabled > 0.5) {
 // 默认配置（双层关闭）每像素白付这 9 次，占默认路径 43 次采样的 21%。
 // 条件是 uniform，整个 draw 的控制流一致，可安全放入分支。
 var dualBase = 0.0;
-var cascadeDetail = 0.0;
+var pyramid = vec2<f32>(0.0, 0.0);
 var origLuma = 0.0;
 if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   // P0-2：只有半径恰好 12 时 deband 的 r12 环才与原 9-tap 采样坐标一致；
@@ -1015,13 +1039,13 @@ if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   } else {
     dualBase = computeLocalBase(uv, 1.0);
   }
-  cascadeDetail = pyramidExtraDetail(uv, dualBase, uniforms.dualLayerCount);
+  pyramid = pyramidExtraDetail(uv, dualBase, uniforms.dualLayerCount);
   origLuma = luminance(color * uniforms.exposureMultiplier);
 }
-color = applyColorPipeline(color, position.xy, dualBase);
+color = applyColorPipeline(color, position.xy, dualBase, pyramid.y);
 
 // ★ P1-1：与图片共用同一末端阶段（软膝/高光上限/detail/线性编码/整体增益）
-color = applyOutputStage(color, dualBase, origLuma, cascadeDetail);
+color = applyOutputStage(color, dualBase, origLuma, pyramid.x);
 return vec4<f32>(color, 1.0);
 }
 
@@ -1097,7 +1121,7 @@ if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   imgCascade = cascadeExtraDetail(sampleUV, imgBase, uniforms.dualLayerCount);
   imgOrigLuma = luminance(sampled.rgb * uniforms.exposureMultiplier);
 }
-var color = applyColorPipeline(sampled.rgb, position.xy, imgBase);
+var color = applyColorPipeline(sampled.rgb, position.xy, imgBase, imgBase);
 // P1-1：与视频共用同一末端（8bit 软膝 / HDR 高光上限 / detail / 线性编码 / 整体增益）
 color = applyOutputStage(color, imgBase, imgOrigLuma, imgCascade);
 let a = sampled.a;

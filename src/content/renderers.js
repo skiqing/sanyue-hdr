@@ -1306,20 +1306,22 @@ class VideoRenderer {
       const r = Math.max(1, Number(this.settings?.dualLayer?.radius) || 12);
       const srcW = this.videoTexture?.width || this.video?.videoWidth || w;
       const srcH = this.videoTexture?.height || this.video?.videoHeight || h;
+      const uv = this._uvParams || { scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0 };
       const bufs = [
-        [r / srcW, 0, 1 / w1, 1 / h1],
-        [0, r / srcH, 1 / w1, 1 / h1],
-        [(2 * r) / srcW, 0, 1 / w2, 1 / h2],
-        [0, (2 * r) / srcH, 1 / w2, 1 / h2],
+        [r / srcW, 0, 1 / w1, 1 / h1, uv.scaleX, uv.scaleY, uv.offsetX, uv.offsetY],
+        [0, r / srcH, 1 / w1, 1 / h1, uv.scaleX, uv.scaleY, uv.offsetX, uv.offsetY],
+        [(2 * r) / srcW, 0, 1 / w2, 1 / h2, uv.scaleX, uv.scaleY, uv.offsetX, uv.offsetY],
+        [0, (2 * r) / srcH, 1 / w2, 1 / h2, uv.scaleX, uv.scaleY, uv.offsetX, uv.offsetY],
       ];
       this._pyramidUniforms = bufs.map((vals) => {
         const buf = this.device.createBuffer({
-          size: 16,
+          size: 32,
           usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
         });
         this.device.queue.writeBuffer(buf, 0, new Float32Array(vals));
         return buf;
       });
+      this._pyramidBaseData = bufs;
       this._pyramidKey = w + 'x' + h;
       this._copyBindGroup = null;   // 绑定的纹理视图变了，缓存必须失效
       this._pyramidReady = true;
@@ -1354,6 +1356,13 @@ class VideoRenderer {
       if (!first) return false;
       const sampler = shared.sampler;
       const uniform = this._pyramidUniforms;
+      // UV 窗口会随对象填充/补齐行裁切变化，每帧同步到金字塔 pass
+      const uv = this._uvParams || { scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0 };
+      for (let i = 0; i < uniform.length; i++) {
+        const base = this._pyramidBaseData[i];
+        base[4] = uv.scaleX; base[5] = uv.scaleY; base[6] = uv.offsetX; base[7] = uv.offsetY;
+        this.device.queue.writeBuffer(uniform[i], 0, new Float32Array(base));
+      }
       const jobs = [
         { pipeline: shared.getPyramidPipeline(isExt ? 'external' : 'texture'),
           layout: shared.getPyramidLayout(isExt ? 'external' : 'texture'),

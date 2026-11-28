@@ -56,7 +56,8 @@ function extract() {
     src.slice(start, end) +
     '\nthis.out = { shader: videoShaderCodeCopy,' +
     ' shaderNoFuse: videoShaderCodeCopy.replace("const FUSED_BASE_ENABLED = true;", "const FUSED_BASE_ENABLED = false;"),' +
-    ' fields: UNIFORM_FIELDS, lut: HdrToneMath.buildDualLut({ targetWhite: 1.4, targetMid: 0.5, saturation: 1.1 }, 256) };',
+    ' pyramid: pyramidShaderTexture, fields: UNIFORM_FIELDS,' +
+    ' lut: HdrToneMath.buildDualLut({ targetWhite: 1.4, targetMid: 0.5, saturation: 1.1 }, 256) };',
     ctx
   );
   return ctx.out;
@@ -65,6 +66,7 @@ function extract() {
 function buildPage(spec) {
   return `<!DOCTYPE html><html><body><pre id="out">pending</pre><script type="module">
 const shader = ${JSON.stringify(spec.shader)};
+const pyramidShader = ${JSON.stringify(spec.pyramid)};
 const shaderNoFuse = ${JSON.stringify(spec.shaderNoFuse)};
 const FIELDS = ${JSON.stringify(spec.fields)};
 const LUT = new Uint16Array(${JSON.stringify(Array.from(spec.lut))});
@@ -164,6 +166,75 @@ window.__run = async function () {
       { binding: 7, resource: sampler },
     ] });
 
+    // 1.3.1：真实两级金字塔（L1=1/2、L2=1/4），H/V 各一次 5-tap 双边
+    const pBgl = device.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+    ] });
+    const pMod = device.createShaderModule({ code: pyramidShader });
+    const pPipe = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [pBgl] }),
+      vertex: { module: pMod, entryPoint: 'vertexMain' },
+      fragment: { module: pMod, entryPoint: 'fragmentMain', targets: [{ format: 'rgba16float' }] },
+      primitive: { topology: 'triangle-list' },
+    });
+    const mkPyr = (w, h) => device.createTexture({
+      size: [w, h, 1], format: 'rgba16float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
+    });
+    const pL1 = mkPyr(24, 24), pL2 = mkPyr(12, 12), pT1 = mkPyr(24, 24), pT2 = mkPyr(12, 12);
+    const pU = [0, 1, 2, 3].map(() => device.createBuffer({
+      size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    }));
+    const bgReal = device.createBindGroup({ layout: bgl, entries: [
+      { binding: 0, resource: srcTex.createView() },
+      { binding: 1, resource: sampler },
+      { binding: 2, resource: { buffer: ub } },
+      { binding: 3, resource: lutTex.createView() },
+      { binding: 4, resource: sampler },
+      { binding: 5, resource: pL1.createView() },
+      { binding: 6, resource: pL2.createView() },
+      { binding: 7, resource: sampler },
+    ] });
+    async function buildPyramid(values) {
+      for (let i = 0; i < W * H; i++) {
+        pixels[i * 4] = pixels[i * 4 + 1] = pixels[i * 4 + 2] = values[i];
+        pixels[i * 4 + 3] = 255;
+      }
+      device.queue.writeTexture({ texture: srcTex }, pixels,
+        { bytesPerRow: W * 4, rowsPerImage: H }, { width: W, height: H });
+      const r = 6;
+      const bases = [
+        [r / W, 0, 1 / 24, 1 / 24, 1, 1, 0, 0],
+        [0, r / H, 1 / 24, 1 / 24, 1, 1, 0, 0],
+        [2 * r / W, 0, 1 / 12, 1 / 12, 1, 1, 0, 0],
+        [0, 2 * r / H, 1 / 12, 1 / 12, 1, 1, 0, 0],
+      ];
+      bases.forEach((b, i) => device.queue.writeBuffer(pU[i], 0, new Float32Array(b)));
+      const jobs = [
+        [srcTex.createView(), 0, pT1], [pT1.createView(), 1, pL1],
+        [pL1.createView(), 2, pT2], [pT2.createView(), 3, pL2],
+      ];
+      const enc = device.createCommandEncoder();
+      for (const [src, ui, target] of jobs) {
+        const bgp = device.createBindGroup({ layout: pBgl, entries: [
+          { binding: 0, resource: src },
+          { binding: 1, resource: sampler },
+          { binding: 2, resource: { buffer: pU[ui] } },
+        ] });
+        const pass = enc.beginRenderPass({ colorAttachments: [{
+          view: target.createView(), loadOp: 'clear', storeOp: 'store',
+          clearValue: { r: 0, g: 0, b: 0, a: 1 },
+        }] });
+        pass.setPipeline(pPipe);
+        pass.setBindGroup(0, bgp);
+        pass.draw(3);
+        pass.end();
+      }
+      device.queue.submit([enc.finish()]);
+    }
+
     const outTex = device.createTexture({
       size: [W, H, 1], format: 'rgba16float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
@@ -178,7 +249,7 @@ window.__run = async function () {
     }
 
     const pixels = new Uint8Array(W * H * 4);
-    async function render(dualOn, values, useNoFuse) {
+    async function render(dualOn, values, useNoFuse, bindGroup = bg) {
       for (let i = 0; i < W * H; i++) {
         const v = values[i];
         pixels[i * 4] = v;
@@ -197,7 +268,7 @@ window.__run = async function () {
         clearValue: { r: 0, g: 0, b: 0, a: 0 },
       }] });
       pass.setPipeline(useNoFuse ? pipeB : pipe);
-      pass.setBindGroup(0, bg);
+      pass.setBindGroup(0, bindGroup);
       pass.draw(3);
       pass.end();
       enc.copyTextureToBuffer({ texture: outTex }, { buffer: readBuf, bytesPerRow: 256 },
@@ -280,7 +351,26 @@ window.__run = async function () {
     const fusedOk = fusedMax <= FUSED_TOL;
     log.push(fusedOk ? '采样复用一致（PASS）' : '采样复用不一致（FAIL）');
 
-    const ok = maxDiff <= 0.003 && whiteOn >= 0.985 && detailOk && fusedOk;
+    // D. 层数：用真实金字塔验证 3/4 层确实改变带通细节，且亮度不失控
+    u[U.dualLayerEnabled] = 1;
+    u[U.dualLayerRadius] = 12;
+    u[U.debandEnabled] = 0;
+    await buildPyramid(grating);
+    const layerStats = [];
+    for (const n of [2, 3, 4]) {
+      u[U.dualLayerCount] = n;
+      const out = await render(true, grating, false, bgReal);
+      const row = out.slice(0, W);
+      const mean = row.reduce((a, b) => a + b, 0) / W;
+      const amp = (Math.max(...row) - Math.min(...row)) / 2;
+      layerStats.push({ n, mean, amp });
+      log.push('  ' + n + ' 层: 平均亮度=' + mean.toFixed(5) + '  光栅振幅=' + amp.toFixed(5));
+    }
+    const amp2 = layerStats[0].amp, amp3 = layerStats[1].amp, amp4 = layerStats[2].amp;
+    const layerOk = amp3 > amp2 * 1.02 || amp4 > amp2 * 1.02;
+    log.push(layerOk ? '多尺度带通生效（PASS）' : '多尺度带通未生效（FAIL）');
+
+    const ok = maxDiff <= 0.003 && whiteOn >= 0.985 && detailOk && fusedOk && layerOk;
     log.push(ok ? '亮度一致（PASS）' : '亮度不一致（FAIL）');
     return log.join('\\n');
   } catch (e) {
