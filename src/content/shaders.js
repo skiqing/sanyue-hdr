@@ -38,6 +38,19 @@ const LUT_GAMMA = (typeof HdrToneMath !== 'undefined' && HdrToneMath.LUT_GAMMA) 
 const LUT_INV_GAMMA = (1 / LUT_GAMMA).toFixed(7);
 const lutU = (v) => `pow(max(${v}, 0.0), ${LUT_INV_GAMMA})`;
 const lutV = (row) => ((row + 0.5) / LUT_ROWS).toFixed(7);
+// 1.3.19 / M1：8bit 高光软膝，必须与 tone-math.js 的 SDR_KNEE* 一致
+const SDR_KNEE = (typeof HdrToneMath !== 'undefined' && HdrToneMath.SDR_KNEE) || 0.93;
+const SDR_KNEE_WIDTH = (typeof HdrToneMath !== 'undefined' && HdrToneMath.SDR_KNEE_WIDTH) || 0.08;
+const sdrKneeFn = `
+// 8bit 高光软膝：toneAt（detail 斜率）与末端压缩共用同一式，避免两处漂移
+fn sdrSoftKnee(t: f32) -> f32 {
+  let knee = ${wgslNum(SDR_KNEE)};
+  let width = ${wgslNum(SDR_KNEE_WIDTH)};
+  if (t <= knee) { return t; }
+  let x = (t - knee) / width;
+  return knee + width * (x / (1.0 + x));
+}
+`;
 
 const uniformsDecl = `
 struct Uniforms {
@@ -132,7 +145,7 @@ const commonFunctions = `
 fn luminance(color: vec3<f32>) -> f32 {
 return dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
-
+${sdrKneeFn}
 // ★ 阶段 2：1D LUT 替代实时 BT 曲线。纹理 256×6，行0/1 为单层 SDR/HDR。
 //   只烘焙逆映射 + midToneLift；高光压缩仍在 OKLab 之后，管线顺序不变。
 fn bt2446aViaLUT(color: vec3<f32>) -> vec3<f32> {
@@ -188,10 +201,7 @@ let u = (${lutU("bc")} * ${LUT_SIZE - 1}.0 + 0.5) / ${LUT_SIZE}.0;
 let v = select(${lutV(0)}, ${lutV(1)}, uniforms.outputIsHDR > 0.5);
 var t = textureSampleLevel(toneLutTexture, toneLutSampler, vec2<f32>(u, v), 0.0).r;
 if (uniforms.outputIsHDR < 0.5) {
-  if (t > 0.95) {
-    let xx = (t - 0.95) / 0.05;
-    t = 0.95 + 0.05 * (xx / (1.0 + xx));
-  }
+  t = sdrSoftKnee(t);
 } else {
   t = softCeilingScalar(t, uniforms.highlightCeiling);
 }
@@ -426,11 +436,8 @@ return vec3<f32>(srgbDecode1(c.r), srgbDecode1(c.g), srgbDecode1(c.b));
 
 // ★ SDR 画布防过曝：按亮度做软膝压缩，保留色相（避免逐通道硬裁剪产生霓虹色）
 fn compressSDRHeadroom(cIn: vec3<f32>) -> vec3<f32> {
-let knee = 0.95;
 let l = max(luminance(cIn), 1e-6);
-if (l <= knee) { return cIn; }
-let x = (l - knee) / (1.0 - knee);
-let mappedL = knee + (1.0 - knee) * (x / (1.0 + x));
+let mappedL = sdrSoftKnee(l);
 return cIn * (mappedL / l);
 }
 

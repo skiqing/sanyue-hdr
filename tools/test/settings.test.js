@@ -5296,3 +5296,31 @@ test('1.3.18 行为：LUT 幂采样 γ=1.4 暗部加密，查表端与生成端�
   const back = Math.pow(u, gamma);
   assert.ok(Math.abs(back - x) < 1e-9, '生成端与查表端必须互逆');
 });
+
+test('1.3.19 行为：高光软膝 knee=0.93/0.08，三处消费点共用同一组常量', () => {
+  const tm = read('src/shared/tone-math.js');
+  const shader = read('src/content/shaders.js');
+
+  assert.match(tm, /const SDR_KNEE = 0\.93;/);
+  assert.match(tm, /const SDR_KNEE_WIDTH = 0\.08;/);
+  assert.match(tm, /const x = \(out - SDR_KNEE\) \/ SDR_KNEE_WIDTH/);
+  assert.match(tm, /SDR_KNEE: SDR_KNEE,[\s\S]{0,80}SDR_KNEE_WIDTH: SDR_KNEE_WIDTH/);
+
+  assert.match(shader, /const SDR_KNEE = \(typeof HdrToneMath !== 'undefined' && HdrToneMath\.SDR_KNEE\) \|\| 0\.93/);
+  assert.match(shader, /const SDR_KNEE_WIDTH = \(typeof HdrToneMath !== 'undefined' && HdrToneMath\.SDR_KNEE_WIDTH\) \|\| 0\.08/);
+  assert.match(shader, /\$\{sdrKneeFn\}/, 'sdrKnee 函数必须注入 commonFunctions');
+  const calls = (shader.match(/sdrSoftKnee\(/g) || []).length;
+  assert.ok(calls >= 3, 'toneAt 与 compressSDRHeadroom 都必须调用共用软膝（含定义共 3 处）');
+  assert.ok(!/let knee = 0\.95/.test(shader), '不得残留旧软膝常量');
+
+  // 行为验证：末端斜率翻倍，白点几乎不变
+  const knee = 0.93, width = 0.08;
+  const kneeAt = (l) => l <= knee ? l : knee + width * ((l - knee) / width) / (1 + (l - knee) / width);
+  const Lwhite = 1.25;
+  const white = kneeAt(Lwhite);
+  assert.ok(white >= 0.985 && Math.abs(white - 0.993) < 0.01, '白点必须守在 0.99 附近');
+  const slopeNew = (kneeAt(Lwhite) - kneeAt(Lwhite - 1e-4)) / 1e-4;
+  const oldKnee = (l) => l <= 0.95 ? l : 0.95 + 0.05 * ((l - 0.95) / 0.05) / (1 + (l - 0.95) / 0.05);
+  const slopeOld = (oldKnee(Lwhite) - oldKnee(Lwhite - 1e-4)) / 1e-4;
+  assert.ok(slopeNew > slopeOld * 1.8, '末端斜率至少翻倍');
+});

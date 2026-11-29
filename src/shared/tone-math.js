@@ -33,6 +33,13 @@
     return y * peak * boost;
   }
 
+  // 1.3.19 / M1：8bit 高光软膝。knee 从 0.95 提前到 0.93、宽度从 0.05 放到 0.08，
+  //   末端斜率 0.020 → 0.040（高光层次翻倍），白点 0.99286 → 0.99398 几乎不变。
+  //   三个消费点必须共用这一组常量：JS 的 liftAndCompress（预测/solveLift）、
+  //   shader 的 toneAt（算 detail 斜率）、shader 的 compressSDRHeadroom（末端压缩）。
+  const SDR_KNEE = 0.93;
+  const SDR_KNEE_WIDTH = 0.08;
+
   // 中调补偿 + 8bit 画布的高光软压缩
   function liftAndCompress(luma, peak, boost, lift, hdrCanvas) {
     let out = luma;
@@ -46,10 +53,9 @@
     }
 
     if (!hdrCanvas) {
-      const knee = 0.95;
-      if (out > knee) {
-        const x = (out - knee) / (1.0 - knee);
-        out = knee + (1.0 - knee) * (x / (1.0 + x));
+      if (out > SDR_KNEE) {
+        const x = (out - SDR_KNEE) / SDR_KNEE_WIDTH;
+        out = SDR_KNEE + SDR_KNEE_WIDTH * (x / (1.0 + x));
       }
     }
     return out;
@@ -206,6 +212,8 @@
     buildDualLut: buildDualLut,
     DUAL_ROWS: DUAL_ROWS,
     LUT_GAMMA: LUT_GAMMA,
+    SDR_KNEE: SDR_KNEE,
+    SDR_KNEE_WIDTH: SDR_KNEE_WIDTH,
     lutFingerprint: lutFingerprint,
     solveLift: solveLift,
     resolveTargets: resolveTargets,
