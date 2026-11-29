@@ -942,7 +942,8 @@
   function bandHint(radius, layers) {
     if (layers <= 1) return '分层合成关闭 · 无细节通带';
     const r = Math.round(radius);
-    return `主要增强 ${r * 3}–${r * 15}px（峰值约 ${r * 8}px）· ${r * 2}px 以下需 3 层`;
+    const lo = Math.round(r * 1.5);
+    return `主要增强 ${lo}–${r * 15}px（双峰约 ${r * 4} / ${r * 8}px）· 更细纹理请把半径调小`;
   }
 
   function render() {

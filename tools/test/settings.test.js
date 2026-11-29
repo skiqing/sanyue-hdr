@@ -5135,6 +5135,7 @@ test('回归 1.3.14 / P0：detail 常数单一口径，UI 通带提示与实测�
   const block = shader.slice(start, shader.indexOf('});', start));
   const expected = {
     mainSigma: '0.10', probeSigma: '0.05', baseScale: '1.0', probeScale: '0.25',
+    layer2ProbeScale: '0.5', layer2Gain: '0.25',
     softClip: '0.12', layer3Gain: '0.55', layer4ExtraGain: '0.35',
     bandLow: '3', bandPeak: '8', bandHigh: '15',
   };
@@ -5145,6 +5146,7 @@ test('回归 1.3.14 / P0：detail 常数单一口径，UI 通带提示与实测�
 
   // ② shader 必须真的走插值，不许在模板里重新写死数字（1.3.7 的 σ 漂移）
   assert.match(shader, /tanh\(d \/ \$\{wgslNum\(DETAIL\.softClip\)\}\)/);
+  assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.layer2ProbeScale\)\}, \$\{wgslNum\(DETAIL\.probeSigma\)\}\)/);
   assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.probeScale\)\}, \$\{wgslNum\(DETAIL\.probeSigma\)\}\)/);
   assert.match(shader, /computeLocalBase\(sampleUV, \$\{wgslNum\(DETAIL\.baseScale\)\}, \$\{wgslNum\(DETAIL\.mainSigma\)\}\)/);
   assert.match(shader, /extra \+= \(luma - mid\) \* \$\{wgslNum\(DETAIL\.layer3Gain\)\}/);
@@ -5153,10 +5155,30 @@ test('回归 1.3.14 / P0：detail 常数单一口径，UI 通带提示与实测�
   // ③ UI 把 radius 翻译成通带；公式必须与 DETAIL 的 bandLow/Peak/High 一致
   const popup = read('src/popup/popup.js');
   assert.match(popup, /function bandHint\(radius, layers\)/);
-  assert.match(popup, /\$\{r \* 3\}–\$\{r \* 15\}px（峰值约 \$\{r \* 8\}px）/);
+  assert.match(popup, /\$\{lo\}–\$\{r \* 15\}px（双峰约 \$\{r \* 4\} \/ \$\{r \* 8\}px）/);
   assert.match(popup, /if \(el\.dualRadiusBand\)/, '拖动与加载回显都要刷新通带提示');
   const html = read('src/popup/popup.html');
   assert.match(html, /id="dual-radius-band"/);
   assert.match(html, /源像素/, '旧文案误写为显示像素，实际按源像素采样');
   assert.match(html, /带通/, '必须说明核是带通的，否则用户会一直盲调细节增益');
+});
+
+test('回归 1.3.15：0.5r 中频探针为 2/3/4 层共用，层数严格单调', () => {
+  const shader = read('src/content/shaders.js');
+  const at = shader.indexOf('fn cascadeExtraDetail(');
+  assert.ok(at > 0);
+  const body = shader.slice(at, shader.indexOf('return extra;', at));
+
+  // 探针分支必须是 layers > 1.5，不能写成 <2.5：
+  // 只给 2 层加探针会让 2 层反超 3 层（r=12 实测 0.02928 > 0.02851）
+  assert.match(body, /if \(layers > 1\.5\) \{[\s\S]*?DETAIL\.layer2ProbeScale[\s\S]*?DETAIL\.layer2Gain/);
+  assert.doesNotMatch(body, /layers < 2\.5/, '0.5r 探针必须让 3/4 层也吃到');
+
+  // 3/4 层在同一 0.5r 之上再叠 0.25r，4 层再加倍
+  assert.match(body, /if \(layers > 2\.5\) \{[\s\S]*?DETAIL\.probeScale/);
+  assert.match(body, /if \(layers > 3\.5\)/);
+
+  const html = read('src/popup/popup.html');
+  assert.match(html, /0\.5r 中频探针/, '文案必须说明 2 层多了一档探针');
+  assert.match(html, /3\/4 层各多 18 次/, '采样代价必须如实说明');
 });

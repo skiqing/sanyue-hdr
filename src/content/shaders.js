@@ -18,8 +18,10 @@ const DETAIL = Object.freeze({
   mainSigma: 0.10,       // 主 base 的范围权重（1.2.66 口径）
   probeSigma: 0.05,      // 3/4 层窄带探针，比主 base 更严
   baseScale: 1.0,        // 主 base 的环半径 = radius × 1
-  probeScale: 0.25,      // 窄带探针的环半径 = radius × 0.25
+  probeScale: 0.25,      // 3/4 层窄带探针的环半径 = radius × 0.25
+  layer2ProbeScale: 0.5, // 2 层中频探针的环半径 = radius × 0.5（P1）
   softClip: 0.12,        // detail 的 tanh 软限幅
+  layer2Gain: 0.25,      // 0.5r 中频探针权重；2/3/4 层共用，保证层数严格单调
   layer3Gain: 0.55,      // 3 层探针权重
   layer4ExtraGain: 0.35, // 4 层在同一频段再加的权重
   bandLow: 3,            // 通带下界 T/r（实测 2 层在此以下响应归零）
@@ -913,6 +915,13 @@ return acc / wsum;
 //   -0.1 量级的暗带，这正是 3/4 层的「虚影」。
 fn cascadeExtraDetail(uv: vec2<f32>, luma: f32, layers: f32) -> f32 {
 var extra = 0.0;
+// ★ 1.3.15 / P1：2 层在 1r 主 base 之外补一个 0.5r 中频探针。
+//   单环核的响应只落在 T/r ∈ [3,15]，r=12 时 8px 纹理完全进不来；
+//   0.5r 环把通带下沿压到约 18px，且不替换主 base（1r 的观感保留）。
+if (layers > 1.5) {
+  let mid2 = computeLocalBase(uv, ${wgslNum(DETAIL.layer2ProbeScale)}, ${wgslNum(DETAIL.probeSigma)});
+  extra += (luma - mid2) * ${wgslNum(DETAIL.layer2Gain)};
+}
 if (layers > 2.5) {
   // ★ 1.3.7：探针的范围权重必须比主 base 更窄，取 0.05。
   //   环半径只有 0.25r（1080p 下 3 源像素），所以「纹理」的邻居差普遍 <0.05，
