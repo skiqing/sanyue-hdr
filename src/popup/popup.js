@@ -124,6 +124,7 @@
     dualLayerCountItem: document.getElementById('dual-layer-count-item'),
     dualRadius: document.getElementById('dual-radius'),
     dualRadiusValue: document.getElementById('dual-radius-value'),
+    dualRadiusBand: document.getElementById('dual-radius-band'),
     dualRadiusItem: document.getElementById('dual-radius-item'),
     dualDetail: document.getElementById('dual-detail'),
     dualDetailValue: document.getElementById('dual-detail-value'),
@@ -935,6 +936,15 @@
     el.dualDetail.disabled = !on;
   }
 
+  // 1.3.14 / S8：把 radius 翻译成用户能判断的通带尺度。
+  // 实测：2 层单环核响应只在 T/r ∈ [3,15]，峰值 T/r = 8；
+  // T ≤ 2r 时环上采样与中心反相，σ=0.10 全部拒绝，调 detail 也进不来。
+  function bandHint(radius, layers) {
+    if (layers <= 1) return '分层合成关闭 · 无细节通带';
+    const r = Math.round(radius);
+    return `主要增强 ${r * 3}–${r * 15}px（峰值约 ${r * 8}px）· ${r * 2}px 以下需 3 层`;
+  }
+
   function render() {
     const isBT = settings.mappingMode === 'bt2446a';
     el.hdrToggle.checked = settings.enabled;
@@ -1002,6 +1012,9 @@
       el.dualLayerCountValue.textContent = String(settings.dualLayer.layers);
       el.dualRadius.value = settings.dualLayer.radius;
       el.dualRadiusValue.textContent = String(Math.round(settings.dualLayer.radius));
+      if (el.dualRadiusBand) {
+        el.dualRadiusBand.textContent = bandHint(settings.dualLayer.radius, settings.dualLayer.layers);
+      }
       el.dualDetail.value = settings.dualLayer.detail;
       el.dualDetailValue.textContent = Number(settings.dualLayer.detail).toFixed(2);
     }
@@ -1351,12 +1364,18 @@
         settings.dualLayer.layers = parseInt(el.dualLayerCount.value, 10);
         settings.dualLayer.enabled = settings.dualLayer.layers > 1;
         el.dualLayerCountValue.textContent = String(settings.dualLayer.layers);
+        if (el.dualRadiusBand) {
+          el.dualRadiusBand.textContent = bandHint(settings.dualLayer.radius, settings.dualLayer.layers);
+        }
         updateDualState();
         markDirty();
       });
       el.dualRadius.addEventListener('input', () => {
         settings.dualLayer.radius = parseInt(el.dualRadius.value, 10);
         el.dualRadiusValue.textContent = String(Math.round(settings.dualLayer.radius));
+        if (el.dualRadiusBand) {
+          el.dualRadiusBand.textContent = bandHint(settings.dualLayer.radius, settings.dualLayer.layers);
+        }
         markDirty();
       });
       el.dualDetail.addEventListener('input', () => {

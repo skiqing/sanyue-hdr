@@ -9,6 +9,25 @@ const UNIFORM_FIELDS = [
   'sourceTexelWidth', 'sourceTexelHeight'
 ];
 const U = Object.fromEntries(UNIFORM_FIELDS.map((name, i) => [name, i]));
+
+// ★ detail 模块单一口径（1.3.14 / P0-S9）
+//   所有影响画质的核心数值只在这里定义，再插值进三份 WGSL 模板。
+//   历史上 σ 曾出现「注释写 0.20、代码是 0.05」的漂移，代价是两轮返工。
+//   改任一值前先看 tools/test/settings.test.js 的 1.3.14 断言与 popup 文案。
+const DETAIL = Object.freeze({
+  mainSigma: 0.10,       // 主 base 的范围权重（1.2.66 口径）
+  probeSigma: 0.05,      // 3/4 层窄带探针，比主 base 更严
+  baseScale: 1.0,        // 主 base 的环半径 = radius × 1
+  probeScale: 0.25,      // 窄带探针的环半径 = radius × 0.25
+  softClip: 0.12,        // detail 的 tanh 软限幅
+  layer3Gain: 0.55,      // 3 层探针权重
+  layer4ExtraGain: 0.35, // 4 层在同一频段再加的权重
+  bandLow: 3,            // 通带下界 T/r（实测 2 层在此以下响应归零）
+  bandPeak: 8,           // 通带峰值 T/r（实测 96px @ r=12）
+  bandHigh: 15,          // 通带上界 T/r
+});
+const wgslNum = (x) => (Number.isInteger(x) ? x.toFixed(1) : String(x));
+
 const LUT_SIZE = 256;
 const LUT_ROWS = (typeof HdrToneMath !== 'undefined' && HdrToneMath.DUAL_ROWS) || 6;
 const lutV = (row) => ((row + 0.5) / LUT_ROWS).toFixed(7);
@@ -208,9 +227,9 @@ let slope = (toneAt(b1) - toneAt(b0)) / max(b1 - b0, 1e-4);
 let gain = max(slope, 1.0) * uniforms.dualLayerDetail;
 
 // detail 软限幅：强边缘 |d| 大，线性放大必出光晕；tanh 把过冲收敛。
-// 0.12 是 1.2 的取值：纹理细节 |d| 普遍 <0.05，完全不受影响。
+// ${wgslNum(DETAIL.softClip)} 是 1.2 的取值：纹理细节 |d| 普遍 <0.05，完全不受影响。
 let d = origLuma - bc + extraDetail;
-let dSoft = 0.12 * tanh(d / 0.12);
+let dSoft = ${wgslNum(DETAIL.softClip)} * tanh(d / ${wgslNum(DETAIL.softClip)});
 
 let cap = select(1.0, uniforms.highlightCeiling, uniforms.outputIsHDR > 0.5);
 // 正向 detail 只能吃剩余 headroom：add = room*d/(d+room) 恒 < room，永不越 cap；
@@ -667,8 +686,8 @@ return res;
 //   只有当半径恰好 12 时采样坐标才相同，调用方负责这个前提。
 fn baseFromRing12(s: array<vec3<f32>, 8>, centerColor: vec3<f32>) -> f32 {
 let e = uniforms.exposureMultiplier;
-// σ 与 computeLocalBase 同一口径：1.2.66 的 0.10（全层数统一）。
-let inv = 1.0 / (2.0 * 0.10 * 0.10);
+// σ 与 computeLocalBase 同一口径：1.2.66 的 ${wgslNum(DETAIL.mainSigma)}（全层数统一）。
+let inv = 1.0 / (2.0 * ${wgslNum(DETAIL.mainSigma)} * ${wgslNum(DETAIL.mainSigma)});
 let Lc = luminance(centerColor) * e;
 let L0 = luminance(s[0]) * e;
 let L1 = luminance(s[1]) * e;
@@ -822,12 +841,12 @@ return sharpened * lumaScale;
 //   纹理绑定名三份 shader 各不相同，故用工厂函数生成。
 const makeLocalBaseFn = (tex, samp) => `
 // ★ 真双层：base = 双边滤波后的低频亮度（结果已乘 exposure，与管线同域）
-//   sigma：亮度范围权重。主 base 固定 0.10（1.2.66 的取值，base 贴得近、detail 更「实」）；
-//   3/4 层的窄带探针传 0.05 —— 1.3.7 从 0.20 收窄到这里：0.20 在低对比边缘几乎不拒绝
+//   sigma：亮度范围权重。主 base 固定 ${wgslNum(DETAIL.mainSigma)}（1.2.66 的取值，base 贴得近、detail 更「实」）；
+//   3/4 层的窄带探针传 ${wgslNum(DETAIL.probeSigma)} —— 1.3.7 从 0.20 收窄到这里：0.20 在低对比边缘几乎不拒绝
 //   （差 0.12 时权重仍有 0.84），窄带算子退化成 unsharp，边缘 2px 内留下暗带。
 fn computeLocalBase(uv: vec2<f32>, radiusScale: f32, sigma: f32) -> f32 {
 let e = uniforms.exposureMultiplier;
-// radiusScale=1 → 主 base；0.25 → 3/4 层的窄带探针（1.3.7 起只有这一个尺度）。
+// radiusScale=${wgslNum(DETAIL.baseScale)} → 主 base；${wgslNum(DETAIL.probeScale)} → 3/4 层的窄带探针（1.3.7 起只有这一个尺度）。
 let r = max(uniforms.dualLayerRadius, 1.0) * radiusScale;
 // ★ 1.2.51：半径按源像素算（原来是画布像素，画布收敛后会变成更大的源范围）
 let t = vec2<f32>(uniforms.sourceTexelWidth * r, uniforms.sourceTexelHeight * r);
@@ -835,8 +854,8 @@ let t = vec2<f32>(uniforms.sourceTexelWidth * r, uniforms.sourceTexelHeight * r)
 let c0 = textureSampleBaseClampToEdge(${tex}, ${samp}, uv).rgb;
 let Lc = luminance(c0) * e;
 
-// 权重口径：sigma=0.10（主 base）时亮度差 0.05 → 0.88、0.15 → 0.32、0.30 → 0.011；
-// sigma=0.05（窄带探针）更严，专门挡住低对比边缘的跨边邻居。
+// 权重口径：sigma=${wgslNum(DETAIL.mainSigma)}（主 base）时亮度差 0.05 → 0.88、0.15 → 0.32、0.30 → 0.011；
+// sigma=${wgslNum(DETAIL.probeSigma)}（窄带探针）更严，专门挡住低对比边缘的跨边邻居。
 let inv = 1.0 / (2.0 * sigma * sigma);
 
 let a0 = textureSampleBaseClampToEdge(${tex}, ${samp}, uv + vec2<f32>( t.x, 0.0)).rgb;
@@ -901,13 +920,13 @@ if (layers > 2.5) {
   //   沿用金字塔的 0.20 在低对比边缘几乎不拒绝（差 0.12 时权重仍有 0.84），
   //   窄带算子退化成普通 unsharp：实测 3 层在边缘 2px 内留下 -3.5% 的暗带、
   //   4 层在 4px 外再补一条 -2.4% 的 —— 肉眼就是「虚影」。0.05 下残到 0.3%。
-  let mid = computeLocalBase(uv, 0.25, 0.05);
-  extra += (luma - mid) * 0.55;
+  let mid = computeLocalBase(uv, ${wgslNum(DETAIL.probeScale)}, ${wgslNum(DETAIL.probeSigma)});
+  extra += (luma - mid) * ${wgslNum(DETAIL.layer3Gain)};
   // ★ 1.3.7：4 层 = 同一细部频段加倍。
   //   旧写法 (mid - coarse) * 0.32 想再叠一个 0.5r 的中细部，实测在 3/6/8px
   //   纹理上全是负贡献（相位相反，4 层反而比 3 层柔），还多 8 次采样。
   if (layers > 3.5) {
-    extra += (luma - mid) * 0.35;
+    extra += (luma - mid) * ${wgslNum(DETAIL.layer4ExtraGain)};
   }
 }
 return extra;
@@ -971,7 +990,7 @@ if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   if (canFuse) {
     dualBase = baseFromRing12(ring12Samples, rawColor);
   } else {
-    dualBase = computeLocalBase(uv, 1.0, 0.10);
+    dualBase = computeLocalBase(uv, ${wgslNum(DETAIL.baseScale)}, ${wgslNum(DETAIL.mainSigma)});
   }
   // 1.3.9：2 层沿用 1.2.66 —— detail 参考已 deband/CAS 的图像（观感更「实」）；
   // 3/4 层恢复与 base 同源（rawColor），避免 deband/CAS 的增量被 detail 再叠一遍。
@@ -1052,7 +1071,7 @@ var imgBase = 0.0;
 var imgCascade = 0.0;
 var imgOrigLuma = 0.0;
 if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
-  imgBase = computeLocalBase(sampleUV, 1.0, 0.10);
+  imgBase = computeLocalBase(sampleUV, ${wgslNum(DETAIL.baseScale)}, ${wgslNum(DETAIL.mainSigma)});
   imgOrigLuma = luminance(sampled.rgb * uniforms.exposureMultiplier);
   imgCascade = cascadeExtraDetail(sampleUV, imgOrigLuma, uniforms.dualLayerCount);
 }

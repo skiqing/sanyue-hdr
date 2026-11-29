@@ -309,7 +309,7 @@
             <span class="setting-value" id="dual-radius-value">12</span>
           </div>
           <input type="range" id="dual-radius" value="12" data-range="dualRadius">
-          <p class="setting-desc">推荐 <b>12 px</b>。估计 base 的邻域半径（显示像素）。越大画面越平缓、局部对比感越强，但亮暗交界的光晕风险也越高</p>
+          <p class="setting-desc">推荐 <b>12</b>，单位是<b>源像素</b>而非显示像素。它决定 2 层放大哪一段尺度：<b><span id="dual-radius-band">主要增强 36–180px（峰值约 96px）· 24px 以下需 3 层</span></b>。这个核是<b>带通</b>而不是低通：比 2r 更细的纹理在采样环上反相，会被范围权重全部拒绝，所以继续调「细节增益」也进不来，要处理那一段请切到 3 层。调小半径移向更细的纹理，调大则移向更大块的明暗结构</p>
         </div>
         <div class="setting-item" id="dual-detail-item">
           <div class="setting-header">

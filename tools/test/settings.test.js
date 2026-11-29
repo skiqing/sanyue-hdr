@@ -406,7 +406,13 @@ test('P1-2：computeLocalBase 只在双层分支内，视频侧是融合失败�
   // 图片 shader 没有 deband，仍直接在双层分支里算 9-tap
   assert.ok(/if \(uniforms\.dualLayerEnabled > 0\.5 && uniforms\.dualLayerMode > 0\.5\) \{[\s\S]{0,160}?computeLocalBase\(/.test(content));
   // P0-2：视频侧优先复用 deband 的 r12 环，只有不能融合时才补 9-tap
-  assert.match(content, /if \(canFuse\) \{\s*\n\s*dualBase = baseFromRing12\([^)]*\);\s*\n\s*\} else \{\s*\n\s*dualBase = computeLocalBase\(uv, 1\.0, 0\.10\);/);
+  // 1.3.14：两个 base 函数现在都返回 (均值, 标准差)，数值由 DETAIL 插值提供
+  const shader = read('src/content/shaders.js');
+  const fuseAt = shader.indexOf('if (canFuse) {');
+  assert.ok(fuseAt > 0);
+  const fuseBlock = shader.slice(fuseAt, fuseAt + 500);
+  assert.match(fuseBlock, /dualBase = baseFromRing12\(/);
+  assert.match(fuseBlock, /\} else \{[\s\S]*?computeLocalBase\(uv,/);
   assert.ok(!content.includes('let dualBase = computeLocalBase('));
   assert.ok(!content.includes('let imgBase = computeLocalBase('));
 });
@@ -2437,7 +2443,9 @@ test('P0-2：deband/双边 base 复用仅在半径 12 且两条链都开启时�
   assert.match(content, /hasRing12 > 0\.5 && abs\(uniforms\.dualLayerRadius - 12\.0\) < 0\.01/);
   assert.match(content, /baseFromRing12\(ring12Samples, rawColor\)/);
   // 早退分支不带 r12 样本，必须保留原来的 9-tap 回退
-  assert.match(content, /else \{\s*\n\s*dualBase = computeLocalBase\(uv, 1\.0, 0\.10\);/);
+  const shader = read('src/content/shaders.js');
+  const fuseAt = shader.indexOf('if (canFuse) {');
+  assert.match(shader.slice(fuseAt, fuseAt + 500), /\} else \{[\s\S]*?computeLocalBase\(uv,/);
 });
 
 test('回归：HDR 开关等即时路径在未标脏时也必须真正写盘', async () => {
@@ -4941,30 +4949,30 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
   assert.ok(!/makePyramidShader/.test(shader));
   // 3/4 层只叠窄带细节（0.25r），不再用更粗的 base 替换 fineBase ——
   // 替换式写法在硬边处就是宽幅亮/暗重影。
-  assert.match(shader, /extra \+= \(luma - mid\) \* 0\.55;/);
+  assert.match(shader, /extra \+= \(luma - mid\) \* \$\{wgslNum\(DETAIL\.layer3Gain\)\};/);
   // 1.3.7：4 层是同一细部频段加倍；旧的 (mid - coarse)*0.32 在 3/6/8px 纹理上
   // 都是负贡献（4 层反而比 3 层柔），已删除。
-  assert.match(shader, /extra \+= \(luma - mid\) \* 0\.35;/);
+  assert.match(shader, /extra \+= \(luma - mid\) \* \$\{wgslNum\(DETAIL\.layer4ExtraGain\)\};/);
   assert.ok(!/extra \+= \(mid - coarse\)/.test(shader), '4 层不再叠中细部频段');
   // 1.3.5：1/2/3/4 层统一 1.2.66 的 detail 参数 ——
   //   σ 0.10 / dSoft 0.12 / 斜率不封顶 / detail 参考处理后 color。
   //   层数只决定多叠几个带通频段，不再切换 detail 的参数。
   assert.ok(!shader.includes('let compat2'), '不再按层数切换 detail 参数');
-  assert.match(shader, /let dSoft = 0\.12 \* tanh\(d \/ 0\.12\);/);
+  assert.match(shader, /let dSoft = \$\{wgslNum\(DETAIL\.softClip\)\} \* tanh\(d \/ \$\{wgslNum\(DETAIL\.softClip\)\}\);/);
   assert.ok(!shader.includes('1.6 * uniforms.dualLayerDetail'), '1.2 的斜率不封顶');
-  assert.match(shader, /let inv = 1\.0 \/ \(2\.0 \* 0\.10 \* 0\.10\);/);
+  assert.match(shader, /let inv = 1\.0 \/ \(2\.0 \* \$\{wgslNum\(DETAIL\.mainSigma\)\} \* \$\{wgslNum\(DETAIL\.mainSigma\)\}\);/);
   assert.match(shader, /let gain = max\(slope, 1\.0\) \* uniforms\.dualLayerDetail;/);
   assert.match(shader,
     /let detailSrc = select\(color, rawColor, uniforms\.dualLayerCount > 2\.5\);/);
   // 1.3.7：带通探针的 σ 要**比主 base 更窄**（0.05）。0.20 在中低对比边缘几乎
   // 不拒绝跨边邻居，窄带算子退化成 unsharp，边缘 2~4px 内留下 3.5% 的暗/亮带。
-  assert.match(shader, /computeLocalBase\(uv, 0\.25, 0\.05\)/);
+  assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.probeScale\)\}, \$\{wgslNum\(DETAIL\.probeSigma\)\}\)/);
   assert.match(shader, /bt2446aByBase\(c, toneBase\)/);
   assert.match(shader, /applyOutputStage\(color, imgBase, imgOrigLuma, imgCascade\)/);
   // 保留位 5/6/7 仍在布局里，但任何 shader 都不再声明它们（图片 shader 一直如此）
   assert.ok(!/@binding\(5\)/.test(shader), '不再有 shader 声明 binding 5');
   // 1.3.1：2/3/4 层共用同一个 base —— 层数不参与色调映射，只决定叠加几个带通频段
-  assert.match(shader, /dualBase = computeLocalBase\(uv, 1\.0, 0\.10\)/);
+  assert.match(shader, /dualBase = computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.baseScale\)\}, \$\{wgslNum\(DETAIL\.mainSigma\)\}\)/);
   // 金字塔 pass 不再存在：渲染器不许再编码 / 准备金字塔，也不许把层数压回 2
   const renderers = read('src/content/renderers.js');
   assert.ok(!/_encodePyramid|_ensurePyramidResources|_pyramidReady/.test(renderers));
@@ -5047,8 +5055,8 @@ test('回归 1.3.9：3/4 层 detail 亮度源与 base 同源，2 层保留 1.2 �
   assert.match(shader, /origLuma = luminance\(detailSrc \* uniforms\.exposureMultiplier\);/);
 
   // 主 base 与窄带探针的 σ 口径，注释与代码必须一致（1.3.7 曾出现 0.20/0.05 漂移）
-  assert.match(shader, /computeLocalBase\(uv, 1\.0, 0\.10\)/);
-  assert.match(shader, /computeLocalBase\(uv, 0\.25, 0\.05\)/);
+  assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.baseScale\)\}, \$\{wgslNum\(DETAIL\.mainSigma\)\}\)/);
+  assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.probeScale\)\}, \$\{wgslNum\(DETAIL\.probeSigma\)\}\)/);
   assert.ok(!/computeLocalBase\(uv, 0\.5,/.test(shader), '0.5r 低频探针已在 1.3.7 删除');
 });
 
@@ -5116,4 +5124,39 @@ test('回归 1.3.12：popup 初始化不会因 sendMessage 挂起而整页失效
   assert.match(css, /body\.booting \.app\s*\{[\s\S]*?pointer-events:\s*none/);
   // 加载期间若用户已经改过值，不许用磁盘值覆盖
   assert.match(src, /if \(_dirtyVersion !== dirtyAtStart\)/);
+});
+
+test('回归 1.3.14 / P0：detail 常数单一口径，UI 通带提示与实测一致', () => {
+  const shader = read('src/content/shaders.js');
+
+  // ① 影响画质的数值只在 DETAIL 定义一次，改动必须是有意为之
+  const start = shader.indexOf('const DETAIL = Object.freeze({');
+  assert.ok(start > 0, '必须有 DETAIL 单一口径');
+  const block = shader.slice(start, shader.indexOf('});', start));
+  const expected = {
+    mainSigma: '0.10', probeSigma: '0.05', baseScale: '1.0', probeScale: '0.25',
+    softClip: '0.12', layer3Gain: '0.55', layer4ExtraGain: '0.35',
+    bandLow: '3', bandPeak: '8', bandHigh: '15',
+  };
+  for (const [key, value] of Object.entries(expected)) {
+    assert.match(block, new RegExp(key + ':\\s*' + value.replace('.', '\\.') + '\\b'),
+      key + ' 被改动会推翻现有全部实测判据');
+  }
+
+  // ② shader 必须真的走插值，不许在模板里重新写死数字（1.3.7 的 σ 漂移）
+  assert.match(shader, /tanh\(d \/ \$\{wgslNum\(DETAIL\.softClip\)\}\)/);
+  assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.probeScale\)\}, \$\{wgslNum\(DETAIL\.probeSigma\)\}\)/);
+  assert.match(shader, /computeLocalBase\(sampleUV, \$\{wgslNum\(DETAIL\.baseScale\)\}, \$\{wgslNum\(DETAIL\.mainSigma\)\}\)/);
+  assert.match(shader, /extra \+= \(luma - mid\) \* \$\{wgslNum\(DETAIL\.layer3Gain\)\}/);
+  assert.match(shader, /extra \+= \(luma - mid\) \* \$\{wgslNum\(DETAIL\.layer4ExtraGain\)\}/);
+
+  // ③ UI 把 radius 翻译成通带；公式必须与 DETAIL 的 bandLow/Peak/High 一致
+  const popup = read('src/popup/popup.js');
+  assert.match(popup, /function bandHint\(radius, layers\)/);
+  assert.match(popup, /\$\{r \* 3\}–\$\{r \* 15\}px（峰值约 \$\{r \* 8\}px）/);
+  assert.match(popup, /if \(el\.dualRadiusBand\)/, '拖动与加载回显都要刷新通带提示');
+  const html = read('src/popup/popup.html');
+  assert.match(html, /id="dual-radius-band"/);
+  assert.match(html, /源像素/, '旧文案误写为显示像素，实际按源像素采样');
+  assert.match(html, /带通/, '必须说明核是带通的，否则用户会一直盲调细节增益');
 });
