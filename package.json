@@ -1,12 +1,14 @@
 {
   "name": "hdr-vision",
-  "version": "1.3.21",
+  "version": "1.3.22",
   "private": true,
   "description": "HDR Vision Chrome extension - dev tooling only (node_modules is not part of the extension bundle)",
   "scripts": {
     "test": "node --test tools/test/*.test.js",
     "lint": "eslint src tools",
-    "check": "npm run lint && npm test && node tools/check-wgsl.js && node tools/check-shader-parity.js && node tools/check-dual-output.js && node tools/probe-knobs.js"
+    "baseline": "node tools/baseline.js",
+    "baseline:check": "node tools/baseline.js --check",
+    "check": "npm run lint && npm test && node tools/check-wgsl.js && node tools/check-shader-parity.js && node tools/check-dual-output.js && node tools/probe-knobs.js && node tools/baseline.js --check"
   },
   "devDependencies": {
     "eslint": "^9.0.0",

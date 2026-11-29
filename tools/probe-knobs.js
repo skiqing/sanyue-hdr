@@ -11,49 +11,9 @@
  */
 'use strict';
 
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const vm = require('vm');
-const { spawn } = require('child_process');
+const { extractShader, runInChrome } = require('./lib/gpu-harness');
 
-const ROOT = path.resolve(__dirname, '..');
-const SRC = path.join(ROOT, 'src', 'content', 'shaders.js');
 const PORT = 9419;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-function findChrome() {
-  const candidates = [
-    process.env.CHROME_PATH,
-    'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
-    path.join(process.env.LOCALAPPDATA || '', 'Google/Chrome/Application/chrome.exe'),
-    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-    'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
-  ].filter(Boolean);
-  for (const p of candidates) {
-    try { if (fs.statSync(p).isFile()) return p; } catch { /* continue */ }
-  }
-  throw new Error('找不到 Chrome/Edge，可用 CHROME_PATH 指定');
-}
-
-function extract() {
-  const src = fs.readFileSync(SRC, 'utf8');
-  const start = src.indexOf('const UNIFORM_FIELDS = [');
-  const imgIdx = src.indexOf('const imageShaderCode = `');
-  const end = src.indexOf('\n`;', imgIdx) + 4;
-  if (start < 0 || end < 4) throw new Error('未找到着色器定义');
-  const ctx = { console };
-  ctx.globalThis = ctx;
-  vm.createContext(ctx);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'src/shared/tone-math.js'), 'utf8'), ctx);
-  vm.runInContext(
-    src.slice(start, end) +
-    '\nthis.out = { shader: videoShaderCodeCopy, fields: UNIFORM_FIELDS, lut: HdrToneMath.buildDualLut({ targetWhite: 1.4, targetMid: 0.5, saturation: 1.1 }, 256) };',
-    ctx
-  );
-  return ctx.out;
-}
 
 function buildPage(spec) {
   return `<!DOCTYPE html><html><body><pre id="out">pending</pre><script type="module">
@@ -281,66 +241,10 @@ window.__run = async function () {
 }
 
 async function main() {
-  const chromePath = findChrome();
-  const spec = extract();
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hdrvision-probe-'));
-  const page = path.join(tmp, 'probe.html');
-  fs.writeFileSync(page, buildPage(spec), 'utf8');
-
-  const chrome = spawn(chromePath, [
-    '--headless=new',
-    '--remote-debugging-port=' + PORT,
-    '--user-data-dir=' + path.join(tmp, 'profile'),
-    '--enable-unsafe-webgpu',
-    '--use-angle=d3d11',
-    '--no-first-run',
-    '--no-default-browser-check',
-    'about:blank',
-  ], { stdio: 'ignore' });
-
-  let ws;
-  try {
-    let ready = false;
-    for (let i = 0; i < 40; i++) {
-      try { await (await fetch(`http://127.0.0.1:${PORT}/json/version`)).json(); ready = true; break; }
-      catch { await sleep(300); }
-    }
-    if (!ready) throw new Error('Chrome 调试端口未就绪');
-    const target = await (await fetch(`http://127.0.0.1:${PORT}/json/new?about:blank`, { method: 'PUT' })).json();
-    ws = new WebSocket(target.webSocketDebuggerUrl);
-    let seq = 0;
-    const pending = new Map();
-    ws.addEventListener('message', (ev) => {
-      const msg = JSON.parse(ev.data);
-      if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
-    });
-    await new Promise((res, rej) => {
-      ws.addEventListener('open', res);
-      ws.addEventListener('error', () => rej(new Error('CDP 连接失败')));
-    });
-    const send = (method, params = {}) => new Promise((res) => {
-      const id = ++seq;
-      pending.set(id, res);
-      ws.send(JSON.stringify({ id, method, params }));
-    });
-    await send('Page.enable');
-    await send('Page.navigate', { url: 'file:///' + page.replace(/\\/g, '/') });
-    await sleep(2000);
-    const r = await send('Runtime.evaluate', {
-      expression: 'window.__run()',
-      awaitPromise: true,
-      returnByValue: true,
-      timeout: 60000,
-    });
-    if (r.result && r.result.exceptionDetails) {
-      throw new Error('页面异常: ' + JSON.stringify(r.result.exceptionDetails));
-    }
-    console.log(r.result.result.value);
-  } finally {
-    try { ws && ws.close(); } catch { /* ignore */ }
-    try { chrome.kill(); } catch { /* ignore */ }
-    setTimeout(() => { try { chrome.kill('SIGKILL'); } catch { /* ignore */ } }, 1500).unref();
-  }
+  const spec = extractShader();
+  const html = buildPage(spec);
+  const value = await runInChrome(html, 'window.__run()', { port: PORT, warmupMs: 2000 });
+  console.log(value);
 }
 
 main().catch((e) => { console.error(e.message); process.exit(1); });

@@ -5360,3 +5360,70 @@ test('1.3.21 行为：3/4 层探针为绝对 1 源像素，细纹理通带不随
   assert.match(html, /不随「局部半径」缩放/);
   assert.match(html, /1 源像素/);
 });
+
+test('1.3.22 行为：高光软肩收敛为单一 C1 实现，HDR 源不再内联同形公式', () => {
+  const shader = read('src/content/shaders.js');
+  // 只看代码、不看注释：注释里会引用旧公式做对照，不能误判成「还留着两套实现」
+  const code = shader.replace(/^\s*\/\/.*$/gm, '');
+
+  // ---- 结构：只有一份软肩实现，两条路径都通过它 ----
+  assert.match(shader, /const HDR_SRC_SDR_KNEE = 0\.8;/, 'HDR 源软肩膝点必须是具名常量');
+  assert.match(shader, /const HDR_SRC_SDR_KNEE_WIDTH = 0\.2;/);
+  assert.match(shader, /fn softShoulder\(t: f32, knee: f32, width: f32\) -> f32 \{/);
+  assert.match(shader, /fn sdrSoftKnee\(t: f32\) -> f32 \{\s*return softShoulder\(t, \$\{wgslNum\(SDR_KNEE\)\}/);
+  assert.match(shader, /fn displayPeakShoulder\(l: f32, peakRatio: f32\) -> f32 \{/);
+
+  // 旧的逐通道内联肩部必须彻底消失：只要还留着 `0.8 + 0.2 *` 就说明有两套实现
+  assert.doesNotMatch(code, /0\.8 \+ 0\.2 \*/, 'HDR 源不得再内联肩部公式');
+
+  // ---- 行为：softShoulder 在膝点 C1 连续，渐近 knee+width，且单调 ----
+  const knee = 0.8, width = 0.2;
+  const f = (t) => (t <= knee || width <= 1e-6) ? t : knee + width * ((t - knee) / width) / (1 + (t - knee) / width);
+  const h = 1e-4;
+  const slopeLeft = (f(knee) - f(knee - h)) / h;
+  const slopeRight = (f(knee + h) - f(knee)) / h;
+  assert.ok(Math.abs(slopeLeft - 1) < 1e-3, '膝点左侧斜率必须为 1（原样通过）');
+  assert.ok(Math.abs(slopeRight - 1) < 1e-2, '膝点右侧斜率必须连续，实测 ' + slopeRight.toFixed(4));
+
+  // 旧实现拿 knee 当分母：x=(l-knee)/knee，斜率在膝点从 1 掉到 width/knee
+  const legacy = (t) => t <= knee ? t : knee + width * ((t - knee) / knee) / (1 + (t - knee) / knee);
+  const legacySlope = (legacy(knee + h) - legacy(knee)) / h;
+  assert.ok(Math.abs(legacySlope - width / knee) < 1e-2, '旧实现斜率应为 0.25');
+  assert.ok(legacySlope < 0.3, '旧实现的折点必须被这条回归抓住，否则断言没有意义');
+
+  assert.ok(Math.abs(f(1e6) - (knee + width)) < 1e-6, '必须渐近 knee+width');
+  let prev = -Infinity;
+  for (let t = 0; t <= 5; t += 0.001) {
+    const v = f(t);
+    assert.ok(v >= prev - 1e-12, '软肩必须单调递增，t=' + t.toFixed(3));
+    prev = v;
+  }
+
+  // ---- 行为：实测点对得上 —— l=1.105（244 nits / 220 参考白）走新式得 0.9208，
+  //      旧式得 0.8552。这正是基线里 hdrsrc-sdr 档 +0.031 的来源。 ----
+  const l = 1.105;
+  assert.ok(Math.abs(f(l) - 0.9208) < 5e-4, '新式输出实测应约 0.921');
+  assert.ok(Math.abs(legacy(l) - 0.8552) < 5e-4, '旧式输出实测应约 0.855');
+  assert.ok(f(l) > legacy(l), 'C1 形式在高光段必然高于带折点的旧式');
+});
+
+test('1.3.22 行为：applyColorPipeline 不再保留未被读取的形参', () => {
+  const shader = read('src/content/shaders.js');
+  assert.match(shader, /fn applyColorPipeline\(color: vec3<f32>, toneBase: f32\) -> vec3<f32> \{/);
+
+  // 行为：形参列表必须只有 color + toneBase 两个；历史上是四个，其中 coords/base 从未被读
+  const sig = shader.match(/fn applyColorPipeline\(([^)]*)\)/);
+  assert.ok(sig, '必须找得到签名');
+  const params = sig[1].split(',').map((s) => s.trim()).filter(Boolean);
+  assert.equal(params.length, 2, '形参个数必须是 2，实际 ' + params.length + '：' + sig[1]);
+
+  // 行为：所有调用点都必须只传 2 个实参
+  const calls = shader.match(/applyColorPipeline\((?!color:)[^;]*\)/g) || [];
+  assert.ok(calls.length >= 2, '视频与图片两处调用都要在');
+  for (const c of calls) {
+    const inner = c.slice(c.indexOf('(') + 1, c.lastIndexOf(')'));
+    const args = inner.split(',').map((s) => s.trim()).filter(Boolean);
+    assert.equal(args.length, 2, '调用点实参个数必须是 2：' + c);
+  }
+  assert.doesNotMatch(shader, /applyColorPipeline\([^)]*position\.xy/, 'coords 实参必须已删除');
+});

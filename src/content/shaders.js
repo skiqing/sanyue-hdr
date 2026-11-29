@@ -54,14 +54,29 @@ fn lutIndex(x: f32) -> f32 {
 // 1.3.19 / M1：8bit 高光软膝，必须与 tone-math.js 的 SDR_KNEE* 一致
 const SDR_KNEE = (typeof HdrToneMath !== 'undefined' && HdrToneMath.SDR_KNEE) || 0.93;
 const SDR_KNEE_WIDTH = (typeof HdrToneMath !== 'undefined' && HdrToneMath.SDR_KNEE_WIDTH) || 0.08;
+// ★ 1.3.22 / B-1：HDR 源 → SDR 画布的软肩参数。
+//   不能直接套 SDR 路径的 0.93/0.08：HDR 源归一化到参考白后 l 可以到 4.5
+//   （1000 nits / 220 nits），0.93 的膝会把 0.93 以上的全部内容压进 0.93~1.01 的
+//   窄带，8bit 输出只剩二十来个码值 —— 必然出色带。0.8 起压、渐近 1.0，
+//   给 4.5 倍的输入范围留了足够长的肩部。
+//   旧实现是内联的 `x = (l - 0.8) / 0.8`（拿 knee 当分母）配 `0.8 + 0.2 * x/(1+x)`，
+//   在 l=0.8 处斜率从 1 直接掉到 0.25 —— C0 连续但不是 C1，平滑渐变穿过 0.8 时
+//   会留下一个折点。现在改为 softShoulder 的 C1 形式（斜率从 1 连续衰减），
+//   代价是高光段整体抬高：实测 HDR 源 + SDR 画布档最大 +0.031（约 8 个 8bit 码值，
+//   0.93 以上才出现），SDR 主路径 12 张基线逐像素 0 差异。
+const HDR_SRC_SDR_KNEE = 0.8;
+const HDR_SRC_SDR_KNEE_WIDTH = 0.2;
 const sdrKneeFn = `
-// 8bit 高光软膝：toneAt（detail 斜率）与末端压缩共用同一式，避免两处漂移
-fn sdrSoftKnee(t: f32) -> f32 {
-  let knee = ${wgslNum(SDR_KNEE)};
-  let width = ${wgslNum(SDR_KNEE_WIDTH)};
-  if (t <= knee) { return t; }
+// 通用高光软肩：t <= knee 时原样通过；t = knee 处值与一阶导都连续（C1），
+// 渐近 knee + width。knee > 0、width > 0。所有「高光收敛」都必须走这一个实现。
+fn softShoulder(t: f32, knee: f32, width: f32) -> f32 {
+  if (t <= knee || width <= 1e-6) { return t; }
   let x = (t - knee) / width;
   return knee + width * (x / (1.0 + x));
+}
+// 8bit 画布的软膝：toneAt（detail 斜率）与末端压缩共用同一式，避免两处漂移
+fn sdrSoftKnee(t: f32) -> f32 {
+  return softShoulder(t, ${wgslNum(SDR_KNEE)}, ${wgslNum(SDR_KNEE_WIDTH)});
 }
 `;
 
@@ -395,15 +410,20 @@ if (midToneLift > 0.001 && outputLuma > 1e-5) {
 return result;
 }
 
-fn applyColorPipeline(color: vec3<f32>, coords: vec2<f32>, base: f32, toneBase: f32) -> vec3<f32> {
+// ★ 1.3.22 / B-3：删掉两个死参数（coords / base）。
+//   历史签名是 (color, coords, base, toneBase)，但函数体只用 toneBase，两个调用点
+//   都把同一个 dualBase 传了两次 —— coords 和 base 从某次重构起就没再被读过。
+//   同时修正注释：3/4 层**不**用更粗的低频做色调映射，层数只决定末端叠几个频段
+//   （见 DETAIL 常量与 cascadeExtraDetail）。
+fn applyColorPipeline(color: vec3<f32>, toneBase: f32) -> vec3<f32> {
 var c = color * uniforms.exposureMultiplier;
 if (uniforms.useBT2446a > 0.5) {
   if (uniforms.useLUT > 0.5) {
     // V1.2.5：双层开关下再分算法——mode 1 走真双层（base/detail），0 回退分区混合
     if (uniforms.dualLayerEnabled > 0.5) {
       if (uniforms.dualLayerMode > 0.5) {
-        // 只做 base 的色调映射；detail 由 fragmentMain 在末端压缩之后叠加
-        // 3/4 层用更粗的低频做色调映射：暗部按大范围邻域抬升，细节带仍在末端补回。
+        // 只做 base 的色调映射；detail 由 fragmentMain 在末端压缩之后叠加。
+        // 层数不参与这里的映射 —— 2/3/4 层共用同一个 base。
         c = bt2446aByBase(c, toneBase);
       } else {
         c = bt2446aDualLayer(c);
@@ -520,6 +540,20 @@ let m = mat3x3<f32>(
 return m * c;
 }
 
+// ★ 1.3.22 / B-2：显示峰值软肩。
+//   与 softShoulder 同族，但语义不同 —— 这里限的是**物理峰值**
+//   （displayPeakNits / refWhiteNits），不是用户的艺术上限 highlightCeiling。
+//   highlightCeiling 只在 HDR 画布 + SDR 源时生效（内容被人工抬亮，需要艺术封顶）；
+//   原生 HDR 源有真实 headroom，交给物理峰值管，两者不要混用。
+//   已知行为：渐近 2×peakRatio，即极端高光允许冲到峰值的两倍，再交给浏览器
+//   做最终设备映射。改成渐近 1× 需要把膝点下移到 0.7~0.85 倍峰值，那是观感改动，
+//   得有 HDR 屏做验收才动，1.3.22 只做口径收敛、不改数值。
+fn displayPeakShoulder(l: f32, peakRatio: f32) -> f32 {
+  let pr = max(peakRatio, 1e-3);
+  if (l <= pr) { return l; }
+  return pr + (l - pr) / (1.0 + (l - pr) / pr);
+}
+
 // HDR 源主路径：解码 → 归一化到 SDR 参考白 → 输出（不套逆色调映射，避免二次映射）
 fn decodeHDRSource(cIn: vec3<f32>) -> vec3<f32> {
 var lin: vec3<f32>;
@@ -547,21 +581,16 @@ let peakRatio = max(uniforms.displayPeakNits, refWhite) / refWhite;
 
 var outc: vec3<f32>;
 if (uniforms.outputIsHDR > 0.5) {
-  // HDR 画布（rgba16float + extended）：>1.0 直接作为高光输出，仅做软限幅
+  // HDR 画布（rgba16float + extended）：>1.0 直接作为高光输出，仅按显示峰值软限幅
   let l = max(luminance(lin), 1e-6);
-  if (l > peakRatio) {
-    let k = peakRatio + (l - peakRatio) / (1.0 + (l - peakRatio) / peakRatio);
-    lin = lin * (k / l);
-  }
+  let k = displayPeakShoulder(l, peakRatio);
+  lin = lin * (k / l);
   outc = vec3<f32>(srgbEncode1(lin.r), srgbEncode1(lin.g), srgbEncode1(lin.b));
 } else {
-  // SDR 画布：高光软膝压缩到 0..1，避免整屏发灰
+  // SDR 画布：按 HDR 源口径的软肩压进 0..1，避免整屏发灰
+  // 1.3.22：改调共用 softShoulder，不再内联一份同形公式
   let l = max(luminance(lin), 1e-6);
-  var mapped = l;
-  if (l > 0.8) {
-    let x = (l - 0.8) / 0.8;
-    mapped = 0.8 + 0.2 * (x / (1.0 + x));
-  }
+  let mapped = softShoulder(l, ${wgslNum(HDR_SRC_SDR_KNEE)}, ${wgslNum(HDR_SRC_SDR_KNEE_WIDTH)});
   lin = lin * (mapped / l);
   outc = vec3<f32>(
     srgbEncode1(clamp(lin.r, 0.0, 1.0)),
@@ -1046,7 +1075,7 @@ if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   // cover 裁切或补齐行场景下就是一条错位的亮/暗带 —— 这就是 3/4 层看到的虚影。
   cascadeDetail = cascadeExtraDetail(uv, origLuma, uniforms.dualLayerCount);
 }
-color = applyColorPipeline(color, position.xy, dualBase, dualBase);
+color = applyColorPipeline(color, dualBase);
 
 // ★ P1-1：与图片共用同一末端阶段（软膝/高光上限/detail/线性编码/整体增益）
 color = applyOutputStage(color, dualBase, origLuma, cascadeDetail);
@@ -1117,7 +1146,7 @@ if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   imgOrigLuma = luminance(sampled.rgb * uniforms.exposureMultiplier);
   imgCascade = cascadeExtraDetail(sampleUV, imgOrigLuma, uniforms.dualLayerCount);
 }
-var color = applyColorPipeline(sampled.rgb, position.xy, imgBase, imgBase);
+var color = applyColorPipeline(sampled.rgb, imgBase);
 // P1-1：与视频共用同一末端（8bit 软膝 / HDR 高光上限 / detail / 线性编码 / 整体增益）
 color = applyOutputStage(color, imgBase, imgOrigLuma, imgCascade);
 let a = sampled.a;
