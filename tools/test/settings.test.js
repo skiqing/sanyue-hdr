@@ -5282,8 +5282,13 @@ test('1.3.18 行为：LUT 幂采样 γ=1.4 暗部加密，查表端与生成端�
 
   assert.match(shader, /const LUT_GAMMA = \(typeof HdrToneMath !== 'undefined' && HdrToneMath\.LUT_GAMMA\) \|\| 1\.4/);
   assert.match(shader, /const LUT_INV_GAMMA = \(1 \/ LUT_GAMMA\)\.toFixed\(7\)/);
-  const count = (shader.match(/let u = \(\$\{lutU\("/g) || []).length;
-  assert.equal(count, 4, '四处 LUT 查表必须全部走 lutU，漏一处就整条曲线错位');
+  // 1.3.20：lutU 从 JS 模板内联改为 WGSL 共用函数 lutIndex，与 M1 的 sdrSoftKnee 同构
+  assert.match(shader, /const lutUFn = `/);
+  assert.match(shader, /fn lutIndex\(x: f32\) -> f32 \{\s*return pow\(max\(x, 0\.0\), \$\{LUT_INV_GAMMA\}\);/);
+  assert.match(shader, /\$\{lutUFn\}/, 'lutIndex 必须注入 commonFunctions');
+  assert.ok(!/lutU\(/.test(shader), '不得残留 JS 模板辅助 lutU');
+  const count = (shader.match(/let u = \(lutIndex\(/g) || []).length;
+  assert.equal(count, 4, '四处 LUT 查表必须全部调用 lutIndex，漏一处就整条曲线错位');
 
   // 行为验证：暗部采样格数确实增加，生成与查表互为逆函数
   const gamma = 1.4;
