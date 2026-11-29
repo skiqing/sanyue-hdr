@@ -1146,36 +1146,11 @@
     save();
   }
 
-  // ★ 鼠标滚轮调节滑块
-  function setupWheelForRange(input) {
-    input.addEventListener('wheel', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-
-      const rawStep = parseFloat(input.step) || 0.01;
-      const min = parseFloat(input.min);
-      const max = parseFloat(input.max);
-      const current = parseFloat(input.value);
-
-      // 精细滑块（step < 0.05）时，滚轮步长放大 5 倍，避免太慢
-      const multiplier = rawStep < 0.05 ? 5 : 1;
-      const step = rawStep * multiplier;
-
-      const direction = e.deltaY < 0 ? 1 : -1;
-      let newValue = current + direction * step;
-      newValue = Math.max(min, Math.min(max, newValue));
-
-      // 避免浮点误差
-      newValue = Math.round(newValue * 1000) / 1000;
-
-      if (newValue === current) return;
-
-      input.value = newValue;
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      // 滚轮没有原生 change 事件，补一个让「松手即保存」同样覆盖滚轮调节
-      input.dispatchEvent(new Event('change', { bubbles: true }));
-    }, { passive: false });
-  }
+  // 1.3.13：滚轮调参已移除。
+  // 1.3.8 曾给所有滑块加 wheel 监听（preventDefault + 改值），本意是精细调节，
+  // 实际在高级设置这种长列表里极易误触：用户只是想滚动页面，鼠标划过某个
+  // 滑块就把参数改了，还会触发「松手即保存」直接落盘。
+  // 现在不挂 wheel、也不 preventDefault —— 滚轮只负责滚动页面。
 
   function setupListeners() {
     if (el.diagToggle && el.diagBody) {
@@ -1540,14 +1515,14 @@
       if (document.visibilityState === 'hidden' && advancedDirty) flushSave();
     });
 
-    // ★ 所有滑块：滚轮支持 + 松手即写盘
+    // ★ 所有滑块：松手即写盘
     //   1.3.8：以前滑块只 markDirty，写盘依赖「保存设置」或关闭 popup 的
     //   pagehide 兜底。popup 一旦销毁，pagehide 里的异步 sendMessage 很可能
     //   发不出去 —— 用户拖完层数直接关窗，重开就回到旧值（3/4 层 → 2 层）。
-    //   change（松手 / 键盘一次调整 / 滚轮一格）立即 flushSave：拖动过程中
+    //   change（松手 / 键盘一次调整）立即 flushSave：拖动过程中
     //   仍然不写盘，误触不会产生半途配置。
+    //   1.3.13：只保留 change，不再挂 wheel —— 滚轮归页面滚动。
     document.querySelectorAll('input[type="range"]').forEach((node) => {
-      setupWheelForRange(node);
       node.addEventListener('change', () => { if (advancedDirty) flushSave(); });
     });
   }

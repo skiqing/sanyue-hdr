@@ -5006,13 +5006,7 @@ test('回归：高级设置保存条吸顶，裁切框输入立即置脏', () =>
 test('回归 1.3.8：滑块松手即写盘，不依赖 popup 关闭兜底', () => {
   const src = read('src/popup/popup.js');
 
-  // 滚轮没有原生 change，必须补发，否则滚轮调的层数又只停在内存里
-  const wheelStart = src.indexOf('function setupWheelForRange');
-  const wheelEnd = src.indexOf('function setupListeners', wheelStart);
-  assert.ok(wheelStart > 0 && wheelEnd > wheelStart);
-  assert.match(src.slice(wheelStart, wheelEnd), /new Event\('change'/);
-
-  // 所有 range 滑块：change（松手 / 键盘 / 滚轮）时 flushSave
+  // 所有 range 滑块：change（松手 / 键盘）时 flushSave
   const bindStart = src.indexOf(`document.querySelectorAll('input[type="range"]')`);
   assert.ok(bindStart > 0);
   const bind = src.slice(bindStart, bindStart + 700);
@@ -5026,6 +5020,23 @@ test('回归 1.3.8：滑块松手即写盘，不依赖 popup 关闭兜底', () =
   const dBlock = src.slice(dStart, dEnd);
   assert.match(dBlock, /markDirty\(\)/);
   assert.doesNotMatch(dBlock, /\bsave\(\)|flushSave\(\)/);
+});
+
+test('回归 1.3.13：滑块不响应鼠标滚轮，滚轮只滚动页面', () => {
+  const src = read('src/popup/popup.js');
+
+  // 1.3.8 的滚轮调参已回退：长列表里划一下就改参数，且 change 会立即写盘
+  assert.doesNotMatch(src, /setupWheelForRange/, '滚轮调节函数必须移除');
+  assert.doesNotMatch(src, /addEventListener\('wheel'/, '不允许给控件挂 wheel 监听');
+  assert.doesNotMatch(src, /deltaY/, '不允许读取滚轮增量改值');
+  // 也不能用全局 wheel 拦截来"禁用"，那会把页面滚动一起吃掉
+  assert.doesNotMatch(src, /wheel',[^)]*preventDefault/);
+
+  // 但「松手即保存」必须保留，两者是独立的
+  const bindStart = src.indexOf(`document.querySelectorAll('input[type="range"]')`);
+  const bind = src.slice(bindStart, bindStart + 500);
+  assert.match(bind, /addEventListener\('change'/);
+  assert.match(bind, /flushSave\(\)/);
 });
 
 test('回归 1.3.9：3/4 层 detail 亮度源与 base 同源，2 层保留 1.2 口径', () => {
