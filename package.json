@@ -8,6 +8,7 @@
     "lint": "eslint src tools",
     "baseline": "node tools/baseline.js",
     "baseline:check": "node tools/baseline.js --check",
+    "verify": "node tools/verify-baseline.js",
     "check": "npm run lint && npm test && node tools/check-wgsl.js && node tools/check-shader-parity.js && node tools/check-dual-output.js && node tools/probe-knobs.js && node tools/baseline.js --check"
   },
   "devDependencies": {

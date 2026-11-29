@@ -25,60 +25,13 @@
 
 const fs = require('fs');
 const path = require('path');
-const zlib = require('zlib');
 const crypto = require('crypto');
 const { ROOT, extractShader, runInChrome } = require('./lib/gpu-harness');
+const { encodePNG } = require('./lib/png');
 
 const OUT_ROOT = path.join(__dirname, 'baseline');
 const PORT = 9421;
 const Q = 4096;
-
-// ---------------- PNG 编码（无依赖） ----------------
-const CRC_TABLE = (() => {
-  const t = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    t[n] = c >>> 0;
-  }
-  return t;
-})();
-
-function crc32(buf) {
-  let c = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
-  return (c ^ 0xffffffff) >>> 0;
-}
-
-function pngChunk(type, data) {
-  const len = Buffer.alloc(4);
-  len.writeUInt32BE(data.length, 0);
-  const t = Buffer.from(type, 'ascii');
-  const crc = Buffer.alloc(4);
-  crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
-  return Buffer.concat([len, t, data, crc]);
-}
-
-/** rgb: Buffer(w*h*3)，一律用 filter 0（解码端只需支持这一种） */
-function encodePNG(w, h, rgb) {
-  const stride = w * 3;
-  const raw = Buffer.alloc((stride + 1) * h);
-  for (let y = 0; y < h; y++) {
-    raw[y * (stride + 1)] = 0;
-    rgb.copy(raw, y * (stride + 1) + 1, y * stride, y * stride + stride);
-  }
-  const ihdr = Buffer.alloc(13);
-  ihdr.writeUInt32BE(w, 0);
-  ihdr.writeUInt32BE(h, 4);
-  ihdr[8] = 8;   // bit depth
-  ihdr[9] = 2;   // color type: truecolor
-  return Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    pngChunk('IHDR', ihdr),
-    pngChunk('IDAT', zlib.deflateSync(raw, { level: 9 })),
-    pngChunk('IEND', Buffer.alloc(0)),
-  ]);
-}
 
 // ---------------- 页面 ----------------
 function buildPage(spec) {
@@ -344,6 +297,21 @@ async function render(spec) {
   return res;
 }
 
+/** 版本号是指针的默认锚点：抓的 tag 与 package.json 一致才移动指针。 */
+function updatePointer(tag, capturedAt) {
+  const cur = path.join(OUT_ROOT, 'current.json');
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  const isCurrent = tag === pkg.version;
+  const hasPointer = fs.existsSync(cur);
+  if (!isCurrent && hasPointer) {
+    const prev = JSON.parse(fs.readFileSync(cur, 'utf8')).tag;
+    console.log('未移动基线指针（仍是 ' + prev + '）：' + tag + ' 不是当前版本 ' + pkg.version);
+    return false;
+  }
+  fs.writeFileSync(cur, JSON.stringify({ tag, version: pkg.version, capturedAt }, null, 2) + '\n', 'utf8');
+  return true;
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
@@ -394,9 +362,12 @@ async function main() {
       manifest.files[f.name] = stats(f32);
     }
     fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
-    fs.writeFileSync(path.join(OUT_ROOT, 'current.json'),
-      JSON.stringify({ tag: activeTag, version: pkg.version, capturedAt: manifest.createdAt }, null, 2) + '\n', 'utf8');
+    // 指针只在「抓的正是当前版本」时才移动。补抓历史版本（比如回退着色器抓
+    // 1.3.17 做归因）不能改指针，否则 --check 会悄悄和错误的基线比对 ——
+    // 实测踩过一次：补抓 1.3.19 后 --check 报 6 张超阈，其实是比错了版本。
+    const moved = updatePointer(activeTag, manifest.createdAt);
     console.log('已写入基线 ' + activeTag + '（' + res.files.length + ' 张）→ ' + path.relative(ROOT, dir));
+    if (moved) console.log('基线指针 → ' + activeTag);
     console.log('着色器指纹: ' + hash + '  版本: ' + pkg.version);
     return;
   }
