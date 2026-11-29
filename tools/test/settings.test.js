@@ -4973,7 +4973,7 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
     /let detailSrc = select\(color, rawColor, uniforms\.dualLayerCount > 2\.5\);/);
   // 1.3.7：带通探针的 σ 要**比主 base 更窄**（0.05）。0.20 在中低对比边缘几乎
   // 不拒绝跨边邻居，窄带算子退化成 unsharp，边缘 2~4px 内留下 3.5% 的暗/亮带。
-  assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.probeScale\)\}, \$\{wgslNum\(DETAIL\.probeSigma\)\}\)/);
+  assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.probeRadiusPx\)\} \/ max\(uniforms\.dualLayerRadius, 1\.0\), \$\{wgslNum\(DETAIL\.probeSigma\)\}\)/);
   assert.match(shader, /bt2446aByBase\(c, toneBase\)/);
   assert.match(shader, /applyOutputStage\(color, imgBase, imgOrigLuma, imgCascade\)/);
   // 保留位 5/6/7 仍在布局里，但任何 shader 都不再声明它们（图片 shader 一直如此）
@@ -5063,7 +5063,7 @@ test('回归 1.3.9：3/4 层 detail 亮度源与 base 同源，2 层保留 1.2 �
 
   // 主 base 与窄带探针的 σ 口径，注释与代码必须一致（1.3.7 曾出现 0.20/0.05 漂移）
   assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.baseScale\)\}, \$\{wgslNum\(DETAIL\.mainSigma\)\}\)/);
-  assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.probeScale\)\}, \$\{wgslNum\(DETAIL\.probeSigma\)\}\)/);
+  assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.probeRadiusPx\)\} \/ max\(uniforms\.dualLayerRadius, 1\.0\), \$\{wgslNum\(DETAIL\.probeSigma\)\}\)/);
   assert.ok(!/computeLocalBase\(uv, 0\.5,/.test(shader), '0.5r 低频探针已在 1.3.7 删除');
 });
 
@@ -5141,7 +5141,7 @@ test('回归 1.3.14 / P0：detail 常数单一口径，UI 通带提示与实测�
   assert.ok(start > 0, '必须有 DETAIL 单一口径');
   const block = shader.slice(start, shader.indexOf('});', start));
   const expected = {
-    mainSigma: '0.10', probeSigma: '0.05', baseScale: '1.0', probeScale: '0.25',
+    mainSigma: '0.10', probeSigma: '0.05', baseScale: '1.0', probeRadiusPx: '1.0',
     layer2ProbeScale: '0.5', layer2Gain: '0.25',
     softClip: '0.12', layer3Gain: '0.55', layer4ExtraGain: '0.35',
     bandLow: '3', bandPeak: '8', bandHigh: '15',
@@ -5154,7 +5154,7 @@ test('回归 1.3.14 / P0：detail 常数单一口径，UI 通带提示与实测�
   // ② shader 必须真的走插值，不许在模板里重新写死数字（1.3.7 的 σ 漂移）
   assert.match(shader, /tanh\(d \/ \$\{wgslNum\(DETAIL\.softClip\)\}\)/);
   assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.layer2ProbeScale\)\}, \$\{wgslNum\(DETAIL\.probeSigma\)\}\)/);
-  assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.probeScale\)\}, \$\{wgslNum\(DETAIL\.probeSigma\)\}\)/);
+  assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.probeRadiusPx\)\} \/ max\(uniforms\.dualLayerRadius, 1\.0\), \$\{wgslNum\(DETAIL\.probeSigma\)\}\)/);
   assert.match(shader, /computeLocalBase\(sampleUV, \$\{wgslNum\(DETAIL\.baseScale\)\}, \$\{wgslNum\(DETAIL\.mainSigma\)\}\)/);
   assert.match(shader, /extra \+= \(luma - mid\) \* \$\{wgslNum\(DETAIL\.layer3Gain\)\}/);
   assert.match(shader, /extra \+= \(luma - mid\) \* \$\{wgslNum\(DETAIL\.layer4ExtraGain\)\}/);
@@ -5162,7 +5162,7 @@ test('回归 1.3.14 / P0：detail 常数单一口径，UI 通带提示与实测�
   // ③ UI 把 radius 翻译成通带；公式必须与 DETAIL 的 bandLow/Peak/High 一致
   const popup = read('src/popup/popup.js');
   assert.match(popup, /function bandHint\(radius, layers\)/);
-  assert.match(popup, /\$\{lo\}–\$\{r \* 15\}px（双峰约 \$\{r \* 4\} \/ \$\{r \* 8\}px）/);
+  assert.match(popup, /\$\{lo\}–\$\{r \* 15\}px，3\/4 层再补 3–15px 细纹理（不随半径变化）/);
   assert.match(popup, /if \(el\.dualRadiusBand\)/, '拖动与加载回显都要刷新通带提示');
   const html = read('src/popup/popup.html');
   assert.match(html, /id="dual-radius-band"/);
@@ -5181,8 +5181,8 @@ test('回归 1.3.15：0.5r 中频探针为 2/3/4 层共用，层数严格单调'
   assert.match(body, /if \(layers > 1\.5\) \{[\s\S]*?DETAIL\.layer2ProbeScale[\s\S]*?DETAIL\.layer2Gain/);
   assert.doesNotMatch(body, /layers < 2\.5/, '0.5r 探针必须让 3/4 层也吃到');
 
-  // 3/4 层在同一 0.5r 之上再叠 0.25r，4 层再加倍
-  assert.match(body, /if \(layers > 2\.5\) \{[\s\S]*?DETAIL\.probeScale/);
+  // 3/4 层在同一 0.5r 之上再叠 1 源像素细部，4 层再加倍
+  assert.match(body, /if \(layers > 2\.5\) \{[\s\S]*?DETAIL\.probeRadiusPx/);
   assert.match(body, /if \(layers > 3\.5\)/);
 
   const html = read('src/popup/popup.html');
@@ -5328,4 +5328,35 @@ test('1.3.19 行为：高光软膝 knee=0.93/0.08，三处消费点共用同一�
   const oldKnee = (l) => l <= 0.95 ? l : 0.95 + 0.05 * ((l - 0.95) / 0.05) / (1 + (l - 0.95) / 0.05);
   const slopeOld = (oldKnee(Lwhite) - oldKnee(Lwhite - 1e-4)) / 1e-4;
   assert.ok(slopeNew > slopeOld * 1.8, '末端斜率至少翻倍');
+});
+
+test('1.3.21 行为：3/4 层探针为绝对 1 源像素，细纹理通带不随半径漂移', () => {
+  const shader = read('src/content/shaders.js');
+  assert.match(shader, /probeRadiusPx: 1\.0,/, '探针半径必须是绝对像素');
+  assert.doesNotMatch(shader, /probeScale/, '旧的比例尺度必须彻底移除，防止两套口径并存');
+  assert.match(shader, /\$\{wgslNum\(DETAIL\.probeRadiusPx\)\} \/ max\(uniforms\.dualLayerRadius, 1\.0\)/);
+
+  // 行为：computeLocalBase 内部 r = max(radius,1) × radiusScale，
+  // 代入 radiusScale = probeRadiusPx / max(radius,1) 后必须恒等于 probeRadiusPx。
+  const probePx = 1.0;
+  for (const radius of [1, 4, 6, 8, 12, 20]) {
+    const scale = probePx / Math.max(radius, 1.0);
+    const r = Math.max(radius, 1.0) * scale;
+    assert.ok(Math.abs(r - probePx) < 1e-12, 'radius=' + radius + ' 时探针半径漂移到 ' + r);
+  }
+
+  // 细纹理通带 = [bandLow, bandHigh] × 探针半径，恒为 3–15px。
+  // 旧口径 0.25r 在 r=12 时是 9–45px，正好漏掉 3px 纹理——这是 1.3.20 及之前
+  // 「r=12 下加层对细纹理完全无效」的根因，必须能被这条断言抓住。
+  const band = [3, 15].map((k) => k * probePx);
+  assert.deepEqual(band, [3, 15]);
+  const oldBandAt12 = [3, 15].map((k) => k * 0.25 * 12);
+  assert.ok(oldBandAt12[0] > 3, '旧口径下沿必须高于 3px，否则这条回归没有意义');
+  assert.ok(oldBandAt12[0] <= 9 + 1e-9, '旧口径下沿应约为 9px');
+
+  // UI 必须说明细纹理通带与半径无关
+  assert.match(read('src/popup/popup.js'), /3–15px 细纹理（不随半径变化）/);
+  const html = read('src/popup/popup.html');
+  assert.match(html, /不随「局部半径」缩放/);
+  assert.match(html, /1 源像素/);
 });

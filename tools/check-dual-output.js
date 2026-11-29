@@ -324,7 +324,8 @@ window.__run = async function () {
     const fusedOk = fusedMax <= FUSED_TOL;
     log.push(fusedOk ? '采样复用一致（PASS）' : '采样复用不一致（FAIL）');
 
-    // D. 层数：用 64px 低频条纹验证 1→2 的色调差异，用真实金字塔验证 3/4 的带通增益
+    // D. 层数：用 64px 低频条纹验证 1→2 的色调差异，用 3px 细纹理验证 3/4 的带通增益
+    //    （1.3.21 起 3/4 层探针是绝对 1px，对 64px 条纹无响应——这是设计，不是退化）
     u[U.dualLayerRadius] = 12;
     u[U.debandEnabled] = 0;
     const softPattern = [];
@@ -357,7 +358,28 @@ window.__run = async function () {
     log.push('2→3 逐像素最大差: ' + d23.toExponential(3) + '  3→4: ' + d34.toExponential(3));
     // 1.3.4：2 层回到 1.2.66 的宽核（σ=0.10），小场景里 r 相对画面过大、detail 接近 0，
     // 1→2 的判据放到 E 段真实尺度（md12）；这里只确认 3/4 层确实改变了输出。
-    const layerOk = d23 > 0.005 && d34 > 0.005;
+    // ★ 1.3.21：3/4 层探针改成绝对 1 源像素后，对 64px 条纹的响应本来就接近零。
+    //   继续用 64px 判「3/4 层有没有生效」会随 radius 误报（r=12 时 d23 只有 5.4e-3），
+    //   所以判据改用 3px 细纹理——那才是这层探针的目标频段。
+    const finePattern = [];
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        finePattern.push(Math.round(160 + 10 * Math.sin(2 * Math.PI * x / 3) +
+          8 * Math.sin(2 * Math.PI * y / 3.5)));
+      }
+    }
+    const fine = [];
+    for (const n of [1, 2, 3, 4]) {
+      u[U.dualLayerCount] = n;
+      fine.push(await render(n > 1, finePattern, false, bgReal));
+    }
+    let fd23 = 0, fd34 = 0;
+    for (let i = 0; i < fine[1].length; i++) {
+      fd23 = Math.max(fd23, Math.abs(fine[2][i] - fine[1][i]));
+      fd34 = Math.max(fd34, Math.abs(fine[3][i] - fine[2][i]));
+    }
+    log.push('细纹理 2→3 逐像素最大差: ' + fd23.toExponential(3) + '  3→4: ' + fd34.toExponential(3));
+    const layerOk = fd23 > 0.005 && fd34 > 0.005;
     log.push(layerOk ? '3/4 层改变了输出（PASS）' : '3/4 层没有改变输出（FAIL）');
 
     // E. 真实尺度：512x288 + RADIUS（默认 4）。

@@ -18,7 +18,12 @@ const DETAIL = Object.freeze({
   mainSigma: 0.10,       // 主 base 的范围权重（1.2.66 口径）
   probeSigma: 0.05,      // 3/4 层窄带探针，比主 base 更严
   baseScale: 1.0,        // 主 base 的环半径 = radius × 1
-  probeScale: 0.25,      // 3/4 层窄带探针的环半径 = radius × 0.25
+  // ★ 1.3.21：3/4 层窄带探针的环半径改成**绝对源像素**，不再按 radius 缩放。
+  //   通带的绝对下沿 = 0.75r：r=4 时 3px（正好够到细节），r=12 时 9px（够不到）。
+  //   实测 r=12 下 0.25r 探针让 3/4 层对 3px 纹理的响应完全归零（8px 振幅逐层相同），
+  //   加层只在中频（32px）起作用。固定 1px 后 r=4 逐位不变，r=12 微纹理 +45%。
+  //   1px 是单环核能做到的最细尺度（8 邻域正好落在相邻纹素中心）。
+  probeRadiusPx: 1.0,
   layer2ProbeScale: 0.5, // 2 层中频探针的环半径 = radius × 0.5（P1）
   softClip: 0.12,        // detail 的 tanh 软限幅
   layer2Gain: 0.25,      // 0.5r 中频探针权重；2/3/4 层共用，保证层数严格单调
@@ -874,7 +879,7 @@ const makeLocalBaseFn = (tex, samp) => `
 //   （差 0.12 时权重仍有 0.84），窄带算子退化成 unsharp，边缘 2px 内留下暗带。
 fn computeLocalBase(uv: vec2<f32>, radiusScale: f32, sigma: f32) -> f32 {
 let e = uniforms.exposureMultiplier;
-// radiusScale=${wgslNum(DETAIL.baseScale)} → 主 base；${wgslNum(DETAIL.probeScale)} → 3/4 层的窄带探针（1.3.7 起只有这一个尺度）。
+// radiusScale=${wgslNum(DETAIL.baseScale)} → 主 base；${wgslNum(DETAIL.probeRadiusPx)}/r → 3/4 层的窄带探针（1.3.21 起为绝对像素）。
 let r = max(uniforms.dualLayerRadius, 1.0) * radiusScale;
 // ★ 1.2.51：半径按源像素算（原来是画布像素，画布收敛后会变成更大的源范围）
 let t = vec2<f32>(uniforms.sourceTexelWidth * r, uniforms.sourceTexelHeight * r);
@@ -950,12 +955,14 @@ if (layers > 1.5) {
 }
 if (layers > 2.5) {
   // ★ 1.3.7：探针的范围权重必须比主 base 更窄，取 0.05。
-  //   环半径只有 0.25r（1080p 下 3 源像素），所以「纹理」的邻居差普遍 <0.05，
+  //   1.3.21 起环半径固定 1 源像素（原为 0.25r），所以「纹理」的邻居差普遍 <0.05，
   //   而「边」的差 ≥0.1：差 0.02 时权重 ~0.92、0.05 时 ~0.61、0.12 时 ~0.056。
   //   沿用金字塔的 0.20 在低对比边缘几乎不拒绝（差 0.12 时权重仍有 0.84），
   //   窄带算子退化成普通 unsharp：实测 3 层在边缘 2px 内留下 -3.5% 的暗带、
   //   4 层在 4px 外再补一条 -2.4% 的 —— 肉眼就是「虚影」。0.05 下残到 0.3%。
-  let mid = computeLocalBase(uv, ${wgslNum(DETAIL.probeScale)}, ${wgslNum(DETAIL.probeSigma)});
+  // ★ 1.3.21：探针半径固定 1 源像素。computeLocalBase 内部是 r = max(radius,1) × radiusScale，
+  //   所以这里把 radius 除回去，得到与 radius 无关的绝对尺度。
+  let mid = computeLocalBase(uv, ${wgslNum(DETAIL.probeRadiusPx)} / max(uniforms.dualLayerRadius, 1.0), ${wgslNum(DETAIL.probeSigma)});
   extra += (luma - mid) * ${wgslNum(DETAIL.layer3Gain)};
   // ★ 1.3.7：4 层 = 同一细部频段加倍。
   //   旧写法 (mid - coarse) * 0.32 想再叠一个 0.5r 的中细部，实测在 3/6/8px

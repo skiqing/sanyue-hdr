@@ -944,7 +944,12 @@
     if (layers <= 1) return '分层合成关闭 · 无细节通带';
     const r = Math.round(radius);
     const lo = Math.round(r * 1.5);
-    return `主要增强 ${lo}–${r * 15}px（双峰约 ${r * 4} / ${r * 8}px）· 更细纹理请把半径调小`;
+    // 1.3.21：3/4 层探针是绝对 1 源像素，通带 3–15px 不随半径变化；
+    // 2 层只有 1r base + 0.5r 探针，下沿是 1.5r。
+    if (layers >= 3) {
+      return `主要增强 ${lo}–${r * 15}px，3/4 层再补 3–15px 细纹理（不随半径变化）`;
+    }
+    return `主要增强 ${lo}–${r * 15}px · 切到 3 层可再补 3–15px 细纹理`;
   }
 
   function render() {

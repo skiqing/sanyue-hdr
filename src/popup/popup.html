@@ -302,7 +302,7 @@
             <span class="setting-value" id="dual-layer-count-value">2</span>
           </div>
           <input type="range" id="dual-layer-count" value="2" data-range="dualLayers">
-          <p class="setting-desc">推荐 <b>2 层</b>（一键推荐值）。1 = 单层（关闭）；2 = 1r 主 base 加 <b>0.5r 中频探针</b>（低频走完整色调映射、细节在末端压缩后叠加）；3 = 在 2 层基础上再叠 0.25r 细部（<b>4 层 = 这一层加倍</b>）。所有层都用<b>全分辨率</b>双边环、范围权重 0.05 的窄带探针：只放行低对比纹理、把边缘邻居挡在外面，所以强边和低对比边都不留暗带或重影；也不替换色调映射的 base，加层是「更锐」而不是「换尺度重算」。2/3/4 层共用同一个 1r base，整体亮度不变。代价：2 层多 9 次采样（去色带开启时复用其环，净增 0）；3/4 层各多 18 次（净增 9）。仅 BT.2446a + LUT 路径生效，HDR 源接管（PQ / HLG）时整段跳过；旧分区模式固定 2 层</p>
+          <p class="setting-desc">推荐 <b>2 层</b>（一键推荐值）。1 = 单层（关闭）；2 = 1r 主 base 加 <b>0.5r 中频探针</b>（低频走完整色调映射、细节在末端压缩后叠加）；3 = 在 2 层基础上再叠一层 <b>1 源像素</b>的细部探针（<b>4 层 = 这一层加倍</b>）。3/4 层的探针半径<b>不随「局部半径」缩放</b>，所以任意半径下都能吃到 3–15px 的细纹理；1.3.21 之前是 0.25r，r=12 时下沿被抬到 9px，3/4 层对细纹理完全失效（只在中频起作用）。所有层都用<b>全分辨率</b>双边环、范围权重 0.05 的窄带探针：只放行低对比纹理、把边缘邻居挡在外面，所以强边和低对比边都不留暗带或重影；也不替换色调映射的 base，加层是「更锐」而不是「换尺度重算」。2/3/4 层共用同一个 1r base，整体亮度不变。代价：2 层多 9 次采样（去色带开启时复用其环，净增 0）；3/4 层各多 18 次（净增 9）。仅 BT.2446a + LUT 路径生效，HDR 源接管（PQ / HLG）时整段跳过；旧分区模式固定 2 层</p>
         </div>
         <div class="setting-item" id="dual-radius-item">
           <div class="setting-header">
@@ -310,7 +310,7 @@
             <span class="setting-value" id="dual-radius-value">12</span>
           </div>
           <input type="range" id="dual-radius" value="12" data-range="dualRadius">
-          <p class="setting-desc">推荐 <b>12</b>，单位是<b>源像素</b>而非显示像素。它决定 2 层放大哪一段尺度：<b><span id="dual-radius-band">主要增强 18–180px（双峰约 48 / 96px）· 更细纹理请把半径调小</span></b>。这个核是<b>带通</b>而不是低通：比 1.5r 更细的纹理在采样环上反相，会被范围权重全部拒绝，所以继续调「细节增益」也进不来。要把下沿再往下推，直接调小这个半径；调大则移向更大块的明暗结构</p>
+          <p class="setting-desc">推荐 <b>12</b>，单位是<b>源像素</b>而非显示像素。它决定 <b>2 层</b>放大哪一段尺度：<b><span id="dual-radius-band">主要增强 18–180px · 切到 3 层可再补 3–15px 细纹理</span></b>。这个核是<b>带通</b>而不是低通：比 1.5r 更细的纹理在采样环上反相，会被范围权重全部拒绝，所以继续调「细节增益」也进不来。3/4 层的细部探针固定 1 源像素、<b>不受这个半径影响</b></p>
         </div>
         <div class="setting-item" id="dual-detail-item">
           <div class="setting-header">
