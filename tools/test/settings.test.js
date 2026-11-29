@@ -703,7 +703,8 @@ test('P4-1 行为：shared 只编译首选路径，另一条按需补建', async
     createSampler: () => ({}),
     createBindGroupLayout: () => ({}),
     createPipelineLayout: () => ({}),
-    createTexture: () => ({ destroy() {} }),
+    // 1.3.16 / P1：占位 view 现在在构造时创建一次，mock 要提供 createView
+    createTexture: () => ({ createView: () => ({}), destroy() {} }),
     createBuffer: () => ({ destroy() {} }),
     queue: { writeTexture() {} },
   };
@@ -1981,6 +1982,8 @@ test('P2-8 SW 行为：写盘按到达顺序执行', async () => {
       },
     },
     notifyContentScripts: async () => {},
+    // 1.3.16 / P4：写盘后直接用 settings 刷 badge，测试片段不含该函数定义
+    updateBadgeForActiveTab: () => {},
     STORAGE_KEY: 'hdr_vision_global',
   };
   ctx.globalThis = ctx;
@@ -4088,7 +4091,9 @@ test('1.2.53 契约：诊断报出降级倒计时与帧时序，弹窗有对应�
 
   // 内容脚本必须在渲染循环里真的记账，不能只是有字段
   assert.match(renderers, /this\._noteFrameMetadata\(metadata, now\)/);
-  assert.match(renderers, /if \(this\._renderFrame\(\)\) \{/);
+  // 1.3.16 / P3：绘制统一走 _drawOnce，诊断记账只在 rVFC 路径（record=true）开
+  assert.match(renderers, /this\._drawOnce\(true\);/);
+  assert.match(renderers, /if \(drawn && record\) \{/);
   assert.match(renderers, /this\._framesDrawn\+\+;/);
   assert.match(renderers, /this\._maybeRestoreExternal\(\);/);
 });
@@ -4382,9 +4387,11 @@ test('1.2.56 契约：诊断报出 playbackRate/srcFps/renderMs，弹窗先报�
     assert.ok(zh[k] && en[k], '语言包缺少 ' + k);
   }
 
-  // 两个回调都要计时（rVFC 与 rAF 回退），否则降级后这个数就没了
-  assert.equal((renderers.match(/_recordRenderCost\(performance\.now\(\) - t0\)/g) || []).length, 2,
-    'rVFC 与 rAF 两条循环都必须计时');
+  // 1.3.16 / P3：两条循环共用 _drawOnce，计时只需一处；两个回调都必须走它
+  assert.equal((renderers.match(/_recordRenderCost\(performance\.now\(\) - t0\)/g) || []).length, 1,
+    '计时统一在 _drawOnce，rVFC 与 rAF 回退共用');
+  assert.equal((renderers.match(/this\._drawOnce\(true\)/g) || []).length, 2,
+    'rVFC 与 rAF 两条循环都必须通过 _drawOnce 记账');
 });
 
 // ---------- 1.2.57：浏览器丢的帧不会进回调，只能问浏览器 ----------
@@ -5181,4 +5188,56 @@ test('回归 1.3.15：0.5r 中频探针为 2/3/4 层共用，层数严格单调'
   const html = read('src/popup/popup.html');
   assert.match(html, /0\.5r 中频探针/, '文案必须说明 2 层多了一档探针');
   assert.match(html, /3\/4 层各多 18 次/, '采样代价必须如实说明');
+});
+
+test('回归 1.3.16 行为：单次绘制闸去重，四处热路径优化结构保持', () => {
+  // 行为验证：同帧内第二次触发必须被闸挡住，且事件重绘不进诊断计数
+  const rs = read('src/content/renderers.js');
+  const a = rs.indexOf('  _drawOnce(record = false) {');
+  const b = rs.indexOf('  _requestRepaint() {', a);
+  assert.ok(a > 0 && b > a);
+  const block = rs.slice(a, b).replace('_drawOnce(record = false)', 'function _drawOnce(record = false)');
+  const ctx = { performance, console };
+  vm.createContext(ctx);
+  vm.runInContext(block + `
+    this.make = () => {
+      const o = { destroyed: false, isRendering: true, _isFramePending: false,
+        _framesDrawn: 0, _recordRenderCost() {},
+        _renderFrame() { this.draws = (this.draws || 0) + 1; return true; } };
+      o.once = _drawOnce.bind(o);
+      return o;
+    };`, ctx);
+  const o = ctx.make();
+  assert.equal(o.once(true), true);
+  assert.equal(o.draws, 1);
+  assert.equal(o._framesDrawn, 1);
+  o._isFramePending = true;
+  assert.equal(o.once(true), false, '同帧第二次触发必须被挡住');
+  assert.equal(o.draws, 1);
+  o._isFramePending = false;
+  assert.equal(o.once(), true, '下一帧应正常绘制');
+  assert.equal(o.draws, 2);
+  assert.equal(o._framesDrawn, 1, '事件重绘不能污染 rVFC 诊断计数');
+
+  const shared = read('src/content/shared-resources.js');
+  assert.match(shared, /this\._pyramidDummyEntries = \[/, 'P1: 占位 entries 必须在构造时缓存');
+  assert.match(shared, /pyramidDummyEntries\(\) \{\s*return this\._pyramidDummyEntries;\s*\}/);
+  assert.doesNotMatch(shared, /pyramidDummyEntries\(\) \{[\s\S]{0,120}?createView\(\)/,
+    'P1: 热路径不得再新建 view');
+
+  const renderers = read('src/content/renderers.js');
+  assert.match(renderers, /_drawOnce\(record = false\) \{/, 'P3: 必须有单次绘制闸');
+  assert.match(renderers, /this\._onPlay = \(\) => this\._requestRepaint\(\);/);
+  assert.doesNotMatch(renderers, /this\._on(Play|Pause|Seeked) = \(\) => this\._renderFrame\(\);/,
+    'P3: 事件处理器不得绕过绘制闸');
+
+  const sw = read('src/background/service-worker.js');
+  assert.match(sw, /updateBadgeForActiveTab\(settings\);/, 'P4: 写盘后直接用已知 settings 刷 badge');
+  assert.match(sw, /const settings = knownSettings \|\| await getSettings\(\);/);
+  assert.match(sw, /if \(Date\.now\(\) - _lastBadgeSettingsAt < 1000\) return;/);
+
+  const utils = read('src/content/utils.js');
+  assert.match(utils, /const EMPTY_DUAL_LAYER = Object\.freeze\(\{\}\);/, 'P5: 共享空对象');
+  assert.equal((utils.match(/settings\.dualLayer \|\| \{\}/g) || []).length, 0,
+    'P5: 不得再有每帧空对象分配');
 });

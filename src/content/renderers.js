@@ -208,14 +208,16 @@ class VideoRenderer {
     this.useExternalTexture = true;
     this.bindGroupLayout = shared.getExternalLayout();
 
-    this._onPlay = () => this._renderFrame();
-    this._onPause = () => this._renderFrame();
-    this._onSeeked = () => this._renderFrame();
+    // 1.3.16 / P3：统一走 _requestRepaint，由 _drawOnce 的闸去重。
+    // 原来这四个 handler 直调 _renderFrame，绕过 _isFramePending。
+    this._onPlay = () => this._requestRepaint();
+    this._onPause = () => this._requestRepaint();
+    this._onSeeked = () => this._requestRepaint();
     this._onLoadedData = () => {
       // 新片源解码链是新的，一次失败不代表这条链仍不可用：立即给 external 一次机会
       // （_maybeRestoreExternal 会自己跳过「用户显式选了 copy/snapshot」的情况）
       if (this._externalRetryAt) this._externalRetryAt = Date.now();
-      this._renderFrame();
+      this._requestRepaint();
     };
 
     this._setup();
@@ -1111,6 +1113,26 @@ class VideoRenderer {
   //   1) 画布尺寸随窗口变化 → 交换链被重建，必须立刻画一帧，否则暂停时是一块黑；
   //   2) 暂停时改设置 → requestVideoFrameCallback 只有新帧上屏才回调，画面会停旧值。
   //   合并到一帧内只画一次：拖窗口时 ResizeObserver 可能连发几十次。
+  // 1.3.16 / P3：rVFC 与事件重绘共用的单次绘制闸。
+  // 原来 play/pause/seek/loadeddata 直调 _renderFrame，绕过 rVFC 里的
+  // _isFramePending 判断，事件密集时同一帧会画多次。record 只在 rVFC 路径开，
+  // 保证诊断里的 _framesDrawn / _recordRenderCost 口径与改前一致。
+  _drawOnce(record = false) {
+    if (this.destroyed || !this.isRendering || this._isFramePending) return false;
+    this._isFramePending = true;
+    const t0 = record ? performance.now() : 0;
+    try {
+      const drawn = this._renderFrame();
+      if (drawn && record) {
+        this._framesDrawn++;
+        this._recordRenderCost(performance.now() - t0);
+      }
+      return drawn;
+    } finally {
+      this._isFramePending = false;
+    }
+  }
+
   _requestRepaint() {
     if (this.destroyed || this.failed || !this.isRendering) return;
     if (this._repaintHandle) return;
@@ -1119,8 +1141,7 @@ class VideoRenderer {
       : (fn) => setTimeout(fn, 16);
     this._repaintHandle = schedule(() => {
       this._repaintHandle = 0;
-      if (this.destroyed || !this.isRendering) return;
-      this._renderFrame();
+      this._drawOnce();
     });
   }
 
@@ -1191,18 +1212,7 @@ class VideoRenderer {
         // ★ 1.2.53：metadata 里的 presentedFrames / processingDuration 是浏览器免费
         //   给出的时序事实，用来区分「解码少给帧」和「我们少画帧」。
         this._noteFrameMetadata(metadata, now);
-        if (!this._isFramePending) {
-          this._isFramePending = true;
-          const t0 = performance.now();
-          try {
-            if (this._renderFrame()) {
-              this._framesDrawn++;
-              this._recordRenderCost(performance.now() - t0);
-            }
-          } finally {
-            this._isFramePending = false;
-          }
-        }
+        this._drawOnce(true);
       } catch (e) {
         this._noteCallbackError(e);
       }
@@ -1231,18 +1241,7 @@ class VideoRenderer {
         // ★ 1.2.55：必须与 rVFC 同序（先记账再画），否则采样口径差 1 帧，
         //   速率差会恒定偏 0.5 帧/秒，正好压在告警阈值上。
         this._noteFrameMetadata(null, now);
-        if (!this._isFramePending) {
-          this._isFramePending = true;
-          const t0 = performance.now();
-          try {
-            if (this._renderFrame()) {
-              this._framesDrawn++;
-              this._recordRenderCost(performance.now() - t0);
-            }
-          } finally {
-            this._isFramePending = false;
-          }
-        }
+        this._drawOnce(true);
       } catch (e) {
         this._noteCallbackError(e);
       }

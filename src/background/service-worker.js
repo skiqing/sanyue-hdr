@@ -43,9 +43,16 @@ async function saveSettings(settings) {
 // 读取也要等队列排空，避免读到旧值后广播出去。
 let _settingsChain = Promise.resolve();
 
+// 1.3.16 / P4：SET_SETTINGS 写盘后已经持有 settings，直接用它刷 badge。
+// 同一次写入还会触发 storage.onChanged，1 秒窗口内跳过，避免第二次
+// tabs.query + getSettings。外部改 storage 仍由 onChanged 正常处理。
+let _lastBadgeSettingsAt = 0;
+
 function enqueueSettingsUpdate(settings) {
   const job = _settingsChain.then(async () => {
     await saveSettings(settings);
+    _lastBadgeSettingsAt = Date.now();
+    updateBadgeForActiveTab(settings);
     await notifyContentScripts(settings);
   });
   // 一次失败不能让后续消息永远排不上队
@@ -116,7 +123,9 @@ async function notifyContentScripts(settings) {
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes[STORAGE_KEY]) updateBadgeForActiveTab();
+  if (area !== 'local' || !changes[STORAGE_KEY]) return;
+  if (Date.now() - _lastBadgeSettingsAt < 1000) return;
+  updateBadgeForActiveTab();
 });
 
 chrome.tabs.onActivated.addListener(() => updateBadgeForActiveTab());
@@ -124,11 +133,11 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.url) updateBadgeForActiveTab();
 });
 
-async function updateBadgeForActiveTab() {
+async function updateBadgeForActiveTab(knownSettings) {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id) return;
-    const settings = await getSettings();
+    const settings = knownSettings || await getSettings();
     if (settings.enabled) {
       await chrome.action.setBadgeText({ text: '', tabId: tab.id });
     } else {

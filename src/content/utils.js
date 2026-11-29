@@ -1,6 +1,10 @@
 'use strict';
 // HDR Vision — utils.js（从 content-script.js 拆出，Phase 3 / P3-4）
 
+// 1.3.16 / P5：computeUniformData 每帧读 dualLayer，旧配置缺这个字段时
+// 原先写 `|| {}` 会每帧分配两个空对象。共用一份冻结常量，语义不变。
+const EMPTY_DUAL_LAYER = Object.freeze({});
+
 // Windows 上 Chrome 会忽略 requestAdapter 的 powerPreference，并向控制台输出
 // "The powerPreference option is currently ignored…"（crbug.com/369219127）。
 // 只在真正生效的平台传这个提示，避免每个视频页都往扩展错误面板刷一条 warning。
@@ -377,7 +381,7 @@ function computeUniformData(
   out[U.outputGain] = clampUnit('outputGain', extra?.outputGain ?? settings.outputGain ?? 1.0, 1.0);
   // 1.3.1：复用原占位槽（索引不变，不移动下游 uniform）。
   // 1 = 单层；2 = base/detail；3~4 = 多尺度级联。关闭时即使配置里存着 2 也按 1 渲染。
-  const layerSetting = settings.dualLayer || {};
+  const layerSetting = settings.dualLayer || EMPTY_DUAL_LAYER;
   // 未归一化的旧配置可能只有 enabled：开 → 2 层、关 → 1 层，与 1.2.66 行为一致。
   const rawLayers = layerSetting.layers === undefined
     ? (layerSetting.enabled ? 2 : 1)
@@ -396,7 +400,7 @@ function computeUniformData(
     Math.max(1.0, Math.min(2.0, headroom))
   );
   // V1.2.3 双层合成：40=开关 41=分界亮度 42=过渡宽度
-  const dual = settings.dualLayer || {};
+  const dual = layerSetting;
   out[U.dualLayerEnabled] = layers > 1 ? 1.0 : 0.0;
   out[U.dualLayerSplit] = clampUnit('dualSplit', dual.split ?? 0.5, 0.5);
   out[U.dualLayerSoft] = clampUnit('dualSoft', dual.soft ?? 0.15, 0.15);

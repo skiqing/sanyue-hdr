@@ -41,6 +41,14 @@ class SharedVideoResources {
     // 1.3.6：槽位 5/6/7 已是纯占位（金字塔 pass 移除），保留是为了布局稳定。
     this.pyramidSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
     this.pyramidDummy = createDummyPyramidTexture(device);
+    // 1.3.16 / P1：槽位 5/6/7 自 1.3.6 起就是纯占位，view 与 entries 都是不可变对象。
+    // 原先每次 createBindGroup 都新建一次，缓存后热路径零分配。
+    const dummyView = this.pyramidDummy.createView();
+    this._pyramidDummyEntries = [
+      { binding: 5, resource: dummyView },
+      { binding: 6, resource: dummyView },
+      { binding: 7, resource: this.pyramidSampler },
+    ];
     this.toneLut = new ToneLutManager(device, LUT_SIZE);
 
     // ★ external 路径：binding 0 = externalTexture
@@ -192,12 +200,7 @@ class SharedVideoResources {
   // 绑定槽 5/6/7 保留为 dummy：布局对所有 shader 变体保持稳定，图片 shader
   // 本来就不读它们，视频 shader 现在也不读 —— 换 shader 不需要重建 bind group。
   pyramidDummyEntries() {
-    const view = this.pyramidDummy.createView();
-    return [
-      { binding: 5, resource: view },
-      { binding: 6, resource: view },
-      { binding: 7, resource: this.pyramidSampler },
-    ];
+    return this._pyramidDummyEntries;
   }
 
   // ★ 校准探测：输出到离屏 rgba16float（与显示画布无关，始终可用）
