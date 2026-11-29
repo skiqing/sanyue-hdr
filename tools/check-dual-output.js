@@ -27,6 +27,21 @@ const SRC = path.join(ROOT, 'src', 'content', 'shaders.js');
 const PORT = 9418;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// 1.3.21：E 段（真实尺度）的双边环半径可覆盖。
+//   默认 4 是历史口径：512x288 画布上 r=4 的 T/r 与 1080p 上 r=12 等价，
+//   所以默认值测的是「比例关系」而非用户默认半径下的绝对像素行为。
+//   要看用户默认参数（radius=12）下 2/3/4 层到底差多少，用 --radius 12。
+const RADIUS = (() => {
+  const i = process.argv.indexOf('--radius');
+  const raw = i > 0 ? process.argv[i + 1] : '';
+  const v = parseInt(raw, 10);
+  if (i > 0 && (!Number.isFinite(v) || v < 1 || v > 32)) {
+    console.error('--radius 需要 1~32 的整数，收到: ' + raw);
+    process.exit(2);
+  }
+  return Number.isFinite(v) ? v : 4;
+})();
+
 function findChrome() {
   const candidates = [
     process.env.CHROME_PATH,
@@ -63,8 +78,9 @@ function extract() {
   return ctx.out;
 }
 
-function buildPage(spec) {
+function buildPage(spec, radius) {
   return `<!DOCTYPE html><html><body><pre id="out">pending</pre><script type="module">
+const RADIUS = ${radius};
 const shader = ${JSON.stringify(spec.shader)};
 const shaderNoFuse = ${JSON.stringify(spec.shaderNoFuse)};
 const FIELDS = ${JSON.stringify(spec.fields)};
@@ -74,6 +90,7 @@ const W = 32, H = 32;
 
 window.__run = async function () {
   const log = [];
+  log.push('E 段半径: ' + RADIUS + 'px' + (RADIUS === 4 ? '（默认口径，T/r 等价 1080p+r12）' : '（--radius 覆盖）'));
   try {
     if (!navigator.gpu) throw new Error('navigator.gpu 不存在');
     const adapter = await navigator.gpu.requestAdapter();
@@ -343,10 +360,11 @@ window.__run = async function () {
     const layerOk = d23 > 0.005 && d34 > 0.005;
     log.push(layerOk ? '3/4 层改变了输出（PASS）' : '3/4 层没有改变输出（FAIL）');
 
-    // E. 真实尺度：512x288 + r=4，相对半径 ≈ 1080p + r=12。
+    // E. 真实尺度：512x288 + RADIUS（默认 4）。
     //    32px 小场景里 r 相对画面过大，层间差异会被放大到不具代表性；
     //    这一段用同比例的半径量「2/3/4 层在真实画面尺寸下到底差多少」。
-    const BW = 512, BH = 288, BR = 4;
+    //    RADIUS=4 时 T/r 与 1080p + r=12 等价；要看绝对像素行为传 --radius 12。
+    const BW = 512, BH = 288, BR = RADIUS;
     const bSrc = device.createTexture({
       size: [BW, BH, 1], format: 'rgba8unorm',
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
@@ -626,7 +644,7 @@ async function main() {
   const spec = extract();
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hdrvision-dual-'));
   const page = path.join(tmp, 'check.html');
-  fs.writeFileSync(page, buildPage(spec), 'utf8');
+  fs.writeFileSync(page, buildPage(spec, RADIUS), 'utf8');
 
   const chrome = spawn(chromePath, [
     '--headless=new',
