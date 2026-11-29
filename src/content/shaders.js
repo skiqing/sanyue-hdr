@@ -32,6 +32,11 @@ const wgslNum = (x) => (Number.isInteger(x) ? x.toFixed(1) : String(x));
 
 const LUT_SIZE = 256;
 const LUT_ROWS = (typeof HdrToneMath !== 'undefined' && HdrToneMath.DUAL_ROWS) || 6;
+// 1.3.18 / M2：LUT 按幂律采样，查表前必须先用 1/GAMMA 反解回均匀索引。
+// 必须与 tone-math.js 的 LUT_GAMMA 一致，否则整条曲线错位。
+const LUT_GAMMA = (typeof HdrToneMath !== 'undefined' && HdrToneMath.LUT_GAMMA) || 1.4;
+const LUT_INV_GAMMA = (1 / LUT_GAMMA).toFixed(7);
+const lutU = (v) => `pow(max(${v}, 0.0), ${LUT_INV_GAMMA})`;
 const lutV = (row) => ((row + 0.5) / LUT_ROWS).toFixed(7);
 
 const uniformsDecl = `
@@ -134,7 +139,7 @@ fn bt2446aViaLUT(color: vec3<f32>) -> vec3<f32> {
 let luma = luminance(color);
 let lc = clamp(luma, 0.0, 1.0);
 if (lc < 1e-5) { return color; }
-let u = (lc * ${LUT_SIZE - 1}.0 + 0.5) / ${LUT_SIZE}.0;
+let u = (${lutU("lc")} * ${LUT_SIZE - 1}.0 + 0.5) / ${LUT_SIZE}.0;
 // V1.2.4：纹理 6 行，单层仍用行0/行1，中心 v 随行数变化
 //   行0 中心 = 0.5/6，行1 中心 = 1.5/6
 let v = select(${lutV(0)}, ${lutV(1)}, uniforms.outputIsHDR > 0.5);
@@ -149,7 +154,7 @@ fn bt2446aDualLayer(color: vec3<f32>) -> vec3<f32> {
 let luma = luminance(color);
 let lc = clamp(luma, 0.0, 1.0);
 if (lc < 1e-5) { return color; }
-let u = (lc * ${LUT_SIZE - 1}.0 + 0.5) / ${LUT_SIZE}.0;
+let u = (${lutU("lc")} * ${LUT_SIZE - 1}.0 + 0.5) / ${LUT_SIZE}.0;
 // 行中心：2.5/6、3.5/6、4.5/6、5.5/6
 let darkRow = select(${lutV(2)}, ${lutV(4)}, uniforms.outputIsHDR > 0.5);
 let brightRow = select(${lutV(3)}, ${lutV(5)}, uniforms.outputIsHDR > 0.5);
@@ -179,7 +184,7 @@ return 1.0 + (cap - 1.0) * (1.0 - exp(-(l - 1.0) / (cap - 1.0)));
 // 画布软膝（标量版，经 softCeilingScalar 与末端压缩共用公式）
 fn toneAt(b: f32) -> f32 {
 let bc = clamp(b, 0.0, 1.0);
-let u = (bc * ${LUT_SIZE - 1}.0 + 0.5) / ${LUT_SIZE}.0;
+let u = (${lutU("bc")} * ${LUT_SIZE - 1}.0 + 0.5) / ${LUT_SIZE}.0;
 let v = select(${lutV(0)}, ${lutV(1)}, uniforms.outputIsHDR > 0.5);
 var t = textureSampleLevel(toneLutTexture, toneLutSampler, vec2<f32>(u, v), 0.0).r;
 if (uniforms.outputIsHDR < 0.5) {
@@ -198,7 +203,7 @@ fn bt2446aByBase(color: vec3<f32>, base: f32) -> vec3<f32> {
 let luma = luminance(color);
 if (luma < 1e-5) { return color; }
 let bc = clamp(base, 0.0, 1.0);
-let u = (bc * ${LUT_SIZE - 1}.0 + 0.5) / ${LUT_SIZE}.0;
+let u = (${lutU("bc")} * ${LUT_SIZE - 1}.0 + 0.5) / ${LUT_SIZE}.0;
 let v = select(${lutV(0)}, ${lutV(1)}, uniforms.outputIsHDR > 0.5);
 let mapped = textureSampleLevel(toneLutTexture, toneLutSampler, vec2<f32>(u, v), 0.0).r;
 return color * (mapped / luma);

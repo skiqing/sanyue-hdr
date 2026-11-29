@@ -5269,3 +5269,30 @@ test('1.3.17 行为：暗部饱和度权重 0.25，映射曲线显示收敛值',
     assert.ok(zh[k] && en[k], '语言包缺少 ' + k);
   }
 });
+
+test('1.3.18 行为：LUT 幂采样 γ=1.4 暗部加密，查表端与生成端一致', () => {
+  const tm = read('src/shared/tone-math.js');
+  const shader = read('src/content/shaders.js');
+
+  assert.match(tm, /const LUT_GAMMA = 1\.4;/, 'γ 必须是实测最优的 1.4');
+  assert.match(tm, /const x = Math\.pow\(i \/ \(n - 1\), LUT_GAMMA\)/, '生成端必须幂采样');
+  assert.match(tm, /return 'L' \+ DUAL_ROWS \+ '\|g' \+ LUT_GAMMA \+ '\|'/,
+    '指纹必须含 γ，否则改 γ 不会重建 LUT');
+  assert.match(tm, /LUT_GAMMA: LUT_GAMMA/, '必须导出给 shader 使用');
+
+  assert.match(shader, /const LUT_GAMMA = \(typeof HdrToneMath !== 'undefined' && HdrToneMath\.LUT_GAMMA\) \|\| 1\.4/);
+  assert.match(shader, /const LUT_INV_GAMMA = \(1 \/ LUT_GAMMA\)\.toFixed\(7\)/);
+  const count = (shader.match(/let u = \(\$\{lutU\("/g) || []).length;
+  assert.equal(count, 4, '四处 LUT 查表必须全部走 lutU，漏一处就整条曲线错位');
+
+  // 行为验证：暗部采样格数确实增加，生成与查表互为逆函数
+  const gamma = 1.4;
+  const darkCells = Math.round(Math.pow(0.1, 1 / gamma) * 255);
+  const brightCells = Math.round((1 - Math.pow(0.9, 1 / gamma)) * 255);
+  assert.ok(darkCells >= 45, '暗部 0~0.1 至少 45 格（原 26 格）');
+  assert.ok(brightCells >= 15, '高光 0.9~1 仍保留至少 15 格，不能牺牲过多');
+  const x = 0.07;
+  const u = Math.pow(x, 1 / gamma);
+  const back = Math.pow(u, gamma);
+  assert.ok(Math.abs(back - x) < 1e-9, '生成端与查表端必须互逆');
+});

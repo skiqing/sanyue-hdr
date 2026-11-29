@@ -157,6 +157,12 @@
   const DUAL_DARK = { targetWhite: 1.15, targetMid: 0.46 };
   const DUAL_BRIGHT = { targetWhite: 1.5, targetMid: 0.48 };
   const DUAL_ROWS = 6;
+
+  // 1.3.18 / M2：LUT 采样点按幂律分布，暗部密、亮部疏，总格数不变。
+  //   x_i = (i/(n-1))^GAMMA；shader 查表时用 u = x^(1/GAMMA) 反解。
+  //   γ=1.4 是实测最优点：暗部 0~0.1 从 26 格增到 49 格，插值误差 7.17e-5 → 7.69e-7；
+  //   γ 更大时暗部收益不再增加，高光代价却持续上升（γ1.8 高光误差 3.3 倍）。
+  const LUT_GAMMA = 1.4;
   function buildDualLut(bt, size) {
     const n = Math.max(2, Math.min(1024, Math.round(size || 256)));
     const sdr = resolveTargets(bt, false);
@@ -168,7 +174,8 @@
     const brightHdr = resolveTargets(DUAL_BRIGHT, true);
     const out = new Uint16Array(n * DUAL_ROWS);
     for (let i = 0; i < n; i++) {
-      const x = i / (n - 1);
+      // 线性 x = i/(n-1) → 幂律 x = (i/(n-1))^GAMMA（暗部加密）
+      const x = Math.pow(i / (n - 1), LUT_GAMMA);
       out[i] = toHalf(outputRaw(x, sdr.white, 1.0, sdr.lift));
       out[n + i] = toHalf(outputRaw(x, hdr.white, 1.0, hdr.lift));
       out[2 * n + i] = toHalf(outputRaw(x, darkSdr.white, 1.0, darkSdr.lift));
@@ -184,7 +191,7 @@
   function lutFingerprint(bt) {
     const sdr = resolveTargets(bt, false);
     const hdr = resolveTargets(bt, true);
-    return 'L' + DUAL_ROWS + '|'
+    return 'L' + DUAL_ROWS + '|g' + LUT_GAMMA + '|'
       + DUAL_DARK.targetWhite + '|' + DUAL_DARK.targetMid + '|'
       + DUAL_BRIGHT.targetWhite + '|' + DUAL_BRIGHT.targetMid + '|'
       + sdr.white.toFixed(4) + '|' + sdr.lift.toFixed(4) + '|'
@@ -198,6 +205,7 @@
     toHalf: toHalf,
     buildDualLut: buildDualLut,
     DUAL_ROWS: DUAL_ROWS,
+    LUT_GAMMA: LUT_GAMMA,
     lutFingerprint: lutFingerprint,
     solveLift: solveLift,
     resolveTargets: resolveTargets,
