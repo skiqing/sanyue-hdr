@@ -5241,3 +5241,31 @@ test('回归 1.3.16 行为：单次绘制闸去重，四处热路径优化结构
   assert.equal((utils.match(/settings\.dualLayer \|\| \{\}/g) || []).length, 0,
     'P5: 不得再有每帧空对象分配');
 });
+
+test('1.3.17 行为：暗部饱和度权重 0.25，映射曲线显示收敛值', () => {
+  const shader = read('src/content/shaders.js');
+  assert.match(shader, /let satW = mix\(0\.25, 1\.0, smoothstep\(0\.10, 0\.60, L\)\);/);
+  assert.match(shader, /let satEff = 1\.0 \+ \(saturationFactor - 1\.0\) \* satW;/);
+
+  const smoothstep = (a, b, x) => {
+    const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
+    return t * t * (3 - 2 * t);
+  };
+  const satEff = (L, s) => 1 + (s - 1) * (0.25 + 0.75 * smoothstep(0.10, 0.60, L));
+  assert.ok(Math.abs(satEff(0.05, 1.10) - 1.025) < 1e-6, '暗部只保留 25% 提升');
+  assert.ok(Math.abs(satEff(0.35, 1.10) - 1.0625) < 1e-6, '中调约 62.5%');
+  assert.ok(Math.abs(satEff(0.70, 1.10) - 1.10) < 1e-6, '高光给满');
+  assert.ok(satEff(0.05, 0.80) < 1.0 && satEff(0.05, 0.80) >= 0.95 - 1e-9,
+    '调低饱和时暗部也降一部分，不能锚死在 1.0');
+
+  const popup = read('src/popup/popup.js');
+  assert.match(popup, /HdrToneMath\.resolveTargets\(cur\.bt2446a \|\| \{\}, hdrCanvas\)/,
+    'M7: 必须显示反解后的收敛值，而非用户设定值');
+  assert.match(popup, /diagCurve: document\.getElementById\('diag-curve'\)/);
+  assert.match(read('src/popup/popup.html'), /id="diag-curve"/);
+  const zh = JSON.parse(read('_locales/zh_CN/messages.json'));
+  const en = JSON.parse(read('_locales/en/messages.json'));
+  for (const k of ['diagCurve', 'diagCurveValue', 'diagCurvePower']) {
+    assert.ok(zh[k] && en[k], '语言包缺少 ' + k);
+  }
+});

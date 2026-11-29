@@ -48,6 +48,7 @@
     diagGreen: document.getElementById('diag-green'),
     diagLayers: document.getElementById('diag-layers'),
     diagHdr: document.getElementById('diag-hdr'),
+    diagCurve: document.getElementById('diag-curve'),
     diagSource: document.getElementById('diag-source'),
     diagUiVersion: document.getElementById('diag-ui-version'),
     diagCounts: document.getElementById('diag-counts'),
@@ -1975,6 +1976,24 @@
         { mode: v.hdrMode || 0, canvas: v.canvas || '—' });
     }
     add('diagHdr', tr('diagHdr', 'HDR 路径'), hdrText);
+
+    // ⑤b 映射曲线（1.3.17 / M7）：显示实际收敛后的参数，而不是用户设定的目标值。
+    // 8bit 画布会把白点钳到 1.25，用户常误以为「调了没生效」。
+    // 画布类型优先用内容脚本上报的 v.canvas，比 popup 端猜测更准。
+    let curveText = '';
+    const cur = (typeof settings !== 'undefined' && settings) ? settings : null;
+    if (cur && cur.mappingMode !== 'bt2446a') {
+      curveText = tr('diagCurvePower', '幂函数（无 LUT 曲线）');
+    } else if (cur && typeof HdrToneMath !== 'undefined' && HdrToneMath) {
+      const hdrCanvas = v ? /rgba16float/i.test(v.canvas || '') : false;
+      const tgt = HdrToneMath.resolveTargets(cur.bt2446a || {}, hdrCanvas);
+      curveText = diagFill(tr('diagCurveValue', '白 {white} · 中 {mid} · lift {lift}'), {
+        white: tgt.white.toFixed(2),
+        mid: tgt.mid.toFixed(2),
+        lift: tgt.lift.toFixed(2),
+      });
+    }
+    add('diagCurve', tr('diagCurve', '映射曲线'), curveText);
 
     // ⑥ 页面计数（1.2.38 已采集，但一直没展示）
     let countsText = '';

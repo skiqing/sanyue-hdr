@@ -495,6 +495,18 @@
       "description": "Diagnostics (1.2.38)",
       "message": "HDR path"
    },
+   "diagCurve": {
+      "description": "Diagnostics tone curve (1.3.17)",
+      "message": "Tone curve"
+   },
+   "diagCurveValue": {
+      "description": "Converged tone curve parameters (1.3.17)",
+      "message": "white {white} · mid {mid} · lift {lift}"
+   },
+   "diagCurvePower": {
+      "description": "Power mapping has no LUT curve (1.3.17)",
+      "message": "power curve (no LUT)"
+   },
    "diagSave": {
       "description": "Diagnostics (1.2.38)",
       "message": "Last save"
