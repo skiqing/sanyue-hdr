@@ -5427,3 +5427,59 @@ test('1.3.22 行为：applyColorPipeline 不再保留未被读取的形参', () 
   }
   assert.doesNotMatch(shader, /applyColorPipeline\([^)]*position\.xy/, 'coords 实参必须已删除');
 });
+
+test('1.3.23 行为：扫频锁相在已知正弦上返回正确的基波与 RMS', () => {
+  const src = read('tools/baseline.js');
+  const at = src.indexOf('function lockStats(rgb, w, y0, y1, T) {');
+  assert.ok(at > 0, '必须找得到 lockStats');
+  const end = src.indexOf('\n}', at) + 2;
+  const fnText = src.slice(at, end);
+  assert.ok(fnText.length > 200 && fnText.length < 2000, '抽出的函数体长度异常：' + fnText.length);
+
+  const vm2 = require('vm');
+  const ctx = { Math };
+  vm2.createContext(ctx);
+  vm2.runInContext(fnText + '\nthis.fn = lockStats;', ctx);
+  const lockStats = ctx.fn;
+
+  // 构造一个 96×48 的纯正弦：0.5 + 0.1·sin(2πx/T)，沿 y 恒定
+  const build = (T) => {
+    const w = 96, h = 48;
+    const a = new Float32Array(w * h * 3);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        a[(y * w + x) * 3] = 0.5 + 0.1 * Math.sin((2 * Math.PI * x) / T);
+      }
+    }
+    return a;
+  };
+
+  for (const T of [3, 4, 5, 8, 12, 16]) {
+    const [amp, rms] = lockStats(build(T), 96, 16, 32, T);
+    assert.ok(Math.abs(amp - 0.1) < 2e-3, 'T=' + T + ' 基波应为 0.100，实测 ' + amp.toFixed(5));
+    // 正弦的 RMS = 幅度/√2；测量窗是整数个周期，均值恰好为 0.5
+    assert.ok(Math.abs(rms - 0.1 / Math.SQRT2) < 2e-3, 'T=' + T + ' RMS 应为 0.0707，实测 ' + rms.toFixed(5));
+  }
+
+  // 反例：平坦画面必须给出 0 —— 否则「塌陷」判据会把正常画面也标成异常
+  const flat = new Float32Array(96 * 48 * 3).fill(0.5);
+  const [fa, fr] = lockStats(flat, 96, 16, 32, 8);
+  assert.ok(fa < 1e-6 && fr < 1e-6, '平坦画面必须读出 0，实测 ' + fa + ' / ' + fr);
+});
+
+test('1.3.23 行为：扫频周期表排除奈奎斯特退化点，曲线量程覆盖实测峰值', () => {
+  const src = read('tools/baseline.js');
+
+  // T=2 时 sin(πx) 在整数像素上恒为 0 —— 整条带是平的，测出来是垃圾数据
+  assert.doesNotMatch(src, /const BAND_TS = \[2,/, '周期表不得含 T=2');
+  assert.match(src, /const BAND_TS = \[3, 4, 5, 6, 8, 10, 12, 14, 16, 20, 24, 32, 48\];/);
+
+  // 实测峰值 2.60（detail 0.5→1.0 的幅度比），量程必须留出余量，
+  // 否则曲线会被画到框外 —— 这正是第一版图的缺陷
+  const ym = src.match(/const yMax = ([\d.]+);/);
+  assert.ok(ym, '必须找得到 yMax');
+  assert.ok(parseFloat(ym[1]) >= 2.7, 'yMax 必须覆盖实测 2.60，实际 ' + ym[1]);
+
+  // 图必须有 1.00 基准线：没有它，读者无法判断「1.2 算有效还是无效」
+  assert.match(src, /1\.00 = 滑块无效/);
+});

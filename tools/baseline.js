@@ -33,46 +33,24 @@ const OUT_ROOT = path.join(__dirname, 'baseline');
 const PORT = 9421;
 const Q = 4096;
 
-// ---------------- 页面 ----------------
-function buildPage(spec) {
-  return `<!DOCTYPE html><html><body><pre id="out">pending</pre><script type="module">
-const shader = ${JSON.stringify(spec.shader)};
-const FIELDS = ${JSON.stringify(spec.fields)};
-const LUT = new Uint16Array(${JSON.stringify(Array.from(spec.lut))});
-const U = Object.fromEntries(FIELDS.map((n, i) => [n, i]));
-const W = 48, H = 48;
-
-function clamp8(v) { v = Math.round(v); return v < 0 ? 0 : (v > 255 ? 255 : v); }
-function g(v) { return [v, v, v]; }
-function make(fn) {
-  const a = new Uint8Array(W * H * 4);
-  for (let y = 0; y < H; y++) {
-    for (let x = 0; x < W; x++) {
-      const c = fn(x, y);
-      const i = (y * W + x) * 4;
-      a[i] = clamp8(c[0]); a[i + 1] = clamp8(c[1]); a[i + 2] = clamp8(c[2]); a[i + 3] = 255;
-    }
-  }
-  return a;
-}
-
-// 六个场景各打一个点：
-//   gray-steps   16 级灰阶 —— LUT/软膝/单调性，越界一眼看出
-//   shadow-ramp  0..48 暗部渐变 —— M2 幂采样 LUT 的量化误差全在这里
-//   micro-3px    3px 正弦 —— 1.3.21 固定 1px 探针的作用面
-//   mid-8px      8px 正弦 —— 2 层 0.5r 中频探针的作用面
-//   hud-edge     40/220 硬边 —— detail 的暗带/虚影，最容易被看出「不干净」
-//   sat-bands    六档饱和色 —— OKLab 饱和度与端点钳位
+// ---------------- 场景 / 档位（node 侧定义，源码注入页面执行） ----------------
+// 场景是**函数源码字符串**：这段代码最终跑在页面里，node 侧从不执行它，
+// 所以写成字符串而不是真的函数（写成函数会让 eslint 报 g / make 未定义）。
+// 参数顺序 (x, y, W, H)，W/H 由场景自己声明 —— 扫频要 96 宽才测得到 T=48。
 const SCENES = [
-  { id: 'gray-steps', build: function () { return make(function (x) { return g(Math.round(Math.floor(x / (W / 16)) * 255 / 15)); }); } },
-  { id: 'shadow-ramp', build: function () { return make(function (x) { return g(48 * x / (W - 1)); }); } },
-  { id: 'micro-3px', build: function () { return make(function (x) { return g(128 + 12 * Math.sin(2 * Math.PI * x / 3)); }); } },
-  { id: 'mid-8px', build: function () { return make(function (x) { return g(150 + 25 * Math.sin(2 * Math.PI * x / 8)); }); } },
-  { id: 'hud-edge', build: function () { return make(function (x) { return g(x < W / 2 ? 40 : 220); }); } },
-  { id: 'sat-bands', build: function () {
-    const C = [[255, 0, 0], [255, 128, 0], [255, 255, 0], [0, 255, 0], [0, 128, 255], [255, 0, 255]];
-    return make(function (x) { return C[Math.min(5, Math.floor(x / (W / 6)))]; });
-  } },
+  // 六个历史场景各打一个点：
+  //   gray-steps   16 级灰阶 —— LUT/软膝/单调性，越界一眼看出
+  //   shadow-ramp  0..48 暗部渐变 —— M2 幂采样 LUT 的量化误差全在这里
+  //   micro-3px    3px 正弦 —— 1.3.21 固定 1px 探针的作用面
+  //   mid-8px      8px 正弦 —— 2 层 0.5r 中频探针的作用面
+  //   hud-edge     40/220 硬边 —— detail 的暗带/虚影，最容易被看出「不干净」
+  //   sat-bands    六档饱和色 —— OKLab 饱和度与端点钳位
+  { id: 'gray-steps', w: 48, h: 48, src: 'function (x, y, W) { return g(Math.round(Math.floor(x / (W / 16)) * 255 / 15)); }' },
+  { id: 'shadow-ramp', w: 48, h: 48, src: 'function (x, y, W) { return g(48 * x / (W - 1)); }' },
+  { id: 'micro-3px', w: 48, h: 48, src: 'function (x) { return g(128 + 12 * Math.sin(2 * Math.PI * x / 3)); }' },
+  { id: 'mid-8px', w: 48, h: 48, src: 'function (x) { return g(150 + 25 * Math.sin(2 * Math.PI * x / 8)); }' },
+  { id: 'hud-edge', w: 48, h: 48, src: 'function (x, y, W) { return g(x < W / 2 ? 40 : 220); }' },
+  { id: 'sat-bands', w: 48, h: 48, src: 'function (x, y, W) { var C = [[255, 0, 0], [255, 128, 0], [255, 255, 0], [0, 255, 0], [0, 128, 255], [255, 0, 255]]; return C[Math.min(5, Math.floor(x / (W / 6)))]; }' },
 ];
 
 const BASE = {
@@ -81,8 +59,8 @@ const BASE = {
   useBT2446a: 1, useLUT: 1,
   debandEnabled: 1, sharpenEnabled: 1, debandThreshold: 0.02, sharpenStrength: 0.6,
   outputIsHDR: 0, outputGain: 1, outputLinear: 0, highlightCeiling: 1.2,
-  canvasWidth: W, canvasHeight: H, texelWidth: 1 / W, texelHeight: 1 / H,
-  sourceTexelWidth: 1 / W, sourceTexelHeight: 1 / H,
+  canvasWidth: 48, canvasHeight: 48, texelWidth: 1 / 48, texelHeight: 1 / 48,
+  sourceTexelWidth: 1 / 48, sourceTexelHeight: 1 / 48,
   uvScaleX: 1, uvScaleY: 1, uvOffsetX: 0, uvOffsetY: 0,
   dualLayerMode: 1, dualLayerRadius: 12, dualLayerDetail: 1.0,
   dualLayerSplit: 0.5, dualLayerSoft: 0.15, dualLayerCount: 2, dualLayerEnabled: 1,
@@ -100,6 +78,68 @@ const PROFILES = [
   { id: 'hdrsrc-sdr', u: { hdrSourceMode: 1, inputTransfer: 1, dualLayerEnabled: 0, debandEnabled: 0, sharpenEnabled: 0 } },
   { id: 'hdrsrc-hdr', u: { hdrSourceMode: 1, inputTransfer: 1, outputIsHDR: 1, dualLayerEnabled: 0, debandEnabled: 0, sharpenEnabled: 0 } },
 ];
+
+// ---------------- 页面 ----------------
+/** 把着色器 + 场景源码 + 档位拼成一个自包含页面，返回 HTML 字符串。 */
+function pageSource(spec) {
+  const sceneMeta = spec.scenes.map((s) => ({ id: s.id, w: s.w, h: s.h }));
+  const sceneFns = spec.scenes.map((s) => '(' + s.src + ')').join(',\n');
+  return `<!DOCTYPE html><html><body><pre id="out">pending</pre><script type="module">
+const shader = ${JSON.stringify(spec.shader)};
+const FIELDS = ${JSON.stringify(spec.fields)};
+const LUT = new Uint16Array(${JSON.stringify(Array.from(spec.lut))});
+const U = Object.fromEntries(FIELDS.map((n, i) => [n, i]));
+const SCENES = ${JSON.stringify(sceneMeta)};
+const SCENE_FN = [
+${sceneFns}
+];
+const PROFILES = ${JSON.stringify(spec.profiles)};
+const BASE = ${JSON.stringify(spec.base)};
+const BAND = ${JSON.stringify(spec.band || null)};
+
+/**
+ * 扫频模式：在页面内直接算，只把 13×8 组数带回去。
+ * 为什么不在 Node 侧算：整图 base64 后经 CDP 返回，8 张 96×624 就是 8MB 字符串，
+ * 实测会让 Runtime.evaluate 挂死（单半径 4 档 3 秒，双半径 8 档直接不返回）。
+ *
+ * 同时返回两个量，因为它们回答不同的问题：
+ *   基波幅度 —— 某个周期还在不在，但会漏掉「波形被畸变成别的形状」的情况
+ *   去均值 RMS —— 总起伏还在不在，对形状不敏感
+ * 两者不一致就说明波形变形成非正弦（谐波/反相），那和「纹理被抹掉」是两种病。
+ */
+function lockStats(rgb, w, y0, y1, T) {
+  const periods = Math.max(1, Math.floor(64 / T));
+  const span = Math.min(w - 32, periods * T);
+  const x0 = Math.round((w - span) / 2);
+  let re = 0, im = 0, sum = 0, sum2 = 0, n = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let i = 0; i < span; i++) {
+      const v = rgb[(y * w + x0 + i) * 3];
+      const a = (2 * Math.PI * i) / T;
+      re += v * Math.cos(a);
+      im += v * Math.sin(a);
+      sum += v;
+      sum2 += v * v;
+      n++;
+    }
+  }
+  const mean = sum / n;
+  return [(2 / n) * Math.hypot(re, im), Math.sqrt(Math.max(sum2 / n - mean * mean, 0))];
+}
+
+function clamp8(v) { v = Math.round(v); return v < 0 ? 0 : (v > 255 ? 255 : v); }
+function g(v) { return [v, v, v]; }
+function make(fn, w, h) {
+  const a = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const c = fn(x, y, w, h);
+      const i = (y * w + x) * 4;
+      a[i] = clamp8(c[0]); a[i + 1] = clamp8(c[1]); a[i + 2] = clamp8(c[2]); a[i + 3] = 255;
+    }
+  }
+  return a;
+}
 
 function b64f32(arr) {
   const u8 = new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength);
@@ -140,10 +180,6 @@ window.__render = async function () {
     const perr = await device.popErrorScope();
     if (perr) throw new Error('pipeline 创建失败: ' + perr.message);
 
-    const srcTex = device.createTexture({
-      size: [W, H, 1], format: 'rgba8unorm',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
     const lutTex = device.createTexture({
       size: [256, 6, 1], format: 'r16float',
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
@@ -155,20 +191,36 @@ window.__render = async function () {
     const ub = device.createBuffer({ size: 48 * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const u = new Float32Array(48);
 
-    const bg = device.createBindGroup({ layout: bgl, entries: [
-      { binding: 0, resource: srcTex.createView() },
-      { binding: 1, resource: sampler },
-      { binding: 2, resource: { buffer: ub } },
-      { binding: 3, resource: lutTex.createView() },
-      { binding: 4, resource: sampler },
-    ] });
-
-    const outTex = device.createTexture({
-      size: [W, H, 1], format: 'rgba16float',
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
-    });
-    const ROW_BYTES = 512;
-    const readBuf = device.createBuffer({ size: ROW_BYTES * H, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    // 每个尺寸一套纹理与读回缓冲：历史场景 48×48，扫频 96×48。
+    // copyTextureToBuffer 的 bytesPerRow 必须是 256 的倍数，所以向上取整。
+    const resCache = new Map();
+    function resFor(w, h) {
+      const key = w + 'x' + h;
+      if (resCache.has(key)) return resCache.get(key);
+      const srcTex = device.createTexture({
+        size: [w, h, 1], format: 'rgba8unorm',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      });
+      const outTex = device.createTexture({
+        size: [w, h, 1], format: 'rgba16float',
+        usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      });
+      // 输出是 rgba16float（每像素 8 字节），行字节数必须是 256 的倍数。
+      const rowBytes = Math.ceil((w * 8) / 256) * 256;
+      const readBuf = device.createBuffer({
+        size: rowBytes * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      });
+      const bg = device.createBindGroup({ layout: bgl, entries: [
+        { binding: 0, resource: srcTex.createView() },
+        { binding: 1, resource: sampler },
+        { binding: 2, resource: { buffer: ub } },
+        { binding: 3, resource: lutTex.createView() },
+        { binding: 4, resource: sampler },
+      ] });
+      const r = { srcTex, outTex, rowBytes, readBuf, bg };
+      resCache.set(key, r);
+      return r;
+    }
 
     function half(h) {
       const s = (h & 0x8000) ? -1 : 1, e = (h >> 10) & 0x1f, m = h & 0x3ff;
@@ -177,36 +229,42 @@ window.__render = async function () {
       return s * Math.pow(2, e - 15) * (1 + m / 1024);
     }
 
-    async function render(over, pixels) {
-      const cfg = Object.assign({}, BASE, over);
+    async function render(over, pixels, w, h) {
+      const res = resFor(w, h);
+      // 画布/纹素尺寸必须跟着场景走，否则 detail 的半径会按错的像素尺度换算。
+      const cfg = Object.assign({}, BASE, over, {
+        canvasWidth: w, canvasHeight: h,
+        texelWidth: 1 / w, texelHeight: 1 / h,
+        sourceTexelWidth: 1 / w, sourceTexelHeight: 1 / h,
+      });
       for (const k of Object.keys(cfg)) {
         if (U[k] !== undefined) u[U[k]] = cfg[k];
       }
-      device.queue.writeTexture({ texture: srcTex }, pixels,
-        { bytesPerRow: W * 4, rowsPerImage: H }, { width: W, height: H });
+      device.queue.writeTexture({ texture: res.srcTex }, pixels,
+        { bytesPerRow: w * 4, rowsPerImage: h }, { width: w, height: h });
       device.queue.writeBuffer(ub, 0, u);
 
       const enc = device.createCommandEncoder();
       const pass = enc.beginRenderPass({ colorAttachments: [{
-        view: outTex.createView(), loadOp: 'clear', storeOp: 'store',
+        view: res.outTex.createView(), loadOp: 'clear', storeOp: 'store',
         clearValue: { r: 0, g: 0, b: 0, a: 0 },
       }] });
       pass.setPipeline(pipe);
-      pass.setBindGroup(0, bg);
+      pass.setBindGroup(0, res.bg);
       pass.draw(3);
       pass.end();
-      enc.copyTextureToBuffer({ texture: outTex }, { buffer: readBuf, bytesPerRow: ROW_BYTES },
-        { width: W, height: H, depthOrArrayLayers: 1 });
+      enc.copyTextureToBuffer({ texture: res.outTex }, { buffer: res.readBuf, bytesPerRow: res.rowBytes },
+        { width: w, height: h, depthOrArrayLayers: 1 });
       device.queue.submit([enc.finish()]);
-      await readBuf.mapAsync(GPUMapMode.READ);
-      const u16 = new Uint16Array(readBuf.getMappedRange().slice(0, ROW_BYTES * H));
-      readBuf.unmap();
-      const stride = ROW_BYTES / 2;
-      const rgb = new Float32Array(W * H * 3);
-      for (let y = 0; y < H; y++) {
-        for (let x = 0; x < W; x++) {
+      await res.readBuf.mapAsync(GPUMapMode.READ);
+      const u16 = new Uint16Array(res.readBuf.getMappedRange().slice(0, res.rowBytes * h));
+      res.readBuf.unmap();
+      const stride = res.rowBytes / 2;
+      const rgb = new Float32Array(w * h * 3);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
           const j = y * stride + x * 4;
-          const k = (y * W + x) * 3;
+          const k = (y * w + x) * 3;
           rgb[k] = half(u16[j]); rgb[k + 1] = half(u16[j + 1]); rgb[k + 2] = half(u16[j + 2]);
         }
       }
@@ -215,9 +273,20 @@ window.__render = async function () {
 
     const out = [];
     for (const p of PROFILES) {
-      for (const s of SCENES) {
-        const rgb = await render(p.u, s.build());
-        out.push({ name: p.id + '__' + s.id, w: W, h: H, data: b64f32(rgb) });
+      for (let i = 0; i < SCENES.length; i++) {
+        const s = SCENES[i];
+        const rgb = await render(p.u, make(SCENE_FN[i], s.w, s.h), s.w, s.h);
+        if (BAND) {
+          const st = BAND.ts.map((T, b) => lockStats(rgb, s.w, b * BAND.h + 16, b * BAND.h + 32, T));
+          const item = { name: p.id + '__' + s.id, amps: st.map((x) => x[0]), rmss: st.map((x) => x[1]) };
+          if (BAND.dump && BAND.dump.profiles.indexOf(p.id) >= 0) {
+            const y = BAND.dump.band * BAND.h + 24;
+            item.row = Array.from({ length: s.w }, (_, x) => rgb[(y * s.w + x) * 3]);
+          }
+          out.push(item);
+        } else {
+          out.push({ name: p.id + '__' + s.id, w: s.w, h: s.h, data: b64f32(rgb) });
+        }
       }
     }
     if (gpuErrors.length) throw new Error('GPU 报错: ' + gpuErrors[0]);
@@ -274,12 +343,14 @@ function stats(f32) {
 
 // ---------------- 主流程 ----------------
 function parseArgs(argv) {
-  const a = { check: false, list: false, tag: '', heatmap: false, threshold: 1 / 255 };
+  const a = { check: false, list: false, tag: '', heatmap: false, threshold: 1 / 255, band: false, radius: '' };
   for (let i = 0; i < argv.length; i++) {
     const s = argv[i];
     if (s === '--check') a.check = true;
     else if (s === '--list') a.list = true;
     else if (s === '--heatmap') a.heatmap = true;
+    else if (s === '--band') a.band = true;
+    else if (s === '--radius') a.radius = argv[++i] || '';
     else if (s === '--tag') a.tag = argv[++i] || '';
     else if (s === '--threshold') a.threshold = parseFloat(argv[++i]);
   }
@@ -290,11 +361,249 @@ function shaderHash(spec) {
   return crypto.createHash('sha256').update(spec.shader).digest('hex').slice(0, 16);
 }
 
-async function render(spec) {
-  const res = await runInChrome(buildPage(spec), 'window.__render()', { port: PORT, warmupMs: 2000, timeoutMs: 180000 });
+async function renderPage(spec) {
+  const res = await runInChrome(pageSource(spec), 'window.__render()', { port: PORT, warmupMs: 2000, timeoutMs: 180000 });
   if (!res) throw new Error('页面没有返回值');
   if (res.error) throw new Error('渲染失败: ' + res.error);
   return res;
+}
+
+// ---------------- 扫频（A）：detail 的增量频率响应 ----------------
+// 测什么：同一个正弦场景，detail 开 / 关两次渲染，比值就是 detail 对**这个周期**
+// 的净增益。关掉 detail 的参照里仍有 tone 曲线、饱和度、deband、CAS，比值把它们
+// 一起约掉，剩下的就是 detail 链自己的作用。1.0 = 没有作用。
+// T=2 被排除：sin(2πx/2) 在整数像素上恒为 0（奈奎斯特退化），测出来是一条平线。
+// 真实视频里也不存在稳定的 1px 交替，2px 周期的内容在 4:2:0 采样后本就无法还原。
+const BAND_TS = [3, 4, 5, 6, 8, 10, 12, 14, 16, 20, 24, 32, 48];
+const BAND_H = 48;   // 每条带的高度；测量区取带内 16~32 行，距带边界 16 行 > r=12 环的跨度
+
+/**
+ * 扫频图：一个画面里按水平带叠 13 种周期。
+ * 为什么不用「一个 T 一张图」：112 次渲染要跑十几分钟，而带间距离 48 > r=12 的
+ * 采样跨度，中心 16 行不受邻带影响 —— 8 次渲染拿到同一批数据。
+ */
+function sweepScene() {
+  return {
+    id: 'sweep',
+    w: 96,
+    h: BAND_TS.length * BAND_H,
+    src: 'function (x, y) { var band = Math.floor(y / ' + BAND_H + '); var T = ' + JSON.stringify(BAND_TS) + '[band];'
+      + ' return g(178 + 12 * Math.sin(2 * Math.PI * x / T)); }',
+  };
+}
+
+function bandSvg(rows, radii, tone) {
+  const W = 780, H = 440, L = 64, R = 18, Tp = 62, B = 48;
+  const iw = W - L - R, ih = H - Tp - B;
+  const ts = BAND_TS;
+  const xOf = (t) => L + (Math.log2(t) - Math.log2(3)) / (Math.log2(48) - Math.log2(3)) * iw;
+  const yMax = 3.0;          // 实测峰值 2.6，原先的 2.0 会把曲线画到框外
+  const yOf = (v) => Tp + ih - Math.min(v, yMax) / yMax * ih;
+  const COL = ['#8b949e', '#58a6ff', '#3fb950'];
+  let s = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '">';
+  s += '<rect width="' + W + '" height="' + H + '" fill="#0d1117"/>';
+
+  // 塌陷区：tone < 0.5 的周期，detail 在这里主要在补色调映射压掉的对比度
+  const r0 = radii[0];
+  for (const t of ts) {
+    if (tone[r0][t] != null && tone[r0][t] < 0.5) {
+      s += '<rect x="' + (xOf(t) - 7) + '" y="' + Tp + '" width="14" height="' + ih + '" fill="#f85149" opacity="0.10"/>';
+    }
+  }
+
+  for (let v = 0; v <= yMax; v += 0.5) {
+    const w = Math.abs(v - 1) < 1e-9 ? 1.4 : 1;
+    s += '<line x1="' + L + '" y1="' + yOf(v) + '" x2="' + (L + iw) + '" y2="' + yOf(v) + '" stroke="' +
+      (Math.abs(v - 1) < 1e-9 ? '#f0f6fc' : '#21262d') + '" stroke-width="' + w + '"' +
+      (Math.abs(v - 1) < 1e-9 ? ' stroke-dasharray="3 4" opacity=".45"' : '') + '/>';
+    s += '<text x="' + (L - 8) + '" y="' + (yOf(v) + 4) + '" fill="#8b949e" font-size="11" text-anchor="end" font-family="monospace">' + v.toFixed(2) + '</text>';
+  }
+  s += '<text x="' + (L + iw - 4) + '" y="' + (yOf(1) - 5) + '" fill="#8b949e" font-size="10" text-anchor="end" font-family="monospace">1.00 = 滑块无效</text>';
+
+  s += '<line x1="' + xOf(r0) + '" y1="' + Tp + '" x2="' + xOf(r0) + '" y2="' + (Tp + ih) + '" stroke="#f85149" stroke-dasharray="4 3" opacity=".5"/>';
+  s += '<text x="' + (xOf(r0) + 5) + '" y="' + (Tp + ih - 6) + '" fill="#f85149" font-size="10" font-family="monospace" opacity=".8">T=r</text>';
+
+  for (const t of ts) {
+    s += '<text x="' + xOf(t) + '" y="' + (Tp + ih + 16) + '" fill="#8b949e" font-size="10" text-anchor="middle" font-family="monospace">' + t + '</text>';
+  }
+  s += '<text x="' + (L + iw / 2) + '" y="' + (H - 10) + '" fill="#8b949e" font-size="11" text-anchor="middle">周期 T（源像素，对数轴）</text>';
+  s += '<text x="14" y="' + (Tp + ih / 2) + '" fill="#8b949e" font-size="11" transform="rotate(-90 14 ' + (Tp + ih / 2) + ')" text-anchor="middle">detail 滑块 0.5→1.0 的幅度比</text>';
+
+  const names = ['2 层', '3 层', '4 层'];
+  radii.forEach((r, ri) => {
+    for (let li = 0; li < 3; li++) {
+      const pts = ts.map((t) => {
+        const v = rows[r][t][li];
+        return v == null ? null : xOf(t).toFixed(1) + ',' + yOf(v).toFixed(1);
+      }).filter(Boolean).join(' ');
+      s += '<polyline points="' + pts + '" fill="none" stroke="' + COL[li] + '" stroke-width="' + (ri === 0 ? 2 : 1.1) + '" opacity="' + (ri === 0 ? 1 : 0.4) + '" stroke-linejoin="round"/>';
+    }
+  });
+
+  // 图例放在顶部留白里，横排两行，避开曲线
+  let lx = L;
+  for (let li = 0; li < 3; li++) {
+    s += '<rect x="' + lx + '" y="16" width="16" height="3" fill="' + COL[li] + '"/>';
+    s += '<text x="' + (lx + 22) + '" y="21" fill="#c9d1d9" font-size="11.5" font-family="monospace">' + names[li] + '</text>';
+    lx += 78;
+  }
+  lx = L;
+  for (let ri = 0; ri < radii.length; ri++) {
+    s += '<rect x="' + lx + '" y="36" width="16" height="3" fill="#c9d1d9" opacity="' + (ri === 0 ? 1 : 0.4) + '"/>';
+    s += '<text x="' + (lx + 22) + '" y="41" fill="#8b949e" font-size="11" font-family="monospace">r=' + radii[ri] + (ri === 0 ? '（粗）' : '（细）') + '</text>';
+    lx += 92;
+  }
+  s += '<rect x="' + (W - 300) + '" y="14" width="11" height="11" fill="#f85149" opacity="0.18"/>';
+  s += '<text x="' + (W - 284) + '" y="23" fill="#8b949e" font-size="10.5" font-family="monospace">红色竖带 = 色调映射先把对比度压掉一半以上的周期</text>';
+  s += '</svg>';
+  return s;
+}
+
+async function runBand(shaderSpec, args, pkg) {
+  const radii = String(args.radius || '12,4').split(',').map((s) => parseFloat(s)).filter((v) => v > 0);
+  const scenes = [sweepScene()];
+  // BAND_DUMP='r4-d0:3' → 额外带回该档位、该周期那一带的中心行像素，用于人工核对
+  let dump = null;
+  if (process.env.BAND_DUMP) {
+    const items = process.env.BAND_DUMP.split(',').map((s) => s.split(':'));
+    const band = BAND_TS.indexOf(+items[0][1]);
+    if (band < 0) throw new Error('BAND_DUMP 的周期必须是 ' + BAND_TS.join('/'));
+    dump = { profiles: items.map((x) => x[0]), band };
+  }
+  const profiles = [];
+  for (const r of radii) {
+    // off：双层整条关掉（含「用 base 做色调映射」）—— 用来量整条链的净效果
+    // d0 ：双层开着、detail 增益 0 —— 用来隔离 detail 自己的增益
+    // 只拿 off 当参照会把局部色调映射的账算进 detail，实测 20~32px 会显示成
+    // 「detail 在抑制纹理」（比值 0.92），其实是 base 色调映射压了中频对比度。
+    profiles.push({ id: 'r' + r + '-off', u: { dualLayerRadius: r, dualLayerEnabled: 0 } });
+    profiles.push({ id: 'r' + r + '-d0', u: { dualLayerRadius: r, dualLayerDetail: 0 } });
+    // dh：detail 增益 0.5。d0 在某些周期塌到 1%，拿它当分母会算出 100 倍这种病态值；
+    // 用 0.5 与 1.0 的差算「把滑块从 0.5 拉到 1.0 变强多少」，分母始终是正常量级。
+    profiles.push({ id: 'r' + r + '-dh', u: { dualLayerRadius: r, dualLayerDetail: 0.5 } });
+    profiles.push({ id: 'r' + r + '-l2', u: { dualLayerRadius: r } });
+    profiles.push({ id: 'r' + r + '-l3', u: { dualLayerRadius: r, dualLayerCount: 3 } });
+    profiles.push({ id: 'r' + r + '-l4', u: { dualLayerRadius: r, dualLayerCount: 4 } });
+    // deband 关掉时 base 不走 baseFromRing12 融合路径，改走 computeLocalBase。
+    // 两条路径的环几何不同 —— 塌陷点若跟着移动，就证明是采样几何造成的，不是 LUT。
+    profiles.push({ id: 'r' + r + '-offn', u: { dualLayerRadius: r, dualLayerEnabled: 0, debandEnabled: 0 } });
+    profiles.push({ id: 'r' + r + '-l4n', u: { dualLayerRadius: r, dualLayerCount: 4, debandEnabled: 0 } });
+  }
+  const spec = Object.assign({}, shaderSpec, {
+    scenes, profiles, base: BASE, band: { ts: BAND_TS, h: BAND_H, dump },
+  });
+  const res = await renderPage(spec);
+
+  // 页面内已算好：amp/rms[档位名][T]
+  const amp = {};
+  const rms = {};
+  for (const f of res.files) {
+    const m = f.name.match(/^(.*)__sweep$/);
+    const pa = (amp[m[1]] = amp[m[1]] || {});
+    const pr = (rms[m[1]] = rms[m[1]] || {});
+    BAND_TS.forEach((T, b) => { pa[T] = f.amps[b]; pr[T] = f.rmss[b]; });
+  }
+
+  // 三张表回答三个不同的问题：
+  //   net  用户感知：关掉双层 → 开 4 层，纹理到底变强还是变弱
+  //   rows detail 自己：detail 增益 0 → 满增益，剥离色调映射的影响
+  //   tone 色调映射自己：逐像素 luma → base，这一列与 detail 无关
+  const net = {};
+  const rows = {};
+  const tone = {};
+  for (const r of radii) {
+    net[r] = {};
+    rows[r] = {};
+    tone[r] = {};
+    for (const T of BAND_TS) {
+      const d0 = amp['r' + r + '-d0'][T];
+      const off = amp['r' + r + '-off'][T];
+      net[r][T] = [2, 3, 4].map((L) => (off > 1e-9 ? amp['r' + r + '-l' + L][T] / off : null));
+      const half = amp['r' + r + '-dh'][T];
+      rows[r][T] = [2, 3, 4].map((L) => {
+        const v = amp['r' + r + '-l' + L][T];
+        return half > 1e-9 ? v / half : null;
+      });
+      tone[r][T] = off > 1e-9 ? d0 / off : null;
+    }
+  }
+
+  const vw = 8;
+  if (dump) {
+    for (const f of res.files) {
+      if (!f.row) continue;
+      const mx = Math.max.apply(null, f.row), mn = Math.min.apply(null, f.row);
+      console.log('dump ' + f.name + '  T=' + BAND_TS[dump.band] + '  峰谷=' + (mx - mn).toFixed(4) + '  均值=' +
+        (f.row.reduce((a, b) => a + b, 0) / f.row.length).toFixed(4));
+      console.log('  ' + f.row.map((v) => v.toFixed(3)).join(' '));
+    }
+    console.log('');
+  }
+  if (process.env.BAND_DEBUG) {
+    for (const kind of ['amp', 'rms']) {
+      const src = kind === 'amp' ? amp : rms;
+      const keys = Object.keys(src);
+      console.log('原始' + (kind === 'amp' ? '基波幅度' : '去均值 RMS') + '（未取比值）');
+      console.log('T(px)'.padEnd(vw) + keys.map((k) => k.padEnd(10)).join(''));
+      for (const T of BAND_TS) {
+        console.log(String(T).padEnd(vw) + keys.map((k) => src[k][T].toFixed(5).padEnd(10)).join(''));
+      }
+      console.log('');
+    }
+  }
+  const table = (title, get) => {
+    console.log('');
+    console.log('--- ' + title + ' ---');
+    for (const r of radii) {
+      console.log(' r=' + r + '   T(px)'.padEnd(vw - 1) + 'T/r'.padEnd(7) + '2 层'.padEnd(9) + '3 层'.padEnd(9) + '4 层');
+      for (const T of BAND_TS) {
+        const [a2, a3, a4] = get(r, T);
+        const fmt = (v) => (v == null ? '-' : v.toFixed(3)).padEnd(9);
+        console.log('       ' + String(T).padEnd(vw - 2) + (T / r).toFixed(1).padEnd(7) + fmt(a2) + fmt(a3) + fmt(a4));
+      }
+    }
+  };
+
+  console.log('扫频：双层链的频率响应  版本 ' + pkg.version);
+  console.log('场景：96×' + (BAND_TS.length * BAND_H) + '，' + BAND_TS.length + ' 条水平带各一种周期，均值 178 / 正弦幅度 12 码值；');
+  console.log('      每条带取中心 y=16..32、x 方向取整数个周期的基波锁相幅度。1.00 = 无作用，<1 = 抑制。');
+
+  table('一、用户感知：关掉双层 → 2/3/4 层', (r, T) => net[r][T]);
+  table('二、detail 滑块从 0.5 拉到 1.0，纹理变强多少（1.00 = 没感觉）', (r, T) => rows[r][T]);
+  table('三、色调映射自己的传递：逐像素 luma → base（与 detail 无关）', (r, T) => [tone[r][T], tone[r][T], tone[r][T]]);
+
+  console.log('');
+  console.log('--- 四、deband 关掉后的净效果（base 改走 computeLocalBase，环几何变了）---');
+  for (const r of radii) {
+    console.log(' r=' + r + '   T(px)  T/r    deband开   deband关');
+    for (const T of BAND_TS) {
+      const on = net[r][T][2];
+      const offn = amp['r' + r + '-offn'][T];
+      const v = offn > 1e-9 ? amp['r' + r + '-l4n'][T] / offn : null;
+      console.log('       ' + String(T).padEnd(7) + (T / r).toFixed(1).padEnd(7) +
+        (on == null ? '-' : on.toFixed(3)).padEnd(11) + (v == null ? '-' : v.toFixed(3)));
+    }
+  }
+
+  const crushed = [];
+  for (const r of radii) {
+    for (const T of BAND_TS) {
+      if (tone[r][T] != null && tone[r][T] < 0.5) crushed.push('r=' + r + ' T=' + T + '（' + tone[r][T].toFixed(2) + '）');
+    }
+  }
+  if (crushed.length) {
+    console.log('');
+    console.log('⚠ 色调映射把这些周期的对比度压掉了一半以上：' + crushed.join('、'));
+    console.log('  这些格上 detail 的高增益有一部分只是在补回塌陷，不是在加锐 —— 看第二张表时不要当成锐化能力。');
+  }
+
+  const outDir = path.join(OUT_ROOT);
+  fs.mkdirSync(outDir, { recursive: true });
+  const svgPath = path.join(outDir, 'band.svg');
+  fs.writeFileSync(svgPath, bandSvg(rows, radii, tone), 'utf8');
+  console.log('');
+  console.log('曲线 → ' + path.relative(ROOT, svgPath));
+  return rows;
 }
 
 /** 版本号是指针的默认锚点：抓的 tag 与 package.json 一致才移动指针。 */
@@ -315,14 +624,22 @@ function updatePointer(tag, capturedAt) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  const spec = extractShader();
+  const shaderSpec = extractShader();
 
   if (args.list) {
     console.log('版本: ' + pkg.version);
     console.log('档位: sdr-2l / sdr-4l / hdrsrc-sdr / hdrsrc-hdr');
-    console.log('场景: gray-steps / shadow-ramp / micro-3px / mid-8px / hud-edge / sat-bands');
+    console.log('场景: ' + SCENES.map((s) => s.id + '(' + s.w + '×' + s.h + ')').join(' / '));
+    console.log('扫频: node tools/baseline.js --band [--radius 12,4]');
     return;
   }
+
+  if (args.band) {
+    await runBand(shaderSpec, args, pkg);
+    return;
+  }
+
+  const spec = Object.assign({}, shaderSpec, { scenes: SCENES, profiles: PROFILES, base: BASE });
 
   const tag = args.tag || (args.check ? '' : pkg.version);
   let dir;
@@ -344,7 +661,7 @@ async function main() {
     throw new Error('基线不存在: ' + dir + '（先用 --tag <名字> 抓一份）');
   }
 
-  const res = await render(spec);
+  const res = await renderPage(spec);
   const hash = shaderHash(spec);
 
   if (!args.check) {
