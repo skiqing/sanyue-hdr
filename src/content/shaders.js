@@ -928,15 +928,21 @@ struct BaseSample {
 //   sigma：亮度范围权重。主 base 固定 ${wgslNum(DETAIL.mainSigma)}（1.2.66 的取值，base 贴得近、detail 更「实」）；
 //   3/4 层的窄带探针传 ${wgslNum(DETAIL.probeSigma)} —— 1.3.7 从 0.20 收窄到这里：0.20 在低对比边缘几乎不拒绝
 //   （差 0.12 时权重仍有 0.84），窄带算子退化成 unsharp，边缘 2px 内留下暗带。
+// 1.3.26 / O2：薄包装，所有既有调用点不变；两个 detail 探针改走下面的
+// computeLocalBaseFromCenter，共享同一次中心采样（原本各采一次）。
 fn computeLocalBase(uv: vec2<f32>, radiusScale: f32, sigma: f32) -> BaseSample {
+return computeLocalBaseFromCenter(uv, radiusScale, sigma,
+  textureSampleBaseClampToEdge(${tex}, ${samp}, uv).rgb, true);
+}
+
+fn computeLocalBaseFromCenter(uv: vec2<f32>, radiusScale: f32, sigma: f32, centerRGB: vec3<f32>, wantSpread: bool) -> BaseSample {
 let e = uniforms.exposureMultiplier;
 // radiusScale=${wgslNum(DETAIL.baseScale)} → 主 base；${wgslNum(DETAIL.probeRadiusPx)}/r → 3/4 层的窄带探针（1.3.21 起为绝对像素）。
 let r = max(uniforms.dualLayerRadius, 1.0) * radiusScale;
 // ★ 1.2.51：半径按源像素算（原来是画布像素，画布收敛后会变成更大的源范围）
 let t = vec2<f32>(uniforms.sourceTexelWidth * r, uniforms.sourceTexelHeight * r);
 
-let c0 = textureSampleBaseClampToEdge(${tex}, ${samp}, uv).rgb;
-let Lc = luminance(c0) * e;
+let Lc = luminance(centerRGB) * e;
 
 // 权重口径：sigma=${wgslNum(DETAIL.mainSigma)}（主 base）时亮度差 0.05 → 0.88、0.15 → 0.32、0.30 → 0.011；
 // sigma=${wgslNum(DETAIL.probeSigma)}（窄带探针）更严，专门挡住低对比边缘的跨边邻居。
@@ -988,9 +994,14 @@ acc += L4 * w4; wsum += w4;
 acc += L5 * w5; wsum += w5;
 acc += L6 * w6; wsum += w6;
 acc += L7 * w7; wsum += w7;
-// 极差取全部 9 个样本（含中心），不受双边权重影响 —— 被拒掉的那一侧才算数
-let hi = max(max(max(max(L0, L1), max(L2, L3)), max(max(L4, L5), max(L6, L7))), Lc);
-let lo = min(min(min(min(L0, L1), min(L2, L3)), min(min(L4, L5), min(L6, L7))), Lc);
+// 极差取全部 9 个样本（含中心），不受双边权重影响 —— 被拒掉的那一侧才算数。
+// 探针只用 .luma，wantSpread=false 时跳过这 16 次 min/max；luma 与门控时逐位相同。
+var hi = Lc;
+var lo = Lc;
+if (wantSpread) {
+  hi = max(max(max(max(L0, L1), max(L2, L3)), max(max(L4, L5), max(L6, L7))), Lc);
+  lo = min(min(min(min(L0, L1), min(L2, L3)), min(min(L4, L5), min(L6, L7))), Lc);
+}
 return BaseSample(acc / wsum, hi - lo);
 }
 
@@ -998,13 +1009,13 @@ return BaseSample(acc / wsum, hi - lo);
 //   为什么放弃半分辨率金字塔：L1 是画布 1/2 尺寸的重建，主 pass 双线性取样会在
 //   硬边处把两侧颜色混在一起 —— 暗侧像素拿到偏亮的 mid，(luma - mid) 直接变成
 //   -0.1 量级的暗带，这正是 3/4 层的「虚影」。
-fn cascadeExtraDetail(uv: vec2<f32>, luma: f32, layers: f32) -> f32 {
+fn cascadeExtraDetail(uv: vec2<f32>, luma: f32, layers: f32, centerRGB: vec3<f32>) -> f32 {
 var extra = 0.0;
 // ★ 1.3.15 / P1：2 层在 1r 主 base 之外补一个 0.5r 中频探针。
 //   单环核的响应只落在 T/r ∈ [3,15]，r=12 时 8px 纹理完全进不来；
 //   0.5r 环把通带下沿压到约 18px，且不替换主 base（1r 的观感保留）。
 if (layers > 1.5) {
-  let mid2 = computeLocalBase(uv, ${wgslNum(DETAIL.layer2ProbeScale)}, ${wgslNum(DETAIL.probeSigma)}).luma;
+  let mid2 = computeLocalBaseFromCenter(uv, ${wgslNum(DETAIL.layer2ProbeScale)}, ${wgslNum(DETAIL.probeSigma)}, centerRGB, false).luma;
   extra += (luma - mid2) * ${wgslNum(DETAIL.layer2Gain)};
 }
 if (layers > 2.5) {
@@ -1016,7 +1027,7 @@ if (layers > 2.5) {
   //   4 层在 4px 外再补一条 -2.4% 的 —— 肉眼就是「虚影」。0.05 下残到 0.3%。
   // ★ 1.3.21：探针半径固定 1 源像素。computeLocalBase 内部是 r = max(radius,1) × radiusScale，
   //   所以这里把 radius 除回去，得到与 radius 无关的绝对尺度。
-  let mid = computeLocalBase(uv, ${wgslNum(DETAIL.probeRadiusPx)} / max(uniforms.dualLayerRadius, 1.0), ${wgslNum(DETAIL.probeSigma)}).luma;
+  let mid = computeLocalBaseFromCenter(uv, ${wgslNum(DETAIL.probeRadiusPx)} / max(uniforms.dualLayerRadius, 1.0), ${wgslNum(DETAIL.probeSigma)}, centerRGB, false).luma;
   extra += (luma - mid) * ${wgslNum(DETAIL.layer3Gain)};
   // ★ 1.3.7：4 层 = 同一细部频段加倍。
   //   旧写法 (mid - coarse) * 0.32 想再叠一个 0.5r 的中细部，实测在 3/6/8px
@@ -1122,7 +1133,16 @@ if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   // object-fit / 补齐行的窗口套进去了），所以必须用 uvRaw 采样。
   // 用源空间的 uv（乘过 uvScale 再加 uvOffset）去采，等于把 L1 整体缩放/平移一次：
   // cover 裁切或补齐行场景下就是一条错位的亮/暗带 —— 这就是 3/4 层看到的虚影。
-  cascadeDetail = cascadeExtraDetail(uv, origLuma, uniforms.dualLayerCount);
+  // 1.3.26 / O1：detail 增益为 0 时 gain = max(slope,1) * 0，探针结果对输出
+  // 没有任何贡献，两个 computeLocalBase（最多 18 次纹理采样）可以整段跳过。
+  // 不能连 applyDetailLayer 一起跳过：那段里的 clamp(l, 0, cap) 在 HDR 画布
+  // 且 l > cap 时仍会改像素，必须保留。用 != 0.0 而非 > 0.0，保住负增益语义。
+  // 1.3.26 / O2：中心只采一次供两个探针共享；层数 ≤1.5 时原本就没有探针，
+  // 这里也不采样，保持采样次数不变。
+  if (uniforms.dualLayerDetail != 0.0 && uniforms.dualLayerCount > 1.5) {
+    let probeCenter = textureSampleBaseClampToEdge(videoTexture, videoSampler, uv).rgb;
+    cascadeDetail = cascadeExtraDetail(uv, origLuma, uniforms.dualLayerCount, probeCenter);
+  }
 }
 color = applyColorPipeline(color, dualBase);
 
@@ -1197,7 +1217,12 @@ if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
              (1.0 - smoothstep(${wgslNum(DETAIL.baseMixSpreadLo)}, ${wgslNum(DETAIL.baseMixSpreadHi)}, s.spread));
   imgBase = mix(s.luma, luminance(sampled.rgb) * uniforms.exposureMultiplier, mixW);
   imgOrigLuma = luminance(sampled.rgb * uniforms.exposureMultiplier);
-  imgCascade = cascadeExtraDetail(sampleUV, imgOrigLuma, uniforms.dualLayerCount);
+  // 1.3.26 / O1+O2：detail 为 0 或没有探针时跳过；中心采样与旧代码同一函数，
+  // 共享给两个探针，不走 sampled.rgb（它与 clamp 采样在边界上口径不同）。
+  if (uniforms.dualLayerDetail != 0.0 && uniforms.dualLayerCount > 1.5) {
+    let probeCenter = textureSampleBaseClampToEdge(imageTexture, imageSampler, sampleUV).rgb;
+    imgCascade = cascadeExtraDetail(sampleUV, imgOrigLuma, uniforms.dualLayerCount, probeCenter);
+  }
 }
 var color = applyColorPipeline(sampled.rgb, imgBase);
 // P1-1：与视频共用同一末端（8bit 软膝 / HDR 高光上限 / detail / 线性编码 / 整体增益）

@@ -4972,7 +4972,7 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
   // 1.3.6：视频与图片走同一份 cascadeExtraDetail —— 3/4 层是**全分辨率双边环**。
   // 半分辨率金字塔已整体移除：L1 双线性重建会在硬边处混色，暗侧拿到偏亮的 mid，
   // (luma - mid) 变成 -0.1 量级的暗带，即 3/4 层的虚影。
-  assert.match(shader, /cascadeDetail = cascadeExtraDetail\(uv, origLuma, uniforms\.dualLayerCount\)/);
+  assert.match(shader, /cascadeDetail = cascadeExtraDetail\(uv, origLuma, uniforms\.dualLayerCount, probeCenter\)/);
   assert.ok(!/pyramid/i.test(shader), 'shader 不许残留金字塔采样');
   assert.ok(!/makePyramidShader/.test(shader));
   // 3/4 层只叠窄带细节（0.25r），不再用更粗的 base 替换 fineBase ——
@@ -4994,7 +4994,7 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
     /let detailSrc = select\(color, debandOnlyColor, uniforms\.dualLayerCount > 2\.5\);/);
   // 1.3.7：带通探针的 σ 要**比主 base 更窄**（0.05）。0.20 在中低对比边缘几乎
   // 不拒绝跨边邻居，窄带算子退化成 unsharp，边缘 2~4px 内留下 3.5% 的暗/亮带。
-  assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.probeRadiusPx\)\} \/ max\(uniforms\.dualLayerRadius, 1\.0\), \$\{wgslNum\(DETAIL\.probeSigma\)\}\)/);
+  assert.match(shader, /computeLocalBaseFromCenter\(uv, \$\{wgslNum\(DETAIL\.probeRadiusPx\)\} \/ max\(uniforms\.dualLayerRadius, 1\.0\), \$\{wgslNum\(DETAIL\.probeSigma\)\}, centerRGB, false\)/);
   assert.match(shader, /bt2446aByBase\(c, toneBase\)/);
   assert.match(shader, /applyOutputStage\(color, imgBase, imgOrigLuma, imgCascade\)/);
   // 保留位 5/6/7 仍在布局里，但任何 shader 都不再声明它们（图片 shader 一直如此）
@@ -5088,8 +5088,15 @@ test('回归 1.3.9 / 1.3.25：3/4 层 detail 源取 deband 后、CAS 前，2 层
 
   // 主 base 与窄带探针的 σ 口径，注释与代码必须一致（1.3.7 曾出现 0.20/0.05 漂移）
   assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.baseScale\)\}, \$\{wgslNum\(DETAIL\.mainSigma\)\}\)/);
-  assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.probeRadiusPx\)\} \/ max\(uniforms\.dualLayerRadius, 1\.0\), \$\{wgslNum\(DETAIL\.probeSigma\)\}\)/);
+  assert.match(shader, /computeLocalBaseFromCenter\(uv, \$\{wgslNum\(DETAIL\.probeRadiusPx\)\} \/ max\(uniforms\.dualLayerRadius, 1\.0\), \$\{wgslNum\(DETAIL\.probeSigma\)\}, centerRGB, false\)/);
   assert.ok(!/computeLocalBase\(uv, 0\.5,/.test(shader), '0.5r 低频探针已在 1.3.7 删除');
+
+  // 1.3.26 / O1：detail 为 0 时跳过探针，但不能跳过末端的 clamp。
+  // 用 != 0.0 保住负增益语义（> 0.0 会在负值时错误跳过）。
+  assert.equal((shader.match(/dualLayerDetail != 0\.0/g) || []).length, 2,
+    '视频与图片两条路径都要有 O1 守卫');
+  assert.match(shader, /let targetL = clamp\(l \+ add, 0\.0, cap\);/,
+    '末端 clamp 必须保留：HDR 画布 l > cap 时它仍会改像素');
 });
 
 test('回归 1.3.10：不支持页面仍加载设置并绑定控件', () => {
@@ -5179,8 +5186,8 @@ test('回归 1.3.14 / P0：detail 常数单一口径，UI 通带提示与实测�
 
   // ② shader 必须真的走插值，不许在模板里重新写死数字（1.3.7 的 σ 漂移）
   assert.match(shader, /tanh\(d \/ \$\{wgslNum\(DETAIL\.softClip\)\}\)/);
-  assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.layer2ProbeScale\)\}, \$\{wgslNum\(DETAIL\.probeSigma\)\}\)/);
-  assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.probeRadiusPx\)\} \/ max\(uniforms\.dualLayerRadius, 1\.0\), \$\{wgslNum\(DETAIL\.probeSigma\)\}\)/);
+  assert.match(shader, /computeLocalBaseFromCenter\(uv, \$\{wgslNum\(DETAIL\.layer2ProbeScale\)\}, \$\{wgslNum\(DETAIL\.probeSigma\)\}, centerRGB, false\)/);
+  assert.match(shader, /computeLocalBaseFromCenter\(uv, \$\{wgslNum\(DETAIL\.probeRadiusPx\)\} \/ max\(uniforms\.dualLayerRadius, 1\.0\), \$\{wgslNum\(DETAIL\.probeSigma\)\}, centerRGB, false\)/);
   assert.match(shader, /computeLocalBase\(sampleUV, \$\{wgslNum\(DETAIL\.baseScale\)\}, \$\{wgslNum\(DETAIL\.mainSigma\)\}\)/);
   assert.match(shader, /extra \+= \(luma - mid\) \* \$\{wgslNum\(DETAIL\.layer3Gain\)\}/);
   assert.match(shader, /extra \+= \(luma - mid\) \* \$\{wgslNum\(DETAIL\.layer4ExtraGain\)\}/);
@@ -5602,19 +5609,27 @@ test('1.3.24 行为：base 保底权重按环样本极差门控，硬边不混�
 
   // 极差必须取全部 9 个样本（含中心）——只统计被双边保留的那些，就看不见被拒掉的异侧，
   // 那正是门控要抓的东西
-  const at = shader.indexOf('fn computeLocalBase(');
+  const at = shader.indexOf('fn computeLocalBaseFromCenter(');
   const body = shader.slice(at, shader.indexOf('fn cascadeExtraDetail(', at));
-  assert.match(body, /let hi = max\([\s\S]{0,160}?Lc\);/);
-  assert.match(body, /let lo = min\([\s\S]{0,160}?Lc\);/);
+  assert.match(body, /hi = max\([\s\S]{0,160}?Lc\);/);
+  assert.match(body, /lo = min\([\s\S]{0,160}?Lc\);/);
   assert.match(body, /return BaseSample\(acc \/ wsum, hi - lo\);/);
+  // 1.3.26 / O2：主 base 走薄包装且 wantSpread=true；探针传中心且 false
+  assert.match(shader, /fn computeLocalBase\(uv: vec2<f32>, radiusScale: f32, sigma: f32\) -> BaseSample \{[\s\S]{0,200}?textureSampleBaseClampToEdge\([^)]*uv\)\.rgb, true\)/);
+  assert.match(shader, /fn computeLocalBaseFromCenter\([^)]*centerRGB: vec3<f32>, wantSpread: bool\) -> BaseSample/);
+  assert.match(body, /if \(wantSpread\) \{[\s\S]{0,240}?hi = max\([\s\S]{0,160}?lo = min\(/);
+  // 探针本体不再自己采中心，中心由调用方采一次后传入
+  const cascadeAt = shader.indexOf('fn cascadeExtraDetail(');
+  const cascade = shader.slice(cascadeAt, shader.indexOf('const videoFragment', cascadeAt));
+  assert.doesNotMatch(cascade, /textureSampleBaseClampToEdge/);
 
   // 混入源必须是 deband/CAS 之后的 color：用 rawColor 会把去噪成果倒回 base
   assert.match(shader, /dualBase = mix\(dualBase, luminance\(color\) \* uniforms\.exposureMultiplier, mixW\);/);
   assert.doesNotMatch(shader, /dualBase = mix\(dualBase, luminance\(rawColor\)/);
 
   // 3/4 层探针保持纯邻域平均 —— 它的 high-pass 全靠这个，不能被保底权重污染
-  assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.layer2ProbeScale\)\}, \$\{wgslNum\(DETAIL\.probeSigma\)\}\)\.luma/);
-  assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.probeRadiusPx\)\} \/ max\(uniforms\.dualLayerRadius, 1\.0\), \$\{wgslNum\(DETAIL\.probeSigma\)\}\)\.luma/);
+  assert.match(shader, /computeLocalBaseFromCenter\(uv, \$\{wgslNum\(DETAIL\.layer2ProbeScale\)\}, \$\{wgslNum\(DETAIL\.probeSigma\)\}, centerRGB, false\)\.luma/);
+  assert.match(shader, /computeLocalBaseFromCenter\(uv, \$\{wgslNum\(DETAIL\.probeRadiusPx\)\} \/ max\(uniforms\.dualLayerRadius, 1\.0\), \$\{wgslNum\(DETAIL\.probeSigma\)\}, centerRGB, false\)\.luma/);
 
   // 行为：复现 WGSL 的 smoothstep 门控，验证三类场景的权重
   const num = (k) => Number(shader.match(new RegExp(k + ': ([\\d.]+)'))[1]);
