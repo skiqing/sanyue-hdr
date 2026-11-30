@@ -13,8 +13,8 @@
 - **实时 HDR 增强**：用 WebGPU 在 GPU 上逐帧做色调映射，支持 BT.2446a 与自定义幂函数两种曲线
 - **双层合成**：把画面拆成低频 base 与高频 detail，压高光时不压平局部对比
 - **HDR 源智能处理**：PQ / HLG HDR 视频可接管增强，也可原样跳过交给系统播放
-- **去色带 / 锐化**：多尺度自适应 deband 与 CAS 锐化，二选一
-- **取帧自适应**：常规源走 `importExternalTexture` 零拷贝；补齐帧自动切 2D 快照规避绿边
+- **去色带 / 锐化**：多尺度自适应 deband 与 CAS 锐化，两个独立开关，可同时开启
+- **取帧自适应**：支持 external 零拷贝、2D 快照（`snapshot`）与 `copy` 三条路径，按片源补齐行与兼容性自动收敛；HUD 密集的片源建议保持 2D 快照 —— external 的硬件色度上采样会在高对比边缘产生逐帧亮点闪耀
 - **图片增强**：对网页中大尺寸图片应用相同效果
 - **配置快照**：保存、导出、导入多套参数预设
 - **诊断面板**：一键复制取帧路径、解码补齐、绿边检测、HDR 路径、页面计数、最近保存状态
@@ -31,7 +31,7 @@
 
 关键实现：
 
-- `src/content/shaders.js` — WGSL 着色器（视频、图片、双层三套）
+- `src/content/shaders.js` — WGSL 着色器：`commonFunctions` 一份共用逻辑，拼装出 video / copy / image 三个入口模板
 - `src/content/tone-lut.js` — 色调映射 LUT 生成
 - `src/shared/tone-math.js` — 与 shader 一致的目标白点/中调反解
 - `src/content/renderers.js` — 渲染器与取帧路径求解

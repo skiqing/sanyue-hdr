@@ -19,7 +19,7 @@
 | 提交总数 | 62 | `git rev-list --count HEAD` |
 | 工作区状态 | 干净（无未提交改动） | `git status --short` |
 
-历史 tag：`archive/1.2.50`、`v1.2.57`、`v1.2.61`、`v1.3.22`、`v1.3.24`、`v1.3.25`、`v1.3.26`。
+历史 tag：`v1.2.50`、`v1.2.57`、`v1.2.61`、`v1.3.22`、`v1.3.24`、`v1.3.25`、`v1.3.26` —— 全部采用 `vX.Y.Z` 附注 tag，指向未变（`v1.2.50` 由原 `archive/1.2.50` 重命名而来，同指 `2695bad`）。
 
 **命名不一致**：目录名仍是 `HDR Vision 1.2.3`，与内部版本 1.3.26 不符。建议归档时重命名**归档包/档案名**（例如 `hdr-vision-1.3.26-source`），不要改动原目录。
 
@@ -79,11 +79,12 @@ dist/                  4 个历史发布 zip（716 KB）
 | # | 项 | 状态 | 建议 |
 |---|---|---|---|
 | 1 | 目录名 `1.2.3` vs 内部版本 `1.3.26` | 不一致 | 改归档包名，不改原目录 |
-| 2 | git tag 前缀混用（`archive/` / `v`） | 不一致 | 确认是否统一为 `vX.Y.Z` |
+| 2 | git tag 前缀混用（`archive/` / `v`） | **已统一** | 全部为 `vX.Y.Z` 附注 tag；`archive/1.2.50` → `v1.2.50` |
 | 3 | 基线标签 `1.3.24-preA` 命名格式不同 | 不一致 | 确认保留或剔除 |
 | 4 | `package-lock.json` 被忽略且未跟踪 | 不一致 | 确认是否纳入归档以支持 `npm ci` |
-| 5 | README：deband 与 CAS「二选一」 | 与代码不符 | 代码里两者可同时开启，`BASE` 档两个都开 |
-| 6 | README：常规源走 external 零拷贝 | 与项目约定不符 | 实际保持 2D 快照；external 在 HUD 边缘有逐帧亮点闪耀 |
+| 5 | README：deband 与 CAS「二选一」 | **已更正** | 改为两个独立开关、可同时开启 |
+| 6 | README：常规源走 external 零拷贝 | **已更正** | 改为三条取帧路径自动收敛，并说明 HUD 密集片源保持 2D 快照的原因 |
+| 6b | README：WGSL「视频、图片、双层三套」 | **已更正** | 实为 `commonFunctions` 一份 + video/copy/image 三个入口模板 |
 | 7 | `docs/index.html` 无版本号 | 可接受 | 主页不展示版本，无需改 |
 | 8 | `_locales/*/messages.json` 描述含 `1.2.31/1.2.32` | 历史注释 | 属说明性文字，不影响运行，可保留 |
 
@@ -181,11 +182,11 @@ sha256sum manifest.json package.json src/content/shaders.js tools/baseline/curre
 2. **HDR 屏验收未完成**：`displayPeakShoulder` 渐近 2×peakRatio 属待决问题，注释里写明需 HDR 屏才能改。
 3. **HDR 源是否接入增强链未定**：取决于实际片源是 PQ/HLG 还是 SDR；云顶之弈直播通常是 SDR。
 4. `package-lock.json` 是否纳入归档（影响 `npm ci` 可复现性）。
-5. git tag 命名是否统一。
+5. ~~git tag 命名是否统一~~ —— 已统一为 `vX.Y.Z`，无需确认。
 6. `1.3.24-preA` 基线是否剔除。
 7. 工作区辅助资料是否与主仓库打同一个归档包。
 8. GitHub remote（`https://github.com/skiqing/sanyue-hdr.git`）在归档环境下是否仍有访问权限。
-9. README 两处口径过期是否需要更正（见 §3 第 5、6 项）。
+9. ~~README 口径过期是否需要更正~~ —— 三处均已更正（见 §3 第 5、6、6b 项）。
 
 ---
 
@@ -201,7 +202,7 @@ sha256sum manifest.json package.json src/content/shaders.js tools/baseline/curre
 - [x] 无传统临时文件/缓存残留
 - [ ] 确认归档目录/包命名（消除 1.2.3 vs 1.3.26 不一致）
 - [ ] 确认 `package-lock.json` 是否纳入
-- [ ] 确认 tag 命名是否统一
+- [x] tag 命名已统一为 `vX.Y.Z`（7 个附注 tag，指向未变）
 - [ ] 确认 `1.3.24-preA` 与派生产物是否剔除
 - [ ] 确认工作区辅助资料归档范围
 - [ ] 真机目视（1.3.26）
