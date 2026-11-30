@@ -1,0 +1,216 @@
+# HDR Vision 归档前准备说明
+
+生成时间：2026-11-30（GMT+8）
+适用对象：本仓库（扩展源码与验证工具）+ 工作区辅助资料
+
+> 本文件是归档说明，不改动任何核心代码、配置或历史资料。
+> 文中「清理候选」仅为建议清单，**未执行任何删除**；需逐项确认后才可处理。
+
+---
+
+## 1. 版本信息
+
+| 项 | 当前值 | 位置 |
+|---|---|---|
+| 扩展版本 | **1.3.26** | `manifest.json`、`package.json` |
+| 版本 tag | `v1.3.26` | git annotated tag |
+| 画质基线指针 | `1.3.26` | `tools/baseline/current.json` |
+| 最新发布包 | `dist/hdr-vision-1.3.26.zip` | 0.17 MB |
+| 提交总数 | 62 | `git rev-list --count HEAD` |
+| 工作区状态 | 干净（无未提交改动） | `git status --short` |
+
+历史 tag：`archive/1.2.50`、`v1.2.57`、`v1.2.61`、`v1.3.22`、`v1.3.24`、`v1.3.25`、`v1.3.26`。
+
+**命名不一致**：目录名仍是 `HDR Vision 1.2.3`，与内部版本 1.3.26 不符。建议归档时重命名**归档包/档案名**（例如 `hdr-vision-1.3.26-source`），不要改动原目录。
+
+---
+
+## 2. 归档范围
+
+### 2.1 主仓库（必归档）
+
+```
+manifest.json          扩展清单（MV3）
+LICENSE                MIT
+README.md              功能、安装、开发说明
+ARCHIVE.md             本说明
+package.json           开发脚本与依赖声明
+package-lock.json      lockfile v3（当前被 .gitignore 忽略，见 §6）
+.git/                  完整历史 62 提交 + 7 个 tag（11 MB）
+src/                   14 个源文件：background / content / popup / shared
+_locales/              en + zh_CN
+icons/                 icon16/32/48/128.png
+docs/                  index.html、privacy-policy.html、icon128.png
+tools/                 验证脚本、测试、画质基线（4 MB）
+dist/                  4 个历史发布 zip（716 KB）
+```
+
+`tools/` 明细：
+
+- 脚本：`baseline.js`、`verify-baseline.js`、`check-wgsl.js`、`check-shader-parity.js`、`check-dual-output.js`、`probe-knobs.js`
+- 公共库：`lib/gpu-harness.js`、`lib/png.js`
+- 测试：`test/settings.test.js`（216 项）
+- 本地验证页：`local-video/`（index.html、serve.js、start.cmd）
+- 基线：`baseline/` 8 个标签目录 + `current.json` + `band.svg` + `report-1.3.22.html`
+
+基线标签目录（每个 49 文件，约 424 KB）：`1.3.17`、`1.3.19`、`1.3.21`、`1.3.22`、`1.3.24`、`1.3.24-preA`、`1.3.25`、`1.3.26`。
+
+### 2.2 工作区辅助资料（建议一并归档，勿删）
+
+路径：`C:/Users/74048/WorkBuddy/2026-11-19-23-14-19/`
+
+| 文件/目录 | 体积 | 说明 |
+|---|---|---|
+| `HDR Vision 1.2.17 全局复查报告.md` | 145 KB | 历史复查报告（原始资料） |
+| `HDR Vision 1.2.7 全局复查报告.md` | 80 KB | 历史复查报告（原始资料） |
+| `HDR Vision 1.2.41 真机验收清单.md` | 7 KB | 真机验收清单 |
+| `HDR Vision 参数使用手册.html` | 36 KB | 参数手册 |
+| `build-store-zip.js` | 4 KB | 商店包构建脚本 |
+| `github-api-push.js` / `github-api-sync.js` | 6 KB | GitHub 同步脚本 |
+| `privacy-policy.html` | 3 KB | 与 `docs/privacy-policy.html` **SHA-256 完全相同** |
+| `crop/` | 7.7 MB | 16 张截图/裁切图（原始资料） |
+| `卅月HDR-1.2.42-store.zip` | 137 KB | 历史商店发布包 |
+| `node_modules/` | 2.4 MB | 依赖缓存，可不归档 |
+
+---
+
+## 3. 命名与结构一致性检查
+
+| # | 项 | 状态 | 建议 |
+|---|---|---|---|
+| 1 | 目录名 `1.2.3` vs 内部版本 `1.3.26` | 不一致 | 改归档包名，不改原目录 |
+| 2 | git tag 前缀混用（`archive/` / `v`） | 不一致 | 确认是否统一为 `vX.Y.Z` |
+| 3 | 基线标签 `1.3.24-preA` 命名格式不同 | 不一致 | 确认保留或剔除 |
+| 4 | `package-lock.json` 被忽略且未跟踪 | 不一致 | 确认是否纳入归档以支持 `npm ci` |
+| 5 | README：deband 与 CAS「二选一」 | 与代码不符 | 代码里两者可同时开启，`BASE` 档两个都开 |
+| 6 | README：常规源走 external 零拷贝 | 与项目约定不符 | 实际保持 2D 快照；external 在 HUD 边缘有逐帧亮点闪耀 |
+| 7 | `docs/index.html` 无版本号 | 可接受 | 主页不展示版本，无需改 |
+| 8 | `_locales/*/messages.json` 描述含 `1.2.31/1.2.32` | 历史注释 | 属说明性文字，不影响运行，可保留 |
+
+---
+
+## 4. 依赖与恢复注意事项
+
+### 4.1 运行环境
+
+- Node.js **v22.22.2**、npm **10.9.7**（本次盘点环境）
+- Chrome **116+**，需支持 WebGPU
+- 验证脚本通过 `tools/lib/gpu-harness.js` 自动查找本机 Chrome；换机后若查找失败，需手动指定 Chrome 路径
+
+### 4.2 开发依赖
+
+| 包 | 声明范围 | 实际安装 | lockfile |
+|---|---|---|---|
+| eslint | `^9.0.0` | 9.39.5 | 有（v3） |
+| globals | `^15.0.0` | 15.15.0 | 有（v3） |
+
+`node_modules/`（45 MB）**不需要归档**：`npm install` 可恢复；若把当前被忽略的 `package-lock.json` 一并归档，则可用 `npm ci` 精确复现。
+
+### 4.3 恢复步骤
+
+```bash
+# 1. 解包源码到任意目录（目录名不影响扩展加载）
+# 2. 安装开发依赖
+npm install          # 若归档含 package-lock.json，可用 npm ci
+
+# 3. 完整校验（lint + 216 测试 + WGSL 编译 + shader parity
+#    + 双输出一致性 + 旋钮实测 + 24 张画质基线）
+npm run check
+
+# 4. 加载扩展
+#    chrome://extensions → 开发者模式 → 加载已解压的扩展程序 → 选仓库根目录
+#    或直接解压 dist/hdr-vision-1.3.26.zip
+```
+
+### 4.4 画质基线恢复
+
+- `npm run baseline -- --tag <tag>` 抓取新基线（仅在 `tag === package.version` 时移动 `current.json` 指针）
+- `npm run baseline:check -- --tag <旧tag>` 与历史基线比对
+- 基线存两态：`.png` 给人看、`.raw16`（×4096 定点）给机器比；HDR 画布有 >1.0 过冲，不能只看 PNG
+- `report-1.3.22.html`、`band.svg` 为派生产物，分别由 `npm run verify`、`npm run band` 重建
+
+---
+
+## 5. 完整性校验
+
+归档后建议在目标机上重跑：
+
+```bash
+npm run check
+npm run band      # 13 周期扫频
+npm run noise     # 3 个压缩退化场景
+```
+
+已知正常结果（1.3.26）：
+
+- 216 项测试全绿，WGSL 三套 shader 全部编译通过
+- 24 张基线最大差异 0.00000，超阈 0/24
+- shader parity 最大逐点差 0.000e+0，双输出一致性三项 PASS
+- 扫频/噪声输出与 1.3.25 逐位一致
+
+如需生成归档校验和：
+
+```bash
+sha256sum manifest.json package.json src/content/shaders.js tools/baseline/current.json > ARCHIVE.sha256
+```
+
+---
+
+## 6. 清理候选（**仅列候选，未执行删除**）
+
+按个人文件安全规则，以下项目需逐项确认后才可处理；原始资料与核心内容一律不动。
+
+| 候选 | 体积 | 类型 | 建议 | 理由 |
+|---|---|---|---|---|
+| `node_modules/` | 45 MB | 依赖缓存 | 归档时排除，不删原目录 | `npm install` 可恢复 |
+| 工作区 `node_modules/` | 2.4 MB | 依赖缓存 | 归档时排除，不删原目录 | 可恢复 |
+| `tools/baseline/1.3.24-preA/` | 424 KB | 派生基线副本 | **待确认** | 与 `1.3.24` 逐像素 0 差异；但它是 1.3.25 改前的验收证据 |
+| `tools/baseline/report-1.3.22.html` | 160 KB | 派生报告 | 归档时排除，保留原件 | `npm run verify` 可重建 |
+| `tools/baseline/band.svg` | 6 KB | 派生图 | 归档时排除，保留原件 | `npm run band` 可重建 |
+| `dist/*.zip`（4 个） | 716 KB | 发布产物 | **建议保留** | 历史发布证据，非缓存 |
+| 工作区 `privacy-policy.html` | 3 KB | 重复文件 | **建议保留** | 原始资料，虽与 docs 版本哈希相同 |
+| 工作区 `crop/` | 7.7 MB | 原始截图 | **建议保留** | 原始资料 |
+
+传统临时文件扫描结果：`*.log`、`_*`、`*.tmp`、`*.bak`、`*.orig`、`.DS_Store`、`Thumbs.db`、`*.pyc` —— **均未发现**。
+
+---
+
+## 7. 缺失或需确认的内容
+
+1. **真机目视未完成**：1.3.24（base 塌陷修复）与 1.3.25（3/4 层噪声回流修复）只过了合成图验收，真实直播片源未看。1.3.26 输出与 1.3.25 逐位一致，所以这两项仍挂着。
+2. **HDR 屏验收未完成**：`displayPeakShoulder` 渐近 2×peakRatio 属待决问题，注释里写明需 HDR 屏才能改。
+3. **HDR 源是否接入增强链未定**：取决于实际片源是 PQ/HLG 还是 SDR；云顶之弈直播通常是 SDR。
+4. `package-lock.json` 是否纳入归档（影响 `npm ci` 可复现性）。
+5. git tag 命名是否统一。
+6. `1.3.24-preA` 基线是否剔除。
+7. 工作区辅助资料是否与主仓库打同一个归档包。
+8. GitHub remote（`https://github.com/skiqing/sanyue-hdr.git`）在归档环境下是否仍有访问权限。
+9. README 两处口径过期是否需要更正（见 §3 第 5、6 项）。
+
+---
+
+## 8. 归档前检查清单
+
+- [x] 工作区干净，无未提交改动
+- [x] `manifest.json` / `package.json` 版本一致（1.3.26）
+- [x] `current.json` 指向 1.3.26
+- [x] tag `v1.3.26` 已打
+- [x] 最新发布包已生成且解压校验（版本 1.3.26，含 `src/content/shaders.js`）
+- [x] 完整检查链通过（`npm run check`）
+- [x] 源码 14 个文件齐全，图标 4 种尺寸齐全，本地化 en + zh_CN 齐全
+- [x] 无传统临时文件/缓存残留
+- [ ] 确认归档目录/包命名（消除 1.2.3 vs 1.3.26 不一致）
+- [ ] 确认 `package-lock.json` 是否纳入
+- [ ] 确认 tag 命名是否统一
+- [ ] 确认 `1.3.24-preA` 与派生产物是否剔除
+- [ ] 确认工作区辅助资料归档范围
+- [ ] 真机目视（1.3.26）
+- [ ] HDR 屏验收（可选，取决于是否有设备）
+
+## 9. 待办事项（按优先级）
+
+1. **用户侧真机目视 1.3.26**：重点看 HUD 边缘是否变虚、平坦区颗粒是否变少、细纹理是否变糊。
+2. 确认 §7 的 9 项待决内容，特别是 lockfile、tag 命名、归档范围。
+3. 确认后再决定清理动作；本说明未删除任何文件。
+4. 如需要，更正 README 两处过期口径（属文档改动，不动核心代码）。
+5. 归档完成后在目标机执行 §4.3 + §5 的恢复校验。
