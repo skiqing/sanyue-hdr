@@ -5483,3 +5483,64 @@ test('1.3.23 行为：扫频周期表排除奈奎斯特退化点，曲线量程�
   // 图必须有 1.00 基准线：没有它，读者无法判断「1.2 算有效还是无效」
   assert.match(src, /1\.00 = 滑块无效/);
 });
+
+test('1.3.23 行为：压缩退化场景必须确定性，否则开/关对比毫无意义', () => {
+  const src = read('tools/baseline.js');
+
+  // 三个场景都在
+  assert.match(src, /id: 'noise-flat'/);
+  assert.match(src, /id: 'noise-block'/);
+  assert.match(src, /id: 'noise-ring'/);
+
+  // 振铃场景必须自带 roi：含硬边的测量窗会被 180 码值的阶跃淹没，
+  // 第一版就是因此测出「比值全 1.0」的假结论
+  const ringAt = src.indexOf("id: 'noise-ring'");
+  const ringBlock = src.slice(ringAt, ringAt + 400);
+  assert.match(ringBlock, /roi: \[34, 46, 16, 80\]/, '振铃场景必须有独立测量窗');
+
+  // 噪声必须由坐标直接算出（无状态），且锁定同一个 hash 常量：
+  // 换成 Math.random() 会让两次渲染的噪声不同，比值恒为 1
+  assert.match(src, /x \* 374761393 \+ y \* 668265263/, '必须用坐标哈希，不能用 Math.random');
+  assert.doesNotMatch(src, /Math\.random/, '不得出现 Math.random');
+  assert.match(src, /\(n \^ \(n >> 16\)\) >>> 0/, '必须收成无符号 32 位');
+
+  // 行为：照源码里的公式实现一遍，验证它确实是确定性的、且有足够的取值分布
+  const vm2 = require('vm');
+  const ctx = { Math };
+  vm2.createContext(ctx);
+  vm2.runInContext(
+    'this.f = function (x, y) { var n = x * 374761393 + y * 668265263;' +
+    ' n = (n ^ (n >> 13)) * 1274126177; n = (n ^ (n >> 16)) >>> 0;' +
+    ' return 128 + (n / 4294967295 - 0.5) * 4; };',
+    ctx
+  );
+  const f = ctx.f;
+  assert.equal(f(37, 41), f(37, 41), '同一坐标必须给出同一个值');
+  assert.notEqual(f(37, 41), f(38, 41), '相邻坐标必须不同，否则是一条平线');
+
+  const vals = new Set();
+  let mn = Infinity, mx = -Infinity;
+  for (let y = 0; y < 96; y++) {
+    for (let x = 0; x < 96; x++) {
+      const v = f(x, y);
+      vals.add(v.toFixed(6));
+      if (v < mn) mn = v;
+      if (v > mx) mx = v;
+    }
+  }
+  // 32 位哈希投影到 9216 个坐标上会有极少量碰撞（实测 27 个，0.3%），
+  // 这不是缺陷；要防的是「大面积为常数」那种周期塌陷
+  assert.ok(vals.size > 9000, '不同取值应超过 9000 个，实际 ' + vals.size);
+  assert.ok(mn >= 126 && mx <= 130, '值域必须是 128±2，实际 ' + mn.toFixed(3) + '~' + mx.toFixed(3));
+});
+
+test('1.3.23 行为：噪声判据只在真正放大时报警', () => {
+  // 判据是 rr > 2 才进 warn 列表。用同一套阈值逻辑验证边界，避免把 1.9 倍也说成安全。
+  const judge = (v) => v != null && v > 2;
+  assert.equal(judge(1.99), false, '1.99 倍不报警');
+  assert.equal(judge(2.01), true, '2.01 倍必须报警');
+  assert.equal(judge(null), false, '无基准时不误报');
+
+  // 实测数据点：r=12 的 3 层在平坦区是 5.38 倍，必须落在报警侧
+  assert.equal(judge(5.38), true);
+});

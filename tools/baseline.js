@@ -82,7 +82,7 @@ const PROFILES = [
 // ---------------- 页面 ----------------
 /** 把着色器 + 场景源码 + 档位拼成一个自包含页面，返回 HTML 字符串。 */
 function pageSource(spec) {
-  const sceneMeta = spec.scenes.map((s) => ({ id: s.id, w: s.w, h: s.h }));
+  const sceneMeta = spec.scenes.map((s) => ({ id: s.id, w: s.w, h: s.h, roi: s.roi || null }));
   const sceneFns = spec.scenes.map((s) => '(' + s.src + ')').join(',\n');
   return `<!DOCTYPE html><html><body><pre id="out">pending</pre><script type="module">
 const shader = ${JSON.stringify(spec.shader)};
@@ -96,6 +96,33 @@ ${sceneFns}
 const PROFILES = ${JSON.stringify(spec.profiles)};
 const BASE = ${JSON.stringify(spec.base)};
 const BAND = ${JSON.stringify(spec.band || null)};
+const NOISE = ${JSON.stringify(spec.noise || null)};
+
+/** 去均值 RMS：衡量「颗粒有多重」，对波形形状不敏感。 */
+function regionRms(rgb, w, x0, x1, y0, y1) {
+  let sum = 0, n = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) { sum += rgb[(y * w + x) * 3]; n++; }
+  }
+  const mean = sum / n;
+  let ss = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1; x++) { const d = rgb[(y * w + x) * 3] - mean; ss += d * d; }
+  }
+  return Math.sqrt(ss / n);
+}
+
+/** 相邻像素的最大跳变：块边界与振铃在这一项上最敏感。 */
+function regionMaxGrad(rgb, w, x0, x1, y0, y1) {
+  let m = 0;
+  for (let y = y0; y < y1; y++) {
+    for (let x = x0; x < x1 - 1; x++) {
+      const d = Math.abs(rgb[(y * w + x + 1) * 3] - rgb[(y * w + x) * 3]);
+      if (d > m) m = d;
+    }
+  }
+  return m;
+}
 
 /**
  * 扫频模式：在页面内直接算，只把 13×8 组数带回去。
@@ -276,7 +303,14 @@ window.__render = async function () {
       for (let i = 0; i < SCENES.length; i++) {
         const s = SCENES[i];
         const rgb = await render(p.u, make(SCENE_FN[i], s.w, s.h), s.w, s.h);
-        if (BAND) {
+        if (NOISE) {
+          const roi = s.roi || [16, 80, 16, 80];
+          out.push({
+            name: p.id + '__' + s.id,
+            rms: regionRms(rgb, s.w, roi[0], roi[1], roi[2], roi[3]),
+            maxGrad: regionMaxGrad(rgb, s.w, roi[0], roi[1], roi[2], roi[3]),
+          });
+        } else if (BAND) {
           const st = BAND.ts.map((T, b) => lockStats(rgb, s.w, b * BAND.h + 16, b * BAND.h + 32, T));
           const item = { name: p.id + '__' + s.id, amps: st.map((x) => x[0]), rmss: st.map((x) => x[1]) };
           if (BAND.dump && BAND.dump.profiles.indexOf(p.id) >= 0) {
@@ -343,13 +377,14 @@ function stats(f32) {
 
 // ---------------- 主流程 ----------------
 function parseArgs(argv) {
-  const a = { check: false, list: false, tag: '', heatmap: false, threshold: 1 / 255, band: false, radius: '' };
+  const a = { check: false, list: false, tag: '', heatmap: false, threshold: 1 / 255, band: false, noise: false, radius: '' };
   for (let i = 0; i < argv.length; i++) {
     const s = argv[i];
     if (s === '--check') a.check = true;
     else if (s === '--list') a.list = true;
     else if (s === '--heatmap') a.heatmap = true;
     else if (s === '--band') a.band = true;
+    else if (s === '--noise') a.noise = true;
     else if (s === '--radius') a.radius = argv[++i] || '';
     else if (s === '--tag') a.tag = argv[++i] || '';
     else if (s === '--threshold') a.threshold = parseFloat(argv[++i]);
@@ -606,6 +641,99 @@ async function runBand(shaderSpec, args, pkg) {
   return rows;
 }
 
+// ---------------- 压缩退化（B）：detail 在放大噪声吗 ----------------
+// 三个场景都掺了确定性伪随机（同一 seed 每次渲染一致），否则「detail 开/关」
+// 两次渲染的噪声不同，比值毫无意义。
+//   noise-flat   平坦 128 + ±2 码值噪声 —— 4:2:0 平坦区的颗粒
+//   noise-block  8×8 块，块内偏移 + 块边界 +3 —— DCT 块效应
+//   noise-ring   40/220 硬边 + 边缘衰减振铃 —— 量化振铃
+// 指标：中心区去均值 RMS（颗粒有多重）与相邻像素最大跳变（边界有多硬）。
+// 参照档是 d0（detail 增益 0），base 色调映射相同，比值只反映 detail 的贡献。
+const NOISE_SCENES = [
+  {
+    id: 'noise-flat', w: 96, h: 96,
+    src: 'function (x, y) { var n = x * 374761393 + y * 668265263;'
+      + ' n = (n ^ (n >> 13)) * 1274126177; n = (n ^ (n >> 16)) >>> 0;'
+      + ' return g(128 + (n / 4294967295 - 0.5) * 4); }',
+  },
+  {
+    id: 'noise-block', w: 96, h: 96,
+    src: 'function (x, y) { var bx = Math.floor(x / 8), by = Math.floor(y / 8);'
+      + ' var n = bx * 73856093 + by * 19349663; n = (n ^ (n >> 13)) * 1274126177;'
+      + ' n = (n ^ (n >> 16)) >>> 0;'
+      + ' var v = 128 + (n / 4294967295 - 0.5) * 6;'
+      + ' if (x % 8 === 0 || y % 8 === 0) { v += 3; }'
+      + ' return g(v); }',
+  },
+  {
+    // 测量区只取左侧振铃带（x=34..46）：包含硬边的会把 180 码值的阶跃算进 RMS，
+    // 振铃那几码值的起伏被淹没，第一版就是这样测出「比值全 1.0」的假结论。
+    id: 'noise-ring', w: 96, h: 96, roi: [34, 46, 16, 80],
+    src: 'function (x, y) { var d = x - 48; var v = d < 0 ? 40 : 220;'
+      + ' var a = Math.abs(d);'
+      + ' if (a > 0 && a <= 8) { v += 10 * Math.exp(-a / 2.5) * Math.sin(a * 1.7) * (d < 0 ? -1 : 1); }'
+      + ' return g(v); }',
+  },
+];
+
+async function runNoise(shaderSpec, args, pkg) {
+  const radii = String(args.radius || '12,4').split(',').map((x) => parseFloat(x)).filter((v) => v > 0);
+  const profiles = [];
+  for (const r of radii) {
+    profiles.push({ id: 'r' + r + '-off', u: { dualLayerRadius: r, dualLayerEnabled: 0 } });
+    profiles.push({ id: 'r' + r + '-d0', u: { dualLayerRadius: r, dualLayerDetail: 0 } });
+    profiles.push({ id: 'r' + r + '-l2', u: { dualLayerRadius: r } });
+    profiles.push({ id: 'r' + r + '-l3', u: { dualLayerRadius: r, dualLayerCount: 3 } });
+    profiles.push({ id: 'r' + r + '-l4', u: { dualLayerRadius: r, dualLayerCount: 4 } });
+  }
+  const spec = Object.assign({}, shaderSpec, { scenes: NOISE_SCENES, profiles, base: BASE, noise: { mode: 'region' } });
+  const res = await renderPage(spec);
+
+  const M = {};   // M[档位][场景] = { rms, maxGrad }
+  for (const f of res.files) {
+    const m = f.name.match(/^(.*)__(noise-\w+)$/);
+    (M[m[1]] = M[m[1]] || {})[m[2]] = { rms: f.rms, maxGrad: f.maxGrad };
+  }
+
+  console.log('压缩退化：detail 把噪声放大了多少  版本 ' + pkg.version);
+  console.log('场景 96×96，中心区 x/y∈[16,80)；比值以「双层开 + detail 增益 0」为 1.00。');
+  console.log('RMS↑ = 颗粒变粗，maxGrad↑ = 块边界/振铃被强化。');
+  const warn = [];
+  for (const r of radii) {
+    console.log('');
+    console.log('--- r=' + r + ' ---');
+    console.log('场景'.padEnd(16) + '档位'.padEnd(8) + 'RMS'.padEnd(11) + 'RMS比'.padEnd(9) + 'maxGrad'.padEnd(11) + '梯度比');
+    for (const sc of NOISE_SCENES) {
+      const base = M['r' + r + '-d0'][sc.id];
+      const off = M['r' + r + '-off'][sc.id];
+      const row = (id, label) => {
+        const v = M['r' + r + '-' + id][sc.id];
+        const rr = base.rms > 1e-9 ? v.rms / base.rms : null;
+        const rg = base.maxGrad > 1e-9 ? v.maxGrad / base.maxGrad : null;
+        if (rr != null && rr > 2) warn.push(sc.id + ' r=' + r + ' ' + label + ' RMS ×' + rr.toFixed(2));
+        if (rg != null && rg > 2) warn.push(sc.id + ' r=' + r + ' ' + label + ' 梯度 ×' + rg.toFixed(2));
+        console.log(''.padEnd(16) + label.padEnd(8) + v.rms.toFixed(5).padEnd(11) +
+          (rr == null ? '-' : rr.toFixed(2)).padEnd(9) + v.maxGrad.toFixed(5).padEnd(11) +
+          (rg == null ? '-' : rg.toFixed(2)));
+      };
+      row('off', 'off');
+      row('l2', '2 层');
+      row('l3', '3 层');
+      row('l4', '4 层');
+      console.log('  ' + sc.id.padEnd(14) + '(d0 基准: RMS ' + base.rms.toFixed(5) + '  梯度 ' + base.maxGrad.toFixed(5) +
+        '  off RMS ' + off.rms.toFixed(5) + ')');
+    }
+  }
+  console.log('');
+  if (warn.length) {
+    console.log('⚠ 放大超过 2 倍：' + warn.join('、'));
+    console.log('  这些档位在压缩源上会把噪声/块边界一起放大，用户会看到「颗粒跳动」或「块状网格」。');
+  } else {
+    console.log('全部档位的噪声放大都在 2 倍以内。');
+  }
+  return M;
+}
+
 /** 版本号是指针的默认锚点：抓的 tag 与 package.json 一致才移动指针。 */
 function updatePointer(tag, capturedAt) {
   const cur = path.join(OUT_ROOT, 'current.json');
@@ -631,11 +759,17 @@ async function main() {
     console.log('档位: sdr-2l / sdr-4l / hdrsrc-sdr / hdrsrc-hdr');
     console.log('场景: ' + SCENES.map((s) => s.id + '(' + s.w + '×' + s.h + ')').join(' / '));
     console.log('扫频: node tools/baseline.js --band [--radius 12,4]');
+    console.log('噪声: node tools/baseline.js --noise [--radius 12,4]');
     return;
   }
 
   if (args.band) {
     await runBand(shaderSpec, args, pkg);
+    return;
+  }
+
+  if (args.noise) {
+    await runNoise(shaderSpec, args, pkg);
     return;
   }
 
