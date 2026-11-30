@@ -25,13 +25,25 @@ const DETAIL = Object.freeze({
   //   1px 是单环核能做到的最细尺度（8 邻域正好落在相邻纹素中心）。
   probeRadiusPx: 1.0,
   layer2ProbeScale: 0.5, // 2 层中频探针的环半径 = radius × 0.5（P1）
+  // ★ 1.3.24：base 的中心像素保底权重。
+  //   `bt2446aByBase` 的输出亮度恒等于 LUT(base)，纹理全靠 base 的交流分量带出来。
+  //   8 点环在 T/r ∈ [0.59, 0.77] 与 [1.44, 3.29] 时，环采样正好把交流分量抵消，
+  //   实测色调映射自身的传递塌到 0.008–0.18（r=12 的 T=20/24/32，r=4 的 T=3/8/10/12），
+  //   这些周期的纹理全靠 detail 层补回来 —— detail 拉到 0 就整片平掉，
+  //   detail 0.5→1.0 的边际响应也在这里暴涨到 2.1–2.6 倍（正常周期 1.04–1.5）。
+  //   mix(base, 中心亮度, 0.35) 给 base 的交流分量一个下限，塌陷周期至少留 35%，
+  //   均匀区 base ≈ 中心亮度、A=1 的周期不受影响，所以不动高光压缩的观感。
+  baseCenterMix: 0.5,
+  // 保底权重的门控用「环样本极差」而不是 |中心 − base|：
+  // 硬边处双边权重会拒绝异侧邻居，base 本就贴着中心，|中心 − base| 只有 0.04，
+  // 拿它门控等于不设防（实测 hud-edge 每 3 行仍差 4.2 码值、sat-bands 到 18 码值）。
+  // 环样本极差看得见被拒掉的那一侧：硬边（40/220）极差 0.7，低对比纹理（±25 码值）只有 0.2。
+  baseMixSpreadLo: 0.20,
+  baseMixSpreadHi: 0.30,
   softClip: 0.12,        // detail 的 tanh 软限幅
   layer2Gain: 0.25,      // 0.5r 中频探针权重；2/3/4 层共用，保证层数严格单调
   layer3Gain: 0.55,      // 3 层探针权重
   layer4ExtraGain: 0.35, // 4 层在同一频段再加的权重
-  bandLow: 3,            // 通带下界 T/r（实测 2 层在此以下响应归零）
-  bandPeak: 8,           // 通带峰值 T/r（实测 96px @ r=12）
-  bandHigh: 15,          // 通带上界 T/r
 });
 const wgslNum = (x) => (Number.isInteger(x) ? x.toFixed(1) : String(x));
 
@@ -746,7 +758,7 @@ return res;
 
 // ★ P0-2：用 deband 已采到的 r12 环算双边 base，公式与 computeLocalBase 逐字一致。
 //   只有当半径恰好 12 时采样坐标才相同，调用方负责这个前提。
-fn baseFromRing12(s: array<vec3<f32>, 8>, centerColor: vec3<f32>) -> f32 {
+fn baseFromRing12(s: array<vec3<f32>, 8>, centerColor: vec3<f32>) -> BaseSample {
 let e = uniforms.exposureMultiplier;
 // σ 与 computeLocalBase 同一口径：1.2.66 的 ${wgslNum(DETAIL.mainSigma)}（全层数统一）。
 let inv = 1.0 / (2.0 * ${wgslNum(DETAIL.mainSigma)} * ${wgslNum(DETAIL.mainSigma)});
@@ -785,7 +797,9 @@ acc += L4 * w4; wsum += w4;
 acc += L5 * w5; wsum += w5;
 acc += L6 * w6; wsum += w6;
 acc += L7 * w7; wsum += w7;
-return acc / wsum;
+let hi = max(max(max(max(L0, L1), max(L2, L3)), max(max(L4, L5), max(L6, L7))), Lc);
+let lo = min(min(min(min(L0, L1), min(L2, L3)), min(min(L4, L5), min(L6, L7))), Lc);
+return BaseSample(acc / wsum, hi - lo);
 }
 
 // ★ CAS（Contrast Adaptive Sharpening）—— 找回去色带造成的细节损失
@@ -902,11 +916,19 @@ return sharpened * lumaScale;
 //   detail 里就不会出现「一半正一半负」的大值——这是抑制 halo 的第一道闸。
 //   纹理绑定名三份 shader 各不相同，故用工厂函数生成。
 const makeLocalBaseFn = (tex, samp) => `
+// ★ 1.3.24：base 连同「环样本极差」一起返回。
+//   极差是判断「这里是不是真边缘」的可靠信号：双边权重会把异侧邻居拒掉，
+//   所以 base 本身看不出边缘，但被拒掉的样本仍留在极差里（40/220 的硬边极差 0.7）。
+struct BaseSample {
+  luma: f32,
+  spread: f32,
+}
+
 // ★ 真双层：base = 双边滤波后的低频亮度（结果已乘 exposure，与管线同域）
 //   sigma：亮度范围权重。主 base 固定 ${wgslNum(DETAIL.mainSigma)}（1.2.66 的取值，base 贴得近、detail 更「实」）；
 //   3/4 层的窄带探针传 ${wgslNum(DETAIL.probeSigma)} —— 1.3.7 从 0.20 收窄到这里：0.20 在低对比边缘几乎不拒绝
 //   （差 0.12 时权重仍有 0.84），窄带算子退化成 unsharp，边缘 2px 内留下暗带。
-fn computeLocalBase(uv: vec2<f32>, radiusScale: f32, sigma: f32) -> f32 {
+fn computeLocalBase(uv: vec2<f32>, radiusScale: f32, sigma: f32) -> BaseSample {
 let e = uniforms.exposureMultiplier;
 // radiusScale=${wgslNum(DETAIL.baseScale)} → 主 base；${wgslNum(DETAIL.probeRadiusPx)}/r → 3/4 层的窄带探针（1.3.21 起为绝对像素）。
 let r = max(uniforms.dualLayerRadius, 1.0) * radiusScale;
@@ -966,7 +988,10 @@ acc += L4 * w4; wsum += w4;
 acc += L5 * w5; wsum += w5;
 acc += L6 * w6; wsum += w6;
 acc += L7 * w7; wsum += w7;
-return acc / wsum;
+// 极差取全部 9 个样本（含中心），不受双边权重影响 —— 被拒掉的那一侧才算数
+let hi = max(max(max(max(L0, L1), max(L2, L3)), max(max(L4, L5), max(L6, L7))), Lc);
+let lo = min(min(min(min(L0, L1), min(L2, L3)), min(min(L4, L5), min(L6, L7))), Lc);
+return BaseSample(acc / wsum, hi - lo);
 }
 
 // ★ 1.3.6：3/4 层的窄带细节用**全分辨率双边环**，视频与图片共用这一份。
@@ -979,7 +1004,7 @@ var extra = 0.0;
 //   单环核的响应只落在 T/r ∈ [3,15]，r=12 时 8px 纹理完全进不来；
 //   0.5r 环把通带下沿压到约 18px，且不替换主 base（1r 的观感保留）。
 if (layers > 1.5) {
-  let mid2 = computeLocalBase(uv, ${wgslNum(DETAIL.layer2ProbeScale)}, ${wgslNum(DETAIL.probeSigma)});
+  let mid2 = computeLocalBase(uv, ${wgslNum(DETAIL.layer2ProbeScale)}, ${wgslNum(DETAIL.probeSigma)}).luma;
   extra += (luma - mid2) * ${wgslNum(DETAIL.layer2Gain)};
 }
 if (layers > 2.5) {
@@ -991,7 +1016,7 @@ if (layers > 2.5) {
   //   4 层在 4px 外再补一条 -2.4% 的 —— 肉眼就是「虚影」。0.05 下残到 0.3%。
   // ★ 1.3.21：探针半径固定 1 源像素。computeLocalBase 内部是 r = max(radius,1) × radiusScale，
   //   所以这里把 radius 除回去，得到与 radius 无关的绝对尺度。
-  let mid = computeLocalBase(uv, ${wgslNum(DETAIL.probeRadiusPx)} / max(uniforms.dualLayerRadius, 1.0), ${wgslNum(DETAIL.probeSigma)});
+  let mid = computeLocalBase(uv, ${wgslNum(DETAIL.probeRadiusPx)} / max(uniforms.dualLayerRadius, 1.0), ${wgslNum(DETAIL.probeSigma)}).luma;
   extra += (luma - mid) * ${wgslNum(DETAIL.layer3Gain)};
   // ★ 1.3.7：4 层 = 同一细部频段加倍。
   //   旧写法 (mid - coarse) * 0.32 想再叠一个 0.5r 的中细部，实测在 3/6/8px
@@ -1058,11 +1083,28 @@ if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   // 1.3.2：base 尺度固定 1r，2/3/4 层共用 —— 层数不参与色调映射，只往末端叠带通。
   let canFuse = FUSED_BASE_ENABLED && uniforms.debandEnabled > 0.5 &&
                 hasRing12 > 0.5 && abs(uniforms.dualLayerRadius - 12.0) < 0.01;
+  var baseSpread = 9.0;
   if (canFuse) {
-    dualBase = baseFromRing12(ring12Samples, rawColor);
+    let s = baseFromRing12(ring12Samples, rawColor);
+    dualBase = s.luma;
+    baseSpread = s.spread;
   } else {
-    dualBase = computeLocalBase(uv, ${wgslNum(DETAIL.baseScale)}, ${wgslNum(DETAIL.mainSigma)});
+    let s = computeLocalBase(uv, ${wgslNum(DETAIL.baseScale)}, ${wgslNum(DETAIL.mainSigma)});
+    dualBase = s.luma;
+    baseSpread = s.spread;
   }
+  // 1.3.24：双边环的交流分量在特定周期会被环几何抵消（见 DETAIL.baseCenterMix），
+  // 这里把中心像素按固定比例混回来，给 base 的交流分量一个下限。
+  // 只作用于主 base，3/4 层的窄带探针必须保持纯邻域平均（它的 high-pass 就靠这个）。
+  // ★ 中心亮度必须取 deband/CAS 之后的 color，不能取 rawColor：
+  //   rawColor 是去噪前的原始亮度，混进来等于把 deband 压掉的噪声原样倒回 base，
+  //   实测平坦区 d0 噪声会从 0.00087 涨到 0.00406（4.7 倍），整套去色带白做。
+  // ★ 门控必须用环样本极差：deband 会轻微改动硬边像素，无条件混入会让 base 跟着动
+  //   （实测 hud-edge 每 3 行差 4.2 码值、sat-bands 色带边界差 18 码值）。
+  //   用 |中心 − base| 门控无效 —— 硬边处双边已把 base 贴到中心，差值只有 0.04。
+  let mixW = ${wgslNum(DETAIL.baseCenterMix)} *
+             (1.0 - smoothstep(${wgslNum(DETAIL.baseMixSpreadLo)}, ${wgslNum(DETAIL.baseMixSpreadHi)}, baseSpread));
+  dualBase = mix(dualBase, luminance(color) * uniforms.exposureMultiplier, mixW);
   // 1.3.9：2 层沿用 1.2.66 —— detail 参考已 deband/CAS 的图像（观感更「实」）；
   // 3/4 层恢复与 base 同源（rawColor），避免 deband/CAS 的增量被 detail 再叠一遍。
   // 这是 1.3.3 修过、1.3.5 为「全层数统一 1.2」撤掉的防护；σ 收窄到 0.05 后
@@ -1142,7 +1184,11 @@ var imgBase = 0.0;
 var imgCascade = 0.0;
 var imgOrigLuma = 0.0;
 if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
-  imgBase = computeLocalBase(sampleUV, ${wgslNum(DETAIL.baseScale)}, ${wgslNum(DETAIL.mainSigma)});
+  // 1.3.24：图片路径没有 deband，中心亮度就是原图，同一套极差门控照样成立。
+  let s = computeLocalBase(sampleUV, ${wgslNum(DETAIL.baseScale)}, ${wgslNum(DETAIL.mainSigma)});
+  let mixW = ${wgslNum(DETAIL.baseCenterMix)} *
+             (1.0 - smoothstep(${wgslNum(DETAIL.baseMixSpreadLo)}, ${wgslNum(DETAIL.baseMixSpreadHi)}, s.spread));
+  imgBase = mix(s.luma, luminance(sampled.rgb) * uniforms.exposureMultiplier, mixW);
   imgOrigLuma = luminance(sampled.rgb * uniforms.exposureMultiplier);
   imgCascade = cascadeExtraDetail(sampleUV, imgOrigLuma, uniforms.dualLayerCount);
 }

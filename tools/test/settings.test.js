@@ -428,9 +428,12 @@ test('P1-2：computeLocalBase 只在双层分支内，视频侧是融合失败�
   const shader = read('src/content/shaders.js');
   const fuseAt = shader.indexOf('if (canFuse) {');
   assert.ok(fuseAt > 0);
-  const fuseBlock = shader.slice(fuseAt, fuseAt + 500);
-  assert.match(fuseBlock, /dualBase = baseFromRing12\(/);
-  assert.match(fuseBlock, /\} else \{[\s\S]*?computeLocalBase\(uv,/);
+  const fuseBlock = shader.slice(fuseAt, fuseAt + 700);
+  // 1.3.24：base 连同环样本极差一起返回，两个分支都要带出 baseSpread 供门控使用
+  assert.match(fuseBlock, /let s = baseFromRing12\(ring12Samples, rawColor\);/);
+  assert.match(fuseBlock, /dualBase = s\.luma;/);
+  assert.match(fuseBlock, /baseSpread = s\.spread;/);
+  assert.match(fuseBlock, /\} else \{[\s\S]*?computeLocalBase\(uv,[\s\S]*?baseSpread = s\.spread;/);
   assert.ok(!content.includes('let dualBase = computeLocalBase('));
   assert.ok(!content.includes('let imgBase = computeLocalBase('));
 });
@@ -4997,7 +5000,9 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
   // 保留位 5/6/7 仍在布局里，但任何 shader 都不再声明它们（图片 shader 一直如此）
   assert.ok(!/@binding\(5\)/.test(shader), '不再有 shader 声明 binding 5');
   // 1.3.1：2/3/4 层共用同一个 base —— 层数不参与色调映射，只决定叠加几个带通频段
-  assert.match(shader, /dualBase = computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.baseScale\)\}, \$\{wgslNum\(DETAIL\.mainSigma\)\}\)/);
+  // 1.3.24：base 改返回 BaseSample(luma, spread)，调用点取 .luma
+  assert.match(shader, /let s = computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.baseScale\)\}, \$\{wgslNum\(DETAIL\.mainSigma\)\}\);/);
+  assert.match(shader, /dualBase = s\.luma;/);
   // 金字塔 pass 不再存在：渲染器不许再编码 / 准备金字塔，也不许把层数压回 2
   const renderers = read('src/content/renderers.js');
   assert.ok(!/_encodePyramid|_ensurePyramidResources|_pyramidReady/.test(renderers));
@@ -5162,7 +5167,8 @@ test('回归 1.3.14 / P0：detail 常数单一口径，UI 通带提示与实测�
     mainSigma: '0.10', probeSigma: '0.05', baseScale: '1.0', probeRadiusPx: '1.0',
     layer2ProbeScale: '0.5', layer2Gain: '0.25',
     softClip: '0.12', layer3Gain: '0.55', layer4ExtraGain: '0.35',
-    bandLow: '3', bandPeak: '8', bandHigh: '15',
+    // 1.3.24：base 的中心保底权重与极差门控
+    baseCenterMix: '0.5', baseMixSpreadLo: '0.20', baseMixSpreadHi: '0.30',
   };
   for (const [key, value] of Object.entries(expected)) {
     assert.match(block, new RegExp(key + ':\\s*' + value.replace('.', '\\.') + '\\b'),
@@ -5582,4 +5588,50 @@ test('1.3.23 行为：噪声判据只在真正放大时报警', () => {
 
   // 实测数据点：r=12 的 3 层在平坦区是 5.38 倍，必须落在报警侧
   assert.equal(judge(5.38), true);
+});
+
+test('1.3.24 行为：base 保底权重按环样本极差门控，硬边不混、低对比纹理全混', () => {
+  const shader = read('src/content/shaders.js');
+
+  // base 与极差同源返回，两个实现都要改；只改一个会让 deband 开关改变行为
+  assert.match(shader, /struct BaseSample \{\s*luma: f32,\s*spread: f32,?\s*\}/);
+  assert.match(shader, /fn computeLocalBase\([^)]*\) -> BaseSample/);
+  assert.match(shader, /fn baseFromRing12\([^)]*\) -> BaseSample/);
+
+  // 极差必须取全部 9 个样本（含中心）——只统计被双边保留的那些，就看不见被拒掉的异侧，
+  // 那正是门控要抓的东西
+  const at = shader.indexOf('fn computeLocalBase(');
+  const body = shader.slice(at, shader.indexOf('fn cascadeExtraDetail(', at));
+  assert.match(body, /let hi = max\([\s\S]{0,160}?Lc\);/);
+  assert.match(body, /let lo = min\([\s\S]{0,160}?Lc\);/);
+  assert.match(body, /return BaseSample\(acc \/ wsum, hi - lo\);/);
+
+  // 混入源必须是 deband/CAS 之后的 color：用 rawColor 会把去噪成果倒回 base
+  assert.match(shader, /dualBase = mix\(dualBase, luminance\(color\) \* uniforms\.exposureMultiplier, mixW\);/);
+  assert.doesNotMatch(shader, /dualBase = mix\(dualBase, luminance\(rawColor\)/);
+
+  // 3/4 层探针保持纯邻域平均 —— 它的 high-pass 全靠这个，不能被保底权重污染
+  assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.layer2ProbeScale\)\}, \$\{wgslNum\(DETAIL\.probeSigma\)\}\)\.luma/);
+  assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.probeRadiusPx\)\} \/ max\(uniforms\.dualLayerRadius, 1\.0\), \$\{wgslNum\(DETAIL\.probeSigma\)\}\)\.luma/);
+
+  // 行为：复现 WGSL 的 smoothstep 门控，验证三类场景的权重
+  const num = (k) => Number(shader.match(new RegExp(k + ': ([\\d.]+)'))[1]);
+  const alpha = num('baseCenterMix');
+  const e0 = num('baseMixSpreadLo');
+  const e1 = num('baseMixSpreadHi');
+  assert.ok(alpha > 0.3 && alpha <= 0.6, '保底权重应在 0.3~0.6，太小修不动塌陷');
+  const smooth = (a, b, x) => {
+    const t = Math.min(Math.max((x - a) / (b - a), 0), 1);
+    return t * t * (3 - 2 * t);
+  };
+  const mixW = (spread) => alpha * (1 - smooth(e0, e1, spread));
+
+  // hud-edge 40/220：极差 180 码值 → 一点都不许混，否则硬边跟着 deband 漂
+  assert.equal(mixW(180 / 255), 0);
+  // sat-bands 色带边界（绿 0.715 / 青 0.444）：极差 0.27 → 几乎不混（实测差 18 → 1.5 码值）
+  assert.ok(mixW(0.27) < 0.12, '色带边界的残留权重应 < 0.12，否则边界会出现亮线');
+  // mid-8px（±25 码值，环上极差约 50 码值）：必须拿到接近全量的保底
+  assert.ok(mixW(50 / 255) > alpha * 0.95, '低对比纹理要吃到全量保底，否则塌陷修不回来');
+  // 平坦区极差 0
+  assert.equal(mixW(0), alpha);
 });
