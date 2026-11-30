@@ -937,19 +937,21 @@
     el.dualDetail.disabled = !on;
   }
 
-  // 1.3.14 / S8：把 radius 翻译成用户能判断的通带尺度。
-  // 实测：2 层单环核响应只在 T/r ∈ [3,15]，峰值 T/r = 8；
-  // T ≤ 2r 时环上采样与中心反相，σ=0.10 全部拒绝，调 detail 也进不来。
+  // 1.3.22：把 radius 翻译成用户能判断的通带尺度。
+  // 1.3.14 写的「T/r ∈ [3,15]、峰值 8r」是拿核的理论频率响应推的，与实测不符；
+  // 1.3.23 扫频（npm run band）实测：2 层净增强集中在 0.8r–1.3r
+  // （r=12 → 10–16px，r=4 → 3–5px），峰值在 T ≈ r；1.7r 以上转为轻微抑制
+  // （0.92–0.99），再调半径也放大不了更粗的结构。
+  // 3/4 层探针是绝对 1 源像素，贡献固定在 3–6px，r=12 与 r=4 实测逐位相同。
   function bandHint(radius, layers) {
     if (layers <= 1) return '分层合成关闭 · 无细节通带';
     const r = Math.round(radius);
-    const lo = Math.round(r * 1.5);
-    // 1.3.21：3/4 层探针是绝对 1 源像素，通带 3–15px 不随半径变化；
-    // 2 层只有 1r base + 0.5r 探针，下沿是 1.5r。
+    const lo = Math.round(r * 0.8);
+    const hi = Math.round(r * 1.3);
     if (layers >= 3) {
-      return `主要增强 ${lo}–${r * 15}px，3/4 层再补 3–15px 细纹理（不随半径变化）`;
+      return `主要增强 ${lo}–${hi}px，3/4 层再补 3–6px 细节（不随半径变化）`;
     }
-    return `主要增强 ${lo}–${r * 15}px · 切到 3 层可再补 3–15px 细纹理`;
+    return `主要增强 ${lo}–${hi}px · 切到 3 层可再补 3–6px 细节`;
   }
 
   function render() {

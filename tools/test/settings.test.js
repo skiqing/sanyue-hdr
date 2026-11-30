@@ -21,6 +21,24 @@ function loadShared() {
   return ctx;
 }
 
+// 抽出 popup.js 里的纯函数在沙箱里真正执行，避免只对文案做字符串匹配。
+function loadPopupFn(src, name) {
+  const at = src.indexOf(`function ${name}(`);
+  if (at < 0) return null;
+  let depth = 0;
+  let end = -1;
+  for (let i = src.indexOf('{', at); i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}' && --depth === 0) { end = i + 1; break; }
+  }
+  if (end < 0) return null;
+  const ctx = { console };
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(src.slice(at, end) + `\nthis.fn = ${name};`, ctx);
+  return ctx.fn;
+}
+
 const ctx = loadShared();
 const S = ctx.HDRSettings;
 const sw = read('src/background/service-worker.js');
@@ -5159,13 +5177,35 @@ test('回归 1.3.14 / P0：detail 常数单一口径，UI 通带提示与实测�
   assert.match(shader, /extra \+= \(luma - mid\) \* \$\{wgslNum\(DETAIL\.layer3Gain\)\}/);
   assert.match(shader, /extra \+= \(luma - mid\) \* \$\{wgslNum\(DETAIL\.layer4ExtraGain\)\}/);
 
-  // ③ UI 把 radius 翻译成通带；公式必须与 DETAIL 的 bandLow/Peak/High 一致
+  // ③ UI 把 radius 翻译成通带：区间必须来自 1.3.23 扫频实测（npm run band），
+  // 而不是核的理论响应 —— 1.3.14 的「T/r ∈ [3,15]」把区间放大了约十倍。
   const popup = read('src/popup/popup.js');
-  assert.match(popup, /function bandHint\(radius, layers\)/);
-  assert.match(popup, /\$\{lo\}–\$\{r \* 15\}px，3\/4 层再补 3–15px 细纹理（不随半径变化）/);
   assert.match(popup, /if \(el\.dualRadiusBand\)/, '拖动与加载回显都要刷新通带提示');
+  const bandHint = loadPopupFn(popup, 'bandHint');
+  assert.ok(bandHint, 'bandHint 必须存在且可在沙箱中执行');
+  assert.equal(bandHint(12, 1), '分层合成关闭 · 无细节通带');
+  // r=12 实测主瓣 10–16px（0.8r–1.3r），峰值 T≈r；r=4 实测 3–5px
+  assert.match(bandHint(12, 2), /主要增强 10–16px/);
+  assert.match(bandHint(4, 2), /主要增强 3–5px/);
+  // 3/4 层探针是绝对 1 源像素，两个半径的实测贡献逐位相同（3–6px）
+  assert.match(bandHint(12, 4), /3–6px/);
+  assert.match(bandHint(4, 3), /3–6px/);
+  // 上沿必须跟着半径线性走（1.3r），不能残留 1.3.14 的 15r 量级
+  for (const r of [4, 12, 24, 32]) {
+    for (const layers of [2, 3, 4]) {
+      const s = bandHint(r, layers);
+      const m = s.match(/主要增强 (\d+)–(\d+)px/);
+      assert.ok(m, `缺少通带区间：${s}`);
+      assert.equal(Number(m[1]), Math.round(r * 0.8));
+      assert.equal(Number(m[2]), Math.round(r * 1.3));
+      assert.ok(Number(m[2]) <= 2 * r, `上沿不该超过 2r：${s}`);
+    }
+  }
   const html = read('src/popup/popup.html');
   assert.match(html, /id="dual-radius-band"/);
+  const staticBand = html.match(/id="dual-radius-band">([^<]*)</);
+  assert.ok(staticBand, '半径说明里的默认通带文案必须放在 span 内');
+  assert.equal(staticBand[1], bandHint(12, 2), 'popup.html 的静态默认值要与 bandHint(默认半径=12, 2 层) 逐字一致');
   assert.match(html, /源像素/, '旧文案误写为显示像素，实际按源像素采样');
   assert.match(html, /带通/, '必须说明核是带通的，否则用户会一直盲调细节增益');
 });
@@ -5345,17 +5385,16 @@ test('1.3.21 行为：3/4 层探针为绝对 1 源像素，细纹理通带不随
     assert.ok(Math.abs(r - probePx) < 1e-12, 'radius=' + radius + ' 时探针半径漂移到 ' + r);
   }
 
-  // 细纹理通带 = [bandLow, bandHigh] × 探针半径，恒为 3–15px。
-  // 旧口径 0.25r 在 r=12 时是 9–45px，正好漏掉 3px 纹理——这是 1.3.20 及之前
-  // 「r=12 下加层对细纹理完全无效」的根因，必须能被这条断言抓住。
-  const band = [3, 15].map((k) => k * probePx);
-  assert.deepEqual(band, [3, 15]);
+  // 细纹理通带由 1px 探针的环几何决定，与半径无关。
+  // 1.3.23 扫频实测：3/4 层的贡献集中在 T=3–6px，r=12 与 r=4 的实测值逐位相同；
+  // T=8 只剩 1.05。1.3.14 写的「3–15px」是核的理论上沿，实测上沿没有那么远。
+  assert.equal(probePx, 1.0);
   const oldBandAt12 = [3, 15].map((k) => k * 0.25 * 12);
   assert.ok(oldBandAt12[0] > 3, '旧口径下沿必须高于 3px，否则这条回归没有意义');
   assert.ok(oldBandAt12[0] <= 9 + 1e-9, '旧口径下沿应约为 9px');
 
-  // UI 必须说明细纹理通带与半径无关
-  assert.match(read('src/popup/popup.js'), /3–15px 细纹理（不随半径变化）/);
+  // UI 必须说明细纹理通带与半径无关，且区间与扫频实测一致
+  assert.match(read('src/popup/popup.js'), /3–6px 细节（不随半径变化）/);
   const html = read('src/popup/popup.html');
   assert.match(html, /不随「局部半径」缩放/);
   assert.match(html, /1 源像素/);
