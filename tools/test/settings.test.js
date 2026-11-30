@@ -4991,7 +4991,7 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
   assert.match(shader, /let inv = 1\.0 \/ \(2\.0 \* \$\{wgslNum\(DETAIL\.mainSigma\)\} \* \$\{wgslNum\(DETAIL\.mainSigma\)\}\);/);
   assert.match(shader, /let gain = max\(slope, 1\.0\) \* uniforms\.dualLayerDetail;/);
   assert.match(shader,
-    /let detailSrc = select\(color, rawColor, uniforms\.dualLayerCount > 2\.5\);/);
+    /let detailSrc = select\(color, debandOnlyColor, uniforms\.dualLayerCount > 2\.5\);/);
   // 1.3.7：带通探针的 σ 要**比主 base 更窄**（0.05）。0.20 在中低对比边缘几乎
   // 不拒绝跨边邻居，窄带算子退化成 unsharp，边缘 2~4px 内留下 3.5% 的暗/亮带。
   assert.match(shader, /computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.probeRadiusPx\)\} \/ max\(uniforms\.dualLayerRadius, 1\.0\), \$\{wgslNum\(DETAIL\.probeSigma\)\}\)/);
@@ -5077,11 +5077,13 @@ test('回归 1.3.13：滑块不响应鼠标滚轮，滚轮只滚动页面', () =
   assert.match(bind, /flushSave\(\)/);
 });
 
-test('回归 1.3.9：3/4 层 detail 亮度源与 base 同源，2 层保留 1.2 口径', () => {
+test('回归 1.3.9 / 1.3.25：3/4 层 detail 源取 deband 后、CAS 前，2 层保留 1.2 口径', () => {
   const shader = read('src/content/shaders.js');
   assert.match(shader,
-    /let detailSrc = select\(color, rawColor, uniforms\.dualLayerCount > 2\.5\);/,
-    '3/4 层必须以 rawColor 为 detail 参考，否则 deband/CAS 增量会被再叠一次');
+    /let detailSrc = select\(color, debandOnlyColor, uniforms\.dualLayerCount > 2\.5\);/,
+    '3/4 层必须绕过 CAS 但不能绕过 deband，否则去噪成果被高频差分搬回来');
+  assert.match(shader, /var debandOnlyColor = rawColor;/);
+  assert.match(shader, /debandOnlyColor = color;/, '必须在 deband 之后、CAS 之前保存');
   assert.match(shader, /origLuma = luminance\(detailSrc \* uniforms\.exposureMultiplier\);/);
 
   // 主 base 与窄带探针的 σ 口径，注释与代码必须一致（1.3.7 曾出现 0.20/0.05 漂移）

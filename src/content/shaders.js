@@ -1047,6 +1047,9 @@ let uv = vec2<f32>(
 // ★ 1.2.51：中心像素改走缩采样（画布小于源时按比例 2×2 / 3×3）
 let rawColor = sampleVideoBase(uv);
 var color = rawColor;
+// 1.3.25：3/4 层 detail 的源。取 deband 之后、CAS 之前的图像 ——
+// 沿用 rawColor 会让高频差分把 deband 压掉的噪声原样搬回来（见 detailSrc）。
+var debandOnlyColor = rawColor;
 var ring12Samples = array<vec3<f32>, 8>(
   vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0),
   vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
@@ -1062,6 +1065,7 @@ if (uniforms.hdrSourceMode > 0.5) {
 if (uniforms.debandEnabled > 0.5) {
   let debanded = applyDeband(uv, color, uniforms.debandThreshold);
   color = debanded.color;
+  debandOnlyColor = color;
   // r12 环只在未早退时采到；带出来给下面的双边 base 复用
   ring12Samples = debanded.ring12;
   hasRing12 = debanded.hasRing12;
@@ -1105,11 +1109,14 @@ if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   let mixW = ${wgslNum(DETAIL.baseCenterMix)} *
              (1.0 - smoothstep(${wgslNum(DETAIL.baseMixSpreadLo)}, ${wgslNum(DETAIL.baseMixSpreadHi)}, baseSpread));
   dualBase = mix(dualBase, luminance(color) * uniforms.exposureMultiplier, mixW);
-  // 1.3.9：2 层沿用 1.2.66 —— detail 参考已 deband/CAS 的图像（观感更「实」）；
-  // 3/4 层恢复与 base 同源（rawColor），避免 deband/CAS 的增量被 detail 再叠一遍。
-  // 这是 1.3.3 修过、1.3.5 为「全层数统一 1.2」撤掉的防护；σ 收窄到 0.05 后
-  // 默认场景（deband 关）数值逐位不变，只在 CAS 开启时消除重复锐化。
-  let detailSrc = select(color, rawColor, uniforms.dualLayerCount > 2.5);
+  // 1.3.9：2 层沿用 1.2.66 —— detail 参考已 deband/CAS 的图像（观感更「实」）。
+  // 1.3.25：3/4 层改用 deband 之后、CAS 之前的图像。旧版取 rawColor 是为了
+  // 避免 deband/CAS 的增量被 detail 再叠一遍；但探针 computeLocalBase 始终采样
+  // 原始纹理，(rawColor − 原始邻域) 的高频差分把 deband 压掉的噪声完整搬了回来，
+  // 实测 3/4 层平坦区 RMS 0.00470/0.00557，比输入噪声 0.0045 还高。
+  // 取 debandOnlyColor 既保留「不重复叠 CAS 锐化」的语义，又不绕过 deband。
+  // deband 关闭时 debandOnlyColor === rawColor，数值逐位不变。
+  let detailSrc = select(color, debandOnlyColor, uniforms.dualLayerCount > 2.5);
   origLuma = luminance(detailSrc * uniforms.exposureMultiplier);
   // 1.3.5：金字塔纹理是**画布空间**的（L1 = canvas/2，第一级 pass 已经把
   // object-fit / 补齐行的窗口套进去了），所以必须用 uvRaw 采样。
