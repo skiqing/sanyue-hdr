@@ -120,7 +120,11 @@
     // 输出 / 画面
     sdrSliderPercent: { min: 0, max: 100, step: 1 },
     hdrPeakNits: { min: 400, max: 2000, step: 50 },
-    highlightCeiling: { min: 1.0, max: 2.0, step: 0.01 },
+    // 上限 = 物理可达的最大余量 = 峰值上限 ÷ 参考白下限 = 2000 ÷ (80 + 0×4) = 25。
+    // 这只是 storage 域：真正写进 uniform 的值仍由 computeUniformData 按当前
+    // headroom 夹紧（min(设定, 余量)），所以调高上限不会让画面冲出面板能力。
+    // 1.3.28：旧值 2.0 与物理无关，1000 nits 屏在 35% 白点下余量 4.55× 会被腰斩。
+    highlightCeiling: { min: 1.0, max: 25, step: 0.01 },
     outputGain: { min: 0.4, max: 1.6, step: 0.01 },
     renderScale: { min: 0.25, max: 1.0, step: 0.05 },
     cropTopPx: { min: 0, max: 64, step: 1 },
@@ -232,7 +236,8 @@
    * 边界：
    *   percent 必须是 0–100 的有限数（不接受字符串 / NaN / Infinity）。
    *   nits = 80 + pct*4 ∈ [80, 480]；headroom = hdrPeakNits / nits。
-   *   推荐上限 = clamp(min(默认 1.2, headroom), 1.0, 2.0)。
+   *   推荐上限 = clamp(min(默认 1.2, headroom), 1.0, RANGES.highlightCeiling.max)。
+   *   默认值仍是保守的 1.2，不随余量自动放大 —— 同步只负责「不越界」，不负责「吃满」。
    *   headroom < 1 表示显示器峰值低于系统参考白 →  warnings 提示，不拒绝同步。
    */
   function computeCalibration(settings, percent) {
@@ -355,7 +360,7 @@
    *   targetWhite       —— min(高动态预设 1.40, available)
    *   highlightCeiling  —— min(当前值, available)，保留用户低于余量的选择
    *   outputGain        —— 余量 ≥ 1.05 才加推荐的 1.05，否则 1.00，避免末端再裁一次
-   *   available         —— clamp(headroom, 1.0, 2.0)
+   *   available         —— clamp(headroom, RANGES.highlightCeiling.min/max)，即真实余量，无 2× 天花板
    *
    * 边界：峰值 400–2000 的整数且为 step（50）的倍数；SDR 0–100 的整数。
    * headroom < 1 仍允许应用，但返回警告（物理上高光必然被面板裁切，

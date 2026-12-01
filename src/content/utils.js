@@ -392,12 +392,15 @@ function computeUniformData(
   // 画布编码：1 = 输出线性值（Chrome 把 extended 画布按 scRGB 线性解释时用）
   out[U.outputLinear] = extra?.outputLinear ? 1.0 : 0.0;
   // 高光软上限（相对 SDR 白），只压高光、不动中间调。
-  // ★ 上限不能超过显示器的真实余量：余量 = 峰值 ÷ SDR 白（后者由系统滑块决定）。
+  // ★ 唯一的硬约束是显示器的真实余量：余量 = 峰值 ÷ SDR 白（后者由系统滑块决定）。
   //   申请一个做不到的亮度只会被显示器硬裁，反而丢失高光层次。
+  //   1.3.28：去掉曾经外加的 2.0× 天花板。那条限制与物理无关 —— 1000 nits 屏配
+  //   35% 白点时余量是 4.55×，却被硬压到 2.0×，等于白丢一半可用亮度。
+  //   现在上限完全由 headroom 决定，用户设定值只在低于余量时才生效。
   const headroom = displayPeak / Math.max(refWhiteNits, 1);
   out[U.highlightCeiling] = Math.min(
     clampUnit('highlightCeiling', settings.highlightCeiling ?? 1.2, 1.2),
-    Math.max(1.0, Math.min(2.0, headroom))
+    Math.max(1.0, headroom)
   );
   // V1.2.3 双层合成：40=开关 41=分界亮度 42=过渡宽度
   const dual = layerSetting;

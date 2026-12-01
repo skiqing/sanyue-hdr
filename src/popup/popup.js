@@ -822,7 +822,9 @@
       // 高光上限那一行，避免同一句话读起来像第二个高光上限。
       let text = `16float 画布：1.0× = ${nits} nits（参考白）`;
       if (headroom < 2) {
-        const available = Math.max(1.0, Math.min(2.0, headroom));
+        // 本分支内 headroom < 2，max(1, headroom) 与旧的 min(2, headroom) 逐位等价，
+        // 改成同一式只是为了不留下第二份「2.0 天花板」的痕迹。
+        const available = Math.max(1.0, headroom);
         text += `；物理余量只有 ${headroom.toFixed(2)}×（峰值 ${peak} ÷ ${nits}），会把高光上限压到 ${available.toFixed(2)}×`;
       }
       el.sdrHint.textContent = text;
@@ -834,7 +836,8 @@
 
   // ★ 高光上限的「花费 / 额度」读数：你设的值 vs 物理允许的最大值
   //   额度 = 峰值 ÷ SDR 白，夹紧公式必须与渲染端 utils.js 完全一致：
-  //   min(max(用户值, 1.0), max(1.0, min(2.0, 余量)))
+  //   min(max(用户值, 1.0), max(1.0, 余量))
+  //   1.3.28：额度不再有 2.0× 的天花板，显示器余量有多少就报多少。
   function updateCeilingReadout() {
     if (!el.highlightCeilingHint) return;
     const pct = clampByRange('sdrSliderPercent', settings.sdrSliderPercent ?? 35, 35);
@@ -854,7 +857,7 @@
     }
 
     const headroom = peak / Math.max(nits, 1);
-    const available = Math.max(1.0, Math.min(2.0, headroom));
+    const available = Math.max(1.0, headroom);
     const effective = Math.min(requested, available);
     const whiteNits = Math.round(nits * effective);
     const maxNits = Math.round(nits * available);

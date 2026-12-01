@@ -793,7 +793,7 @@ test('1.2.17：SDR 提示不再冒充高光上限，上限行给出花费/额度
 
   const ceil = popup.match(/ {2}function updateCeilingReadout\(\) \{([\s\S]*?)\n {2}\}/);
   assert.ok(ceil, 'updateCeilingReadout 应存在');
-  assert.ok(/Math\.min\(2\.0, headroom\)/.test(ceil[1]), '额度计算需与 utils.js 的夹紧公式同源');
+  assert.ok(/Math\.max\(1\.0, headroom\)/.test(ceil[1]), '额度计算需与 utils.js 的夹紧公式同源');
   assert.ok(/会被夹到/.test(ceil[1]), '超出额度时要说明当前值被夹紧');
   assert.ok(/HDR 源接管时不读取此值/.test(ceil[1]), 'HDR 源接管时需说明此项不参与');
 
@@ -2381,6 +2381,47 @@ test('P3-7 行为：高光上限按显示器物理余量夹紧', () => {
   });
   const expected = 400 / 220;
   assert.ok(Math.abs(out[R.U.highlightCeiling] - expected) < 1e-5);
+});
+
+test('行为：高光上限不再有 2.0× 天花板，只由物理余量夹紧', () => {
+  const R = loadRenderRuntime();
+  const out = new Float32Array(R.UNIFORM_FLOATS);
+  const settings = S.deepClone(S.DEFAULT_SETTINGS);
+  const push = () => R.computeUniformData(
+    settings, 1920, 1080, 1 / 1920, 1 / 1080, 0, null, out,
+    { outputIsHDR: true, hdrMode: 0 });
+
+  settings.hdrPeakNits = 1000;
+  settings.sdrSliderPercent = 35;            // 220 nits → 余量 4.545×
+  const headroom = 1000 / 220;
+
+  // 1) 旧实现在这里会给 2.0；放开后 4.0 原样生效
+  settings.highlightCeiling = 4.0;
+  push();
+  assert.ok(Math.abs(out[R.U.highlightCeiling] - 4.0) < 1e-5,
+    '4.0× 应原样生效，不再被 2.0 截断');
+
+  // 2) 设定值超过余量时仍由余量兜底，不会冲出面板能力
+  settings.highlightCeiling = 25;
+  push();
+  assert.ok(Math.abs(out[R.U.highlightCeiling] - headroom) < 1e-5,
+    '上限不得超过真实余量 ' + headroom.toFixed(3));
+
+  // 3) 余量不足 1× 时退到 1.0（软肩 cap≤1.001 早退，不压也不放）
+  settings.hdrPeakNits = 400;
+  settings.sdrSliderPercent = 100;           // 480 nits → 余量 0.833×
+  settings.highlightCeiling = 2.0;
+  push();
+  assert.equal(out[R.U.highlightCeiling], 1.0, '负余量必须退到 1.0');
+});
+
+test('边界：RANGES 放开到物理上界 25，normalize 不再腰斩且仍夹紧', () => {
+  assert.equal(S.RANGES.highlightCeiling.max, 25,
+    '上限应等于 hdrPeakNits.max(2000) ÷ 参考白下限(80)');
+  assert.equal(S.normalizeSettings({ highlightCeiling: 10 }).highlightCeiling, 10,
+    '10× 是合法值，旧 RANGES 会夹成 2.0');
+  assert.equal(S.normalizeSettings({ highlightCeiling: 99 }).highlightCeiling, 25,
+    '超物理上界仍要夹紧');
 });
 
 test('P3-7 行为：HDR 源模式写入 uniform 的 mode 字段', () => {
