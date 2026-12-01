@@ -55,6 +55,29 @@ const SCENES = [
   //   是 deband 唯一能测出来的形态 —— 前六个场景的色阶/色带都太平或太陡，
   //   detailMask 不是恒 1 就是恒 0，deband 开着等于没测（实测 5/6 逐位相同）。
   { id: 'band-20', w: 96, h: 48, src: 'function (x, y, W) { return g(20 * x / (W - 1)); }' },
+  // 1.3.30：细线 HUD 形态。hud-edge 是单根 40/220 大面积台阶，真实 HUD 是
+  //   1~2px 细线、8~140 码值差 —— 前者 detail 的环采样几乎全跨边，后者环里
+  //   只有一两根线，是对「细线频段」完全不同的考验。
+  //   三种形态竖向分带，`--check` 报的位置坐标能直接反推是哪一带变了：
+  //     y 0..15   血条上下沿（2px 亮线 · 200，两组间距 13）
+  //     y 16..31  小字块（1px 竖笔 · 150，间隔 4px、高 3px）
+  //     y 33..45  对比度阶梯（1px 水平线，差 32/24/16/8 码值，间隔 4px）
+  //   为什么带 C 是阶梯而不是单一对比度：applyDetailLayer 的 softClip=0.12 会
+  //   把 |d|>0.12（≈30 码值）的差分 tanh 饱和掉 —— 实测把 layer3Gain 从 0.35
+  //   降到 0，带 A（差 140）的差异是**逐位 0**，带 C（差 24）才有 1152 个通道
+  //   超阈。强边过冲在数学上被软限幅挡住了，真正会过冲的是低对比细线，所以
+  //   阶梯要一直降到 8 码值，才能看出「再往下降到哪一档就没反应了」。
+  //   为什么是 2px 不是 1px：1px 在 4:2:0 后边缘本就不可还原，容易把采样极限
+  //   误判成算法缺陷。1px 的极端情形交给 NOISE_SCENES 的 noise-hud。
+  {
+    id: 'hud-fine', w: 96, h: 48,
+    src: 'function (x, y) { var v = 60;'
+      + ' if (y < 16) { if (y === 3 || y === 4 || y === 12 || y === 13) v = 200; }'
+      + ' else if (y < 32) { var yy = y - 20; if (yy >= 0 && yy < 3 && x % 4 === 0) v = 150; }'
+      + ' else { var k = Math.floor((y - 33) / 4);'
+      + '   if (y >= 33 && (y - 33) % 4 === 0) v = 60 + [32, 24, 16, 8][k]; }'
+      + ' return g(v); }',
+  },
 ];
 
 const BASE = {
@@ -684,6 +707,21 @@ const NOISE_SCENES = [
       + ' if (a > 0 && a <= 8) { v += 10 * Math.exp(-a / 2.5) * Math.sin(a * 1.7) * (d < 0 ? -1 : 1); }'
       + ' return g(v); }',
   },
+  {
+    // 1.3.30：1px 孤立亮线 + 两侧振铃。与 noise-ring 的差别是「大面积台阶 → 孤立
+    //   脉冲」：探针半径 1px 时环里只有 1~2 个采样落在线上，base 几乎等于底色，
+    //   差分量接近满幅 70 码值（200−60 的一半，因为环里多数点仍在底色上）。
+    //   这正是 HUD 血条上沿、文字描边的最坏形态。
+    //   测量区避开阶跃本身（x=48 起）：140 码值的跳变会把几码值的振铃淹没，
+    //   与 noise-ring 取 [34,46] 是同一个道理。
+    //   warnGrad 单独放宽到 6：该形态故意极端，任何高频增强都会超 2 倍，
+    //   拿 noise-ring 的门槛判它只会得到一句无信息量的告警。
+    id: 'noise-hud', w: 96, h: 96, roi: [48, 57, 16, 80], warnGrad: 6,
+    src: 'function (x, y) { var d = x - 47; var v = 60;'
+      + ' if (d === 0) { v = 200; }'
+      + ' else if (Math.abs(d) <= 8) { v += 12 * Math.exp(-Math.abs(d) / 2.5) * Math.sin(d * 1.7); }'
+      + ' return g(v); }',
+  },
 ];
 
 async function runNoise(shaderSpec, args, pkg) {
@@ -740,8 +778,10 @@ async function runNoise(shaderSpec, args, pkg) {
         const v = M['r' + r + '-' + id][sc.id];
         const rr = base.rms > 1e-9 ? v.rms / base.rms : null;
         const rg = base.maxGrad > 1e-9 ? v.maxGrad / base.maxGrad : null;
-        if (rr != null && rr > 2) warn.push(sc.id + ' r=' + r + ' ' + label + ' RMS ×' + rr.toFixed(2));
-        if (rg != null && rg > 2) warn.push(sc.id + ' r=' + r + ' ' + label + ' 梯度 ×' + rg.toFixed(2));
+        // 阈值按场景取：noise-hud 是故意极端的孤立脉冲形态，2 倍门槛对它无意义
+        const lim = sc.warnGrad || 2;
+        if (rr != null && rr > lim) warn.push(sc.id + ' r=' + r + ' ' + label + ' RMS ×' + rr.toFixed(2));
+        if (rg != null && rg > lim) warn.push(sc.id + ' r=' + r + ' ' + label + ' 梯度 ×' + rg.toFixed(2));
         console.log(''.padEnd(16) + label.padEnd(8) + v.rms.toFixed(5).padEnd(11) +
           (rr == null ? '-' : rr.toFixed(2)).padEnd(9) + v.maxGrad.toFixed(5).padEnd(11) +
           (rg == null ? '-' : rg.toFixed(2)));
@@ -803,8 +843,10 @@ async function main() {
 
   if (args.list) {
     console.log('版本: ' + pkg.version);
-    console.log('档位: sdr-2l / sdr-4l / hdrsrc-sdr / hdrsrc-hdr');
+    console.log('档位: ' + PROFILES.map((p) => p.id).join(' / '));
     console.log('场景: ' + SCENES.map((s) => s.id + '(' + s.w + '×' + s.h + ')').join(' / '));
+    console.log('  基线张数: ' + PROFILES.length + ' × ' + SCENES.length + ' = ' + PROFILES.length * SCENES.length);
+    console.log('噪声场景: ' + NOISE_SCENES.map((s) => s.id + (s.warnGrad ? '(warn ×' + s.warnGrad + ')' : '')).join(' / '));
     console.log('扫频: node tools/baseline.js --band [--radius 12,4]');
     console.log('噪声: node tools/baseline.js --noise [--radius 12,4]');
     return;
