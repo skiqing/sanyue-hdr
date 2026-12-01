@@ -750,16 +750,26 @@ async function runBand(shaderSpec, args, pkg) {
 //   noise-block  8×8 块，块内偏移 + 块边界 +3 —— DCT 块效应
 //   noise-ring   40/220 硬边 + 边缘衰减振铃 —— 量化振铃
 // 指标：中心区去均值 RMS（颗粒有多重）与相邻像素最大跳变（边界有多硬）。
-// 参照档是 d0（detail 增益 0），base 色调映射相同，比值只反映 detail 的贡献。
+//
+// ★ 1.3.30：比值改用 off（双层全关）当分母，不用 d0。
+//   d0 只是「detail 增益 0」，base 色调映射仍然在跑，而 bt2446aByBase 的 base
+//   是个低通 —— 实测 noise-ring 的 off ÷ d0 是 RMS ×2.42、梯度 ×1.24，也就是
+//   d0 相对「完全不增强」本身就把振铃压掉一半。拿它当分母会把 detail 的账算大：
+//   同一批数据 4 层梯度 ÷d0 是 3.34，÷off 是 2.69。
+//   真正的叙事是「base 的低通压掉了振铃，detail 又把它吃回去」，分母必须是 off。
+//
+// budget 是每场景「÷off」的允许上限，按 1.3.29 实测的两档半径取较高者再留 8~12%。
+// 今天全部内，任何一格越界都是回归；主动优化（占用下降）后随基线重抓一起下调，
+// 否则门会越放越松 —— 上限只降不升。
 const NOISE_SCENES = [
   {
-    id: 'noise-flat', w: 96, h: 96,
+    id: 'noise-flat', w: 96, h: 96, budget: { rms: 2.10, grad: 2.00 },
     src: 'function (x, y) { var n = x * 374761393 + y * 668265263;'
       + ' n = (n ^ (n >> 13)) * 1274126177; n = (n ^ (n >> 16)) >>> 0;'
       + ' return g(128 + (n / 4294967295 - 0.5) * 4); }',
   },
   {
-    id: 'noise-block', w: 96, h: 96,
+    id: 'noise-block', w: 96, h: 96, budget: { rms: 1.50, grad: 1.50 },
     src: 'function (x, y) { var bx = Math.floor(x / 8), by = Math.floor(y / 8);'
       + ' var n = bx * 73856093 + by * 19349663; n = (n ^ (n >> 13)) * 1274126177;'
       + ' n = (n ^ (n >> 16)) >>> 0;'
@@ -770,7 +780,7 @@ const NOISE_SCENES = [
   {
     // 测量区只取左侧振铃带（x=34..46）：包含硬边的会把 180 码值的阶跃算进 RMS，
     // 振铃那几码值的起伏被淹没，第一版就是这样测出「比值全 1.0」的假结论。
-    id: 'noise-ring', w: 96, h: 96, roi: [34, 46, 16, 80],
+    id: 'noise-ring', w: 96, h: 96, roi: [34, 46, 16, 80], budget: { rms: 1.50, grad: 3.30 },
     src: 'function (x, y) { var d = x - 48; var v = d < 0 ? 40 : 220;'
       + ' var a = Math.abs(d);'
       + ' if (a > 0 && a <= 8) { v += 10 * Math.exp(-a / 2.5) * Math.sin(a * 1.7) * (d < 0 ? -1 : 1); }'
@@ -783,9 +793,10 @@ const NOISE_SCENES = [
     //   这正是 HUD 血条上沿、文字描边的最坏形态。
     //   测量区避开阶跃本身（x=48 起）：140 码值的跳变会把几码值的振铃淹没，
     //   与 noise-ring 取 [34,46] 是同一个道理。
-    //   warnGrad 单独放宽到 6：该形态故意极端，任何高频增强都会超 2 倍，
-    //   拿 noise-ring 的门槛判它只会得到一句无信息量的告警。
-    id: 'noise-hud', w: 96, h: 96, roi: [48, 57, 16, 80], warnGrad: 6,
+    //   budget 按实测 2.06/2.25（÷off 是 1.53/1.55）定，不是拍脑袋放宽：
+    //   1.3.29 之前这里写的是 warnGrad: 6，实测最大值 2.25 永远够不到 ——
+    //   一个永不触发的判据等于假覆盖，退化了也不会有人知道。
+    id: 'noise-hud', w: 96, h: 96, roi: [48, 57, 16, 80], budget: { rms: 1.70, grad: 1.75 },
     src: 'function (x, y) { var d = x - 47; var v = 60;'
       + ' if (d === 0) { v = 200; }'
       + ' else if (Math.abs(d) <= 8) { v += 12 * Math.exp(-Math.abs(d) / 2.5) * Math.sin(d * 1.7); }'
@@ -960,8 +971,8 @@ async function runNoise(shaderSpec, args, pkg) {
   }
 
   console.log('压缩退化：detail 把噪声放大了多少  版本 ' + pkg.version);
-  console.log('场景 96×96，中心区 x/y∈[16,80)；比值以「双层开 + detail 增益 0」为 1.00。');
-  console.log('RMS↑ = 颗粒变粗，maxGrad↑ = 块边界/振铃被强化。');
+  console.log('场景 96×96，中心区 x/y∈[16,80)；比值以 off（双层全关）为 1.00。');
+  console.log('RMS↑ = 颗粒变粗，maxGrad↑ = 块边界/振铃被强化；带 ! 的格子表示超出该场景预算。');
   console.log('「3层raw」= detailSrc 回退到 rawColor 的对照档：用来判断 3/4 层过冲是否来自');
   console.log('  中心（去色带后）与探针邻域（原始纹理）的口径不一致。');
   const warn = [];
@@ -969,21 +980,34 @@ async function runNoise(shaderSpec, args, pkg) {
   for (const r of radii) {
     console.log('');
     console.log('--- r=' + r + ' ---');
-    console.log('场景'.padEnd(16) + '档位'.padEnd(8) + 'RMS'.padEnd(11) + 'RMS比'.padEnd(9) + 'maxGrad'.padEnd(11) + '梯度比');
+    console.log('场景'.padEnd(16) + '档位'.padEnd(8) + 'RMS'.padEnd(11) + '÷off'.padEnd(9) +
+      'maxGrad'.padEnd(11) + '÷off');
     for (const sc of NOISE_SCENES) {
-      const base = M['r' + r + '-d0'][sc.id];
+      const d0 = M['r' + r + '-d0'][sc.id];
       const off = M['r' + r + '-off'][sc.id];
+      const bud = sc.budget || { rms: 2, grad: 2 };
+      const mark = (v, lim) => (v == null ? '-' : v.toFixed(2) + (v > lim ? '!' : ''));
+      // 场景名打在各行之前：原先打在之后，读表时「上一场景的最后一行」极易误认成这一场景的。
+      // off ÷ d0：base 路径（含低通）相对「完全不增强」压掉了多少振铃。
+      // 这个系数就是旧口径虚高的倍数 —— 读 ÷d0 的历史数字时先除以它。
+      console.log('  ' + sc.id.padEnd(14) +
+        '(d0 基准: RMS ' + d0.rms.toFixed(5) + '  梯度 ' + d0.maxGrad.toFixed(5) +
+        '  off÷d0: RMS ×' + (d0.rms > 1e-9 ? (off.rms / d0.rms).toFixed(2) : '-') +
+        '  梯度 ×' + (d0.maxGrad > 1e-9 ? (off.maxGrad / d0.maxGrad).toFixed(2) : '-') +
+        '  预算 ÷off: RMS ' + bud.rms.toFixed(2) + ' / 梯度 ' + bud.grad.toFixed(2) + ')');
       const row = (id, label) => {
         const v = M['r' + r + '-' + id][sc.id];
-        const rr = base.rms > 1e-9 ? v.rms / base.rms : null;
-        const rg = base.maxGrad > 1e-9 ? v.maxGrad / base.maxGrad : null;
-        // 阈值按场景取：noise-hud 是故意极端的孤立脉冲形态，2 倍门槛对它无意义
-        const lim = sc.warnGrad || 2;
-        if (rr != null && rr > lim) warn.push(sc.id + ' r=' + r + ' ' + label + ' RMS ×' + rr.toFixed(2));
-        if (rg != null && rg > lim) warn.push(sc.id + ' r=' + r + ' ' + label + ' 梯度 ×' + rg.toFixed(2));
+        const rr = off.rms > 1e-9 ? v.rms / off.rms : null;
+        const rg = off.maxGrad > 1e-9 ? v.maxGrad / off.maxGrad : null;
+        if (rr != null && rr > bud.rms) {
+          warn.push(sc.id + ' r=' + r + ' ' + label + ' RMS ×' + rr.toFixed(2) + '（预算 ' + bud.rms.toFixed(2) + '）');
+        }
+        if (rg != null && rg > bud.grad) {
+          warn.push(sc.id + ' r=' + r + ' ' + label + ' 梯度 ×' + rg.toFixed(2) + '（预算 ' + bud.grad.toFixed(2) + '）');
+        }
         console.log(''.padEnd(16) + label.padEnd(8) + v.rms.toFixed(5).padEnd(11) +
-          (rr == null ? '-' : rr.toFixed(2)).padEnd(9) + v.maxGrad.toFixed(5).padEnd(11) +
-          (rg == null ? '-' : rg.toFixed(2)));
+          mark(rr, bud.rms).padEnd(9) + v.maxGrad.toFixed(5).padEnd(11) +
+          mark(rg, bud.grad));
       };
       row('off', 'off');
       row('l2', '2 层');
@@ -993,8 +1017,9 @@ async function runNoise(shaderSpec, args, pkg) {
       if (M[rawKey] && M[rawKey][sc.id]) {
         const v = M[rawKey][sc.id];
         const cur = M['r' + r + '-l3'][sc.id];
-        const rr = base.rms > 1e-9 ? v.rms / base.rms : null;
-        const rg = base.maxGrad > 1e-9 ? v.maxGrad / base.maxGrad : null;
+        const rr = off.rms > 1e-9 ? v.rms / off.rms : null;
+        const rg = off.maxGrad > 1e-9 ? v.maxGrad / off.maxGrad : null;
+        // 对照档故意更差（它把 detailSrc 换回了原始纹理），不参与预算判定，也不打 !
         console.log(''.padEnd(16) + '3层raw'.padEnd(8) + v.rms.toFixed(5).padEnd(11) +
           (rr == null ? '-' : rr.toFixed(2)).padEnd(9) + v.maxGrad.toFixed(5).padEnd(11) +
           (rg == null ? '-' : rg.toFixed(2)));
@@ -1002,8 +1027,6 @@ async function runNoise(shaderSpec, args, pkg) {
           rawVsCur.push(sc.id + ' r=' + r + ' 梯度 ' + (v.maxGrad / cur.maxGrad).toFixed(2) + '×');
         }
       }
-      console.log('  ' + sc.id.padEnd(14) + '(d0 基准: RMS ' + base.rms.toFixed(5) + '  梯度 ' + base.maxGrad.toFixed(5) +
-        '  off RMS ' + off.rms.toFixed(5) + ')');
     }
   }
   console.log('');
@@ -1012,10 +1035,12 @@ async function runNoise(shaderSpec, args, pkg) {
     console.log('  <0.85 说明过冲主要来自「中心干净 / 邻域脏」的口径不一致；≈1.00 说明在 detail 增益本身。');
   }
   if (warn.length) {
-    console.log('⚠ 放大超过 2 倍：' + warn.join('、'));
+    console.log('⚠ 超出预算 ' + warn.length + ' 项（÷off）：' + warn.join('、'));
+    console.log('  预算 = 1.3.29 实测的两档半径较高值 + 8~12%，越界即回归；');
+    console.log('  主动优化后随基线重抓一起下调，上限只降不升。');
     console.log('  这些档位在压缩源上会把噪声/块边界一起放大，用户会看到「颗粒跳动」或「块状网格」。');
   } else {
-    console.log('全部档位的噪声放大都在 2 倍以内。');
+    console.log('全部档位的 ÷off 都在预算内（1.3.30 起改以此为准，历史数字是 ÷d0，读数偏高）。');
   }
   return M;
 }
@@ -1045,7 +1070,10 @@ async function main() {
     console.log('档位: ' + PROFILES.map((p) => p.id).join(' / '));
     console.log('场景: ' + SCENES.map((s) => s.id + '(' + s.w + '×' + s.h + ')').join(' / '));
     console.log('  基线张数: ' + PROFILES.length + ' × ' + SCENES.length + ' = ' + PROFILES.length * SCENES.length);
-    console.log('噪声场景: ' + NOISE_SCENES.map((s) => s.id + (s.warnGrad ? '(warn ×' + s.warnGrad + ')' : '')).join(' / '));
+    console.log('噪声场景: ' + NOISE_SCENES.map((s) => {
+      const b = s.budget || { rms: 2, grad: 2 };
+      return s.id + '(预算 ÷off RMS ' + b.rms.toFixed(2) + ' / 梯度 ' + b.grad.toFixed(2) + ')';
+    }).join(' / '));
     console.log('扫频: node tools/baseline.js --band [--radius 12,4]');
     console.log('噪声: node tools/baseline.js --noise [--radius 12,4]');
     console.log('时域: node tools/baseline.js --temporal（16 帧，测降噪收益与拖影代价）');
