@@ -115,7 +115,12 @@ const PROFILES = [
 // ---------------- 页面 ----------------
 /** 把着色器 + 场景源码 + 档位拼成一个自包含页面，返回 HTML 字符串。 */
 function pageSource(spec) {
-  const sceneMeta = spec.scenes.map((s) => ({ id: s.id, w: s.w, h: s.h, roi: s.roi || null }));
+  // metric / ghost 只服务 --temporal：漏传会让页面退回 RMS 分支并访问
+  // 不存在的 roi（实测报「Cannot read properties of null」）。
+  const sceneMeta = spec.scenes.map((s) => ({
+    id: s.id, w: s.w, h: s.h,
+    roi: s.roi || null, metric: s.metric || null, ghost: s.ghost || null,
+  }));
   const sceneFns = spec.scenes.map((s) => '(' + s.src + ')').join(',\n');
   return `<!DOCTYPE html><html><body><pre id="out">pending</pre><script type="module">
 const shader = ${JSON.stringify(spec.shader)};
@@ -130,6 +135,7 @@ const PROFILES = ${JSON.stringify(spec.profiles)};
 const BASE = ${JSON.stringify(spec.base)};
 const BAND = ${JSON.stringify(spec.band || null)};
 const NOISE = ${JSON.stringify(spec.noise || null)};
+const TEMPORAL = ${JSON.stringify(spec.temporal || null)};
 
 /** 去均值 RMS：衡量「颗粒有多重」，对波形形状不敏感。 */
 function regionRms(rgb, w, x0, x1, y0, y1) {
@@ -189,11 +195,13 @@ function lockStats(rgb, w, y0, y1, T) {
 
 function clamp8(v) { v = Math.round(v); return v < 0 ? 0 : (v > 255 ? 255 : v); }
 function g(v) { return [v, v, v]; }
-function make(fn, w, h) {
+// frame 只服务时域实验（--temporal）：场景用第 5 个参数拿到帧号，
+// 造帧间随机噪声或平移物体。现有场景都只用到 (x, y, W)，传 0 时行为不变。
+function make(fn, w, h, frame) {
   const a = new Uint8Array(w * h * 4);
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
-      const c = fn(x, y, w, h);
+      const c = fn(x, y, w, h, frame || 0);
       const i = (y * w + x) * 4;
       a[i] = clamp8(c[0]); a[i + 1] = clamp8(c[1]); a[i + 2] = clamp8(c[2]); a[i + 3] = 255;
     }
@@ -335,6 +343,66 @@ window.__render = async function () {
     for (const p of PROFILES) {
       for (let i = 0; i < SCENES.length; i++) {
         const s = SCENES[i];
+        if (TEMPORAL) {
+          // 时域实验：同一场景渲染 N 帧（帧号进场景函数），再在页面里做递归平均。
+          // 为什么全在页面内算：整图经 CDP 回传会挂死（8MB 字符串），
+          // 而这里要 16 帧 × 多个 alpha，回传量会翻几十倍。
+          const frames = [];
+          for (let f = 0; f < TEMPORAL.frames; f++) {
+            frames.push(await render(p.u, make(SCENE_FN[i], s.w, s.h, f), s.w, s.h));
+          }
+          for (const t of TEMPORAL.variants) {
+            const acc = Float32Array.from(frames[0]);
+            for (let f = 1; f < frames.length; f++) {
+              const cur = frames[f];
+              if (t.clamp) {
+                // 3×3 邻域 min/max 裁掉 history —— TAA 的 neighborhood clipping。
+                // 没有运动矢量时这是唯一能压拖影的手段：运动物体同一位置的历史
+                // 来自背景，裁回当前帧邻域范围后就不会被带到前面去。
+                for (let y = 0; y < s.h; y++) {
+                  for (let x = 0; x < s.w; x++) {
+                    let lo = Infinity, hi = -Infinity;
+                    for (let dy = -1; dy <= 1; dy++) {
+                      const yy = Math.min(s.h - 1, Math.max(0, y + dy));
+                      for (let dx = -1; dx <= 1; dx++) {
+                        const xx = Math.min(s.w - 1, Math.max(0, x + dx));
+                        const v = cur[(yy * s.w + xx) * 3];
+                        if (v < lo) lo = v;
+                        if (v > hi) hi = v;
+                      }
+                    }
+                    const k = (y * s.w + x) * 3;
+                    for (let c = 0; c < 3; c++) {
+                      const h = Math.min(hi, Math.max(lo, acc[k + c]));
+                      acc[k + c] = h * (1 - t.alpha) + cur[k + c] * t.alpha;
+                    }
+                  }
+                }
+              } else {
+                const k = 1 - t.alpha;
+                for (let j = 0; j < acc.length; j++) acc[j] = acc[j] * k + cur[j] * t.alpha;
+              }
+            }
+            const item = { name: p.id + '__' + s.id, variant: t.id, alpha: t.alpha };
+            if (s.metric === 'ghost') {
+              // 尾迹 = 运动线身后一段的平均亮度（减去底色）；本体亮度看有没有变淡。
+              // acc 是归一化值（0..1），必须 ×255 才能和码值底色相减 ——
+              // 直接减 floor 会得到 -59.7 这种明显错误的数。
+              const g0 = s.ghost;
+              let tail = 0, n = 0;
+              for (let y = g0.y0; y < g0.y1; y++) {
+                for (let x = g0.cx - g0.len; x <= g0.cx - 2; x++) { tail += acc[(y * s.w + x) * 3]; n++; }
+              }
+              item.tail = +((tail / n) * 255 - g0.floor).toFixed(2);
+              item.body = +(acc[(g0.y0 * s.w + g0.cx) * 3] * 255).toFixed(1);
+            } else {
+              item.rms = regionRms(acc, s.w, s.roi[0], s.roi[1], s.roi[2], s.roi[3]);
+              item.maxGrad = regionMaxGrad(acc, s.w, s.roi[0], s.roi[1], s.roi[2], s.roi[3]);
+            }
+            out.push(item);
+          }
+          continue;
+        }
         const rgb = await render(p.u, make(SCENE_FN[i], s.w, s.h), s.w, s.h);
         if (NOISE) {
           const roi = s.roi || [16, 80, 16, 80];
@@ -410,7 +478,7 @@ function stats(f32) {
 
 // ---------------- 主流程 ----------------
 function parseArgs(argv) {
-  const a = { check: false, list: false, tag: '', heatmap: false, threshold: 1 / 255, band: false, noise: false, radius: '' };
+  const a = { check: false, list: false, tag: '', heatmap: false, threshold: 1 / 255, band: false, noise: false, temporal: false, radius: '' };
   for (let i = 0; i < argv.length; i++) {
     const s = argv[i];
     if (s === '--check') a.check = true;
@@ -418,6 +486,7 @@ function parseArgs(argv) {
     else if (s === '--heatmap') a.heatmap = true;
     else if (s === '--band') a.band = true;
     else if (s === '--noise') a.noise = true;
+    else if (s === '--temporal') a.temporal = true;
     else if (s === '--radius') a.radius = argv[++i] || '';
     else if (s === '--tag') a.tag = argv[++i] || '';
     else if (s === '--threshold') a.threshold = parseFloat(argv[++i]);
@@ -724,6 +793,136 @@ const NOISE_SCENES = [
   },
 ];
 
+// ---------------- 时域降噪（C）：收益与拖影代价 ----------------
+// 为什么先离线算：真实实现要在管线里加 offscreen + history ping-pong，代价是
+// 每帧多两次全屏读写。改之前必须先知道「α 取多少能压到目标、拖影有多长」，
+// 否则就是拿架构换一个没量过的数字。
+//
+// 两个场景回答两个问题：
+//   tnoise  帧间随机噪声 —— 时域平均能压掉多少（收益）
+//   tghost  3px/帧 平移的 2px 亮线 —— 拖影多长、本体变淡多少（代价）
+//
+// 变体里的 clamp 是 TAA 的 neighborhood clipping：把 history 裁到当前帧 3×3
+// 邻域的 min/max。没有运动矢量时这是唯一能压拖影的手段，也是它与「朴素帧平均」
+// 的全部区别 —— 所以两组都要跑，否则会把 clamp 的功劳算到 α 头上。
+const TEMPORAL_SCENES = [
+  {
+    id: 'tflat', w: 96, h: 96, metric: 'region', roi: [24, 72, 24, 72],
+    src: 'function (x, y, W, H, f) {'
+      + ' var n = x * 374761393 + y * 668265263 + f * 1013904223;'
+      + ' n = (n ^ (n >> 13)) * 1274126177; n = (n ^ (n >> 16)) >>> 0;'
+      + ' return g(60 + (n / 4294967295 - 0.5) * 4); }',
+  },
+  {
+    // 帧间**随机**振铃：编码器每帧重新量化，伪影位置/幅度都在变。
+    // 这是时域降噪理论上最有效的情况。
+    id: 'tring-rand', w: 96, h: 96, metric: 'region', roi: [34, 46, 16, 80],
+    src: 'function (x, y, W, H, f) {'
+      + ' var d = x - 48; var v = d < 0 ? 40 : 220; var a = Math.abs(d);'
+      + ' var n = x * 374761393 + y * 668265263 + f * 1013904223;'
+      + ' n = (n ^ (n >> 13)) * 1274126177; n = (n ^ (n >> 16)) >>> 0;'
+      + ' var j = n / 4294967295 - 0.5;'
+      + ' if (a > 0 && a <= 8) { v += 10 * Math.exp(-a / 2.5) * Math.sin(a * 1.7) * (d < 0 ? -1 : 1) * (0.6 + 0.8 * j); }'
+      + ' return g(v); }',
+  },
+  {
+    // 帧间**固定**振铃：对照组。静态画面 + 编码器固定量化时就是这个形态，
+    // 时域平均对它完全无效 —— 必须测出来，否则会把「振铃随机」当成普遍前提。
+    id: 'tring-fix', w: 96, h: 96, metric: 'region', roi: [34, 46, 16, 80],
+    src: 'function (x, y, W, H, f) {'
+      + ' var d = x - 48; var v = d < 0 ? 40 : 220; var a = Math.abs(d);'
+      + ' var n = x * 374761393 + y * 668265263; n = (n ^ (n >> 13)) * 1274126177;'
+      + ' n = (n ^ (n >> 16)) >>> 0; var j = n / 4294967295 - 0.5;'
+      + ' if (a > 0 && a <= 8) { v += 10 * Math.exp(-a / 2.5) * Math.sin(a * 1.7) * (d < 0 ? -1 : 1) * (0.6 + 0.8 * j); }'
+      + ' return g(v); }',
+  },
+  {
+    // cx 是最后一帧（f=15）的线位置：8 + 15×3 = 53。尾迹测 [cx-13, cx-2]。
+    id: 'tghost', w: 96, h: 96, metric: 'ghost',
+    ghost: { cx: 53, y0: 24, y1: 72, len: 13, floor: 60 },
+    src: 'function (x, y, W, H, f) { var cx = 8 + f * 3;'
+      + ' return g(Math.abs(x - cx) < 1 ? 200 : 60); }',
+  },
+];
+
+const TEMPORAL_VARIANTS = [
+  { id: 'raw', alpha: 1.0, clamp: false },     // 现状：没有时域，比值分母
+  { id: 'a20', alpha: 0.2, clamp: false },     // 朴素帧平均，看拖影有多坏
+  { id: 'a20c', alpha: 0.2, clamp: true },
+  { id: 'a35c', alpha: 0.35, clamp: true },
+  { id: 'a50c', alpha: 0.5, clamp: true },
+];
+
+async function runTemporal(shaderSpec, args, pkg) {
+  const spec = Object.assign({}, shaderSpec, {
+    scenes: TEMPORAL_SCENES,
+    profiles: [
+      { id: 'sdr-2l', u: {} },
+      { id: 'sdr-4l', u: { dualLayerCount: 4 } },
+    ],
+    base: BASE,
+    temporal: { frames: 16, variants: TEMPORAL_VARIANTS },
+  });
+  const res = await renderPage(spec);
+
+  const M = {};
+  for (const f of res.files) {
+    // 场景名含连字符（tring-rand），\w 会在这里断掉 —— 用 [\w-]+。
+    const m = f.name.match(/^(.+)__(t[\w-]+)$/);
+    if (!m) continue;
+    (M[m[2]] = M[m[2]] || {})[m[1] + '/' + f.variant] = f;
+  }
+
+  console.log('时域降噪：收益与代价   版本 ' + pkg.version);
+  console.log('16 帧，α 是当前帧权重；clamp = history 裁到当前帧 3×3 邻域 min/max。');
+  console.log('');
+
+  const DESC = {
+    tflat: '静态底 60 + 帧间独立噪声 ±2 码值，中心区去均值 RMS',
+    'tring-rand': '40/220 硬边 + 帧间随机振铃，左侧振铃带（避开阶跃）—— 时域最有利的情况',
+    'tring-fix': '同上但振铃帧间固定 —— 对照组：静态画面 + 固定量化，时域平均对它无效',
+    tghost: '2px 亮线 200 在 60 底上，每帧右移 3px',
+  };
+
+  for (const sc of TEMPORAL_SCENES) {
+    console.log('--- ' + sc.id + ' ---');
+    console.log(DESC[sc.id] || '');
+    if (sc.metric === 'ghost') {
+      console.log('档位'.padEnd(8) + '变体'.padEnd(8) + 'α'.padEnd(7) + '尾迹增量(码值)'.padEnd(15) + '本体(码值)');
+      for (const pid of ['sdr-2l', 'sdr-4l']) {
+        // 尾迹相对 raw 归一化：tone 曲线会把输入 60 映射到输出约 65，
+        // 不减掉这个基线偏移，raw（无时域）也会显示「有 4.9 码值拖影」。
+        const raw = M[sc.id][pid + '/raw'];
+        for (const v of TEMPORAL_VARIANTS) {
+          const f = M[sc.id][pid + '/' + v.id];
+          console.log(pid.padEnd(8) + v.id.padEnd(8) + v.alpha.toFixed(2).padEnd(7) +
+            (f.tail - raw.tail).toFixed(1).padEnd(15) + f.body.toFixed(0));
+        }
+      }
+      console.log('尾迹增量 0 = 与无时域时一样干净；本体低于 raw 说明运动物体被历史拉淡了。');
+    } else {
+      console.log('档位'.padEnd(8) + '变体'.padEnd(8) + 'α'.padEnd(7) +
+        'RMS(码值)'.padEnd(11) + '相对'.padEnd(8) + '梯度(码值)'.padEnd(12) + '相对');
+      for (const pid of ['sdr-2l', 'sdr-4l']) {
+        const raw = M[sc.id][pid + '/raw'];
+        for (const v of TEMPORAL_VARIANTS) {
+          const f = M[sc.id][pid + '/' + v.id];
+          const rms = f.rms * 255, grad = (f.maxGrad || 0) * 255;
+          console.log(pid.padEnd(8) + v.id.padEnd(8) + v.alpha.toFixed(2).padEnd(7) +
+            rms.toFixed(2).padEnd(11) +
+            (raw.rms > 1e-9 ? (f.rms / raw.rms).toFixed(2) : '-').padEnd(8) +
+            grad.toFixed(2).padEnd(12) +
+            (raw.maxGrad > 1e-9 ? (f.maxGrad / raw.maxGrad).toFixed(2) : '-'));
+        }
+      }
+    }
+    console.log('');
+  }
+  console.log('读法：α 越小降噪越强、尾迹越长，clamp 决定拖影能不能被裁掉。');
+  console.log('      tring-fix 是分水岭：那一列降不下来，就说明「时域降噪能救 P2」这个前提不成立。');
+  return M;
+}
+
 async function runNoise(shaderSpec, args, pkg) {
   const radii = String(args.radius || '12,4').split(',').map((x) => parseFloat(x)).filter((v) => v > 0);
   const profiles = [];
@@ -849,6 +1048,7 @@ async function main() {
     console.log('噪声场景: ' + NOISE_SCENES.map((s) => s.id + (s.warnGrad ? '(warn ×' + s.warnGrad + ')' : '')).join(' / '));
     console.log('扫频: node tools/baseline.js --band [--radius 12,4]');
     console.log('噪声: node tools/baseline.js --noise [--radius 12,4]');
+    console.log('时域: node tools/baseline.js --temporal（16 帧，测降噪收益与拖影代价）');
     return;
   }
 
@@ -859,6 +1059,11 @@ async function main() {
 
   if (args.noise) {
     await runNoise(shaderSpec, args, pkg);
+    return;
+  }
+
+  if (args.temporal) {
+    await runTemporal(shaderSpec, args, pkg);
     return;
   }
 
