@@ -22,7 +22,7 @@
       <div class="status-row">
         <div class="status-left">
           <span class="status-dot" id="status-indicator"></span>
-          <span class="status-label" id="status-text">HDR 未激活</span>
+          <span class="status-label" id="status-text" data-i18n="statusInactive">HDR 未激活</span>
         </div>
         <label class="switch">
           <input type="checkbox" id="hdr-toggle">
@@ -102,11 +102,11 @@
       <div class="advanced-panel hidden" id="advanced-panel">
         <!-- 高级设置改为显式保存：拖动滑块只更新预览，不写盘，避免滑动误触 -->
         <div class="advanced-save-bar" id="advanced-save-bar">
-          <span class="advanced-save-hint" id="advanced-save-hint">滑块松手即保存；输入框改完点「保存设置」</span>
-          <button id="advanced-save" class="ghost-btn mini" type="button">保存设置</button>
+          <span class="advanced-save-hint" id="advanced-save-hint" data-i18n="advancedSaveHint">滑块松手即保存；输入框改完点「保存设置」</span>
+          <button id="advanced-save" class="ghost-btn mini" type="button" data-i18n="saveSettings">保存设置</button>
         </div>
 
-        <div class="subsection-title">系统参考</div>
+        <div class="subsection-title" data-i18n="systemReference">系统参考</div>
 
         <div class="setting-item" id="sdr-item">
           <div class="setting-header">
@@ -124,93 +124,93 @@
           <p class="setting-desc setting-desc-strong" id="sdr-hint"></p>
         </div>
 
-        <div class="subsection-title">HDR 源（AV1 / HEVC）</div>
+        <div class="subsection-title" data-i18n="hdrSourceSection">HDR 源（AV1 / HEVC）</div>
 
         <div class="setting-item">
           <div class="setting-header">
-            <label for="hdr-source-mode">HDR 源处理方式</label>
+            <label for="hdr-source-mode" data-i18n="hdrSourceModeLabel">HDR 源处理方式</label>
           </div>
-          <p class="setting-desc">默认 <b>跳过</b>：扩展完全不介入，交给 Chrome / 系统原生播放。想让扩展统一接管 HDR 观感，选 <b>自动</b>（按帧信息识别，PQ / HLG 走 HDR 专线）——「应用推荐设置」也会切到这一项</p>
+          <p class="setting-desc" data-i18n="hdrSourceModeDesc">默认 **跳过**：扩展完全不介入，交给 Chrome / 系统原生播放。想让扩展统一接管 HDR 观感，选 **自动**（按帧信息识别，PQ / HLG 走 HDR 专线）——「应用推荐设置」也会切到这一项</p>
           <select id="hdr-source-mode" class="select-input">
-            <option value="off">跳过 · HDR 源原样播放（推荐）</option>
-            <option value="auto">接管 · 按帧信息自动识别</option>
-            <option value="pq">接管 · 强制 PQ（HDR10）</option>
-            <option value="hlg">接管 · 强制 HLG（广播 / B站）</option>
-            <option value="sdr">接管 · 按 SDR 处理</option>
+            <option value="off" data-i18n="hdrSourceOff">跳过 · HDR 源原样播放（推荐）</option>
+            <option value="auto" data-i18n="hdrSourceAuto">接管 · 按帧信息自动识别</option>
+            <option value="pq" data-i18n="hdrSourcePq">接管 · 强制 PQ（HDR10）</option>
+            <option value="hlg" data-i18n="hdrSourceHlg">接管 · 强制 HLG（广播 / B站）</option>
+            <option value="sdr" data-i18n="hdrSourceSdr">接管 · 按 SDR 处理</option>
           </select>
         </div>
 
         <div class="setting-item">
           <div class="setting-header">
-            <label for="hdr-peak">HDR 源输出峰值</label>
+            <label for="hdr-peak" data-i18n="hdrPeakLabel">HDR 源输出峰值</label>
             <span class="setting-value"><span id="hdr-peak-value">1000</span> nits</span>
           </div>
-          <p class="setting-desc">推荐按显示器规格填实际峰值（HDR400 / 600 / 1000 就填对应档）；查不到就保持 <b>1000 nits</b>，这是最常见的档位。HDR 源的高光会软限幅到这个亮度</p>
+          <p class="setting-desc" data-i18n="hdrPeakDesc">推荐按显示器规格填实际峰值（HDR400 / 600 / 1000 就填对应档）；查不到就保持 **1000 nits**，这是最常见的档位。HDR 源的高光会软限幅到这个亮度</p>
           <input type="range" id="hdr-peak" value="1000" data-range="hdrPeakNits">
         </div>
 
         <div class="setting-item">
           <div class="setting-header">
-            <label for="crop-top">顶部裁切</label>
+            <label for="crop-top" data-i18n="cropTopLabel">顶部裁切</label>
             <span class="setting-value">
               <input type="number" id="crop-top" value="0" class="number-input" data-range="cropTopPx">
               <span class="unit">px</span>
             </span>
           </div>
-          <p class="setting-desc">推荐 <b>0</b>（自动检测）。若顶部仍有一条绿边/彩边，填 16 再试（1080 的补齐是 8 行，部分编码器补 16 行）；裁切会按比例拉伸 1.5%，肉眼不可见</p>
+          <p class="setting-desc" data-i18n="cropTopDesc">推荐 **0**（自动检测）。若顶部仍有一条绿边/彩边，填 16 再试（1080 的补齐是 8 行，部分编码器补 16 行）；裁切会按比例拉伸 1.5%，肉眼不可见</p>
         </div>
 
-        <div class="subsection-title">输出</div>
+        <div class="subsection-title" data-i18n="sectionOutput">输出</div>
 
         <div class="setting-item">
           <div class="setting-header">
-            <label for="canvas-mode">输出画布</label>
+            <label for="canvas-mode" data-i18n="canvasModeLabel">输出画布</label>
           </div>
-          <p class="setting-desc">推荐 <b>自动</b>：显示器支持 HDR 时启用 16float 扩展画布，高光可以真正超过 SDR 白；不支持 HDR 或 configure 失败会自动回退 8bit。若出现彩色条带/方块伪影（个别 AMD 驱动），切回 8bit 即可</p>
+          <p class="setting-desc" data-i18n="canvasModeDesc">推荐 **自动**：显示器支持 HDR 时启用 16float 扩展画布，高光可以真正超过 SDR 白；不支持 HDR 或 configure 失败会自动回退 8bit。若出现彩色条带/方块伪影（个别 AMD 驱动），切回 8bit 即可</p>
           <select id="canvas-mode" class="select-input">
-            <option value="auto">自动（优先 16float HDR 画布，默认）</option>
-            <option value="sdr">8bit 画布（兼容兜底）</option>
+            <option value="auto" data-i18n="canvasAuto">自动（优先 16float HDR 画布，默认）</option>
+            <option value="sdr" data-i18n="canvasSdr">8bit 画布（兼容兜底）</option>
           </select>
         </div>
 
         <div class="setting-item">
           <div class="setting-header">
-            <label for="canvas-encoding">画布编码（高级）</label>
+            <label for="canvas-encoding" data-i18n="canvasEncodingLabel">画布编码（高级）</label>
           </div>
-          <p class="setting-desc">推荐 <b>sRGB</b>（规范默认）：HDR 画布应写 sRGB 编码值。若画面发灰发白，可切到线性再试一次</p>
+          <p class="setting-desc" data-i18n="canvasEncodingDesc">推荐 **sRGB**（规范默认）：HDR 画布应写 sRGB 编码值。若画面发灰发白，可切到线性再试一次</p>
           <select id="canvas-encoding" class="select-input">
-            <option value="srgb">sRGB（规范默认）</option>
-            <option value="linear">线性 scRGB</option>
+            <option value="srgb" data-i18n="encodingSrgb">sRGB（规范默认）</option>
+            <option value="linear" data-i18n="encodingLinear">线性 scRGB</option>
           </select>
         </div>
 
         <div class="setting-item">
           <div class="setting-header">
-            <label for="highlight-ceiling">SDR 高光上限</label>
-            <span class="setting-value"><span id="highlight-ceiling-value">1.20</span> ×白</span>
+            <label for="highlight-ceiling" data-i18n="highlightCeilingLabel">SDR 高光上限</label>
+            <span class="setting-value"><span id="highlight-ceiling-value">1.20</span> <span data-i18n="highlightCeilingUnit">×白</span></span>
           </div>
-          <p class="setting-desc">推荐 <b>1.20×</b>。只压高光、不动中间调，只作用于 <b>SDR 内容 + 16float 画布</b>。HDR 源接管时走的是「HDR 源输出峰值」，这里不参与。大面积浅色（白墙、床单、雪景）发死白时往下调；想让灯牌更亮就往上调</p>
+          <p class="setting-desc" data-i18n="highlightCeilingDesc">推荐 **1.20×**。只压高光、不动中间调，只作用于 **SDR 内容 + 16float 画布**。HDR 源接管时走的是「HDR 源输出峰值」，这里不参与。大面积浅色（白墙、床单、雪景）发死白时往下调；想让灯牌更亮就往上调</p>
           <input type="range" id="highlight-ceiling" value="1.2" data-range="highlightCeiling">
           <p class="setting-desc setting-desc-strong" id="highlight-ceiling-hint"></p>
         </div>
 
         <div class="setting-item">
           <div class="setting-header">
-            <label for="output-gain">整体强度</label>
+            <label for="output-gain" data-i18n="outputGainLabel">整体强度</label>
             <span class="setting-value" id="output-gain-value">1.00</span>
           </div>
-          <p class="setting-desc">推荐 <b>1.05</b>（一键推荐值）；<b>1.00</b> = 完全原样。所有路径的最后一步，整体乘一个系数：&gt;1 更亮。它排在软膝/高光上限之后，所以会连同高光一起抬高——16float 画布下可超过 SDR 白，8bit 画布会直接裁成纯白。只改总亮度，不改对比与色彩关系</p>
+          <p class="setting-desc" data-i18n="outputGainDesc">推荐 **1.05**（一键推荐值）；**1.00** = 完全原样。所有路径的最后一步，整体乘一个系数：&gt;1 更亮。它排在软膝/高光上限之后，所以会连同高光一起抬高——16float 画布下可超过 SDR 白，8bit 画布会直接裁成纯白。只改总亮度，不改对比与色彩关系</p>
           <input type="range" id="output-gain" value="1.0" data-range="outputGain">
         </div>
 
-        <div class="subsection-title">基础参数</div>
+        <div class="subsection-title" data-i18n="sectionBasic">基础参数</div>
 
         <div class="setting-item">
           <div class="setting-header">
             <label for="exposure" data-i18n="exposure">曝光</label>
             <span class="setting-value" id="exposure-value">+0.20</span>
           </div>
-          <p class="setting-desc">整体曝光偏移（EV），范围 ±2.00。推荐 BT.2446a <b>0.00</b>、幂函数 <b>+0.20</b></p>
+          <p class="setting-desc" data-i18n="exposureDesc">整体曝光偏移（EV），范围 ±2.00。推荐 BT.2446a **0.00**、幂函数 **+0.20**</p>
           <input type="range" id="exposure" value="0.2" data-range="exposure">
         </div>
 
@@ -219,7 +219,7 @@
             <label for="saturation" data-i18n="saturation">饱和度</label>
             <span class="setting-value" id="saturation-value">1.20</span>
           </div>
-          <p class="setting-desc">OKLab 色度增益：1.00 = 不变，&gt;1 更艳。推荐 BT.2446a <b>1.10</b>、幂函数 <b>1.20</b></p>
+          <p class="setting-desc" data-i18n="saturationDesc">OKLab 色度增益：1.00 = 不变，&gt;1 更艳。推荐 BT.2446a **1.10**、幂函数 **1.20**</p>
           <input type="range" id="saturation" value="1.2" data-range="saturation">
         </div>
 
@@ -228,7 +228,7 @@
             <label for="peak-brightness" data-i18n="peakBrightness">峰值亮度</label>
             <span class="setting-value" id="peak-brightness-value">10.00</span>
           </div>
-          <p class="setting-desc" id="peak-brightness-desc">自定义幂函数模式下的亮度上限倍数。推荐 10.00；只有幂函数模式读取，BT.2446a 改用「目标白点 / 目标中调」</p>
+          <p class="setting-desc" id="peak-brightness-desc" data-i18n="peakBrightnessDescText">自定义幂函数模式下的亮度上限倍数。推荐 10.00；只有幂函数模式读取，BT.2446a 改用「目标白点 / 目标中调」</p>
           <input type="range" id="peak-brightness" value="10" data-range="peakBrightness">
           <p class="setting-desc" id="peak-brightness-actual"></p>
         </div>
@@ -236,19 +236,19 @@
         <div id="bt2446a-settings" class="mode-settings">
           <div class="setting-item">
             <div class="setting-header">
-              <label for="target-white">目标白点</label>
+              <label for="target-white" data-i18n="targetWhiteLabel">目标白点</label>
               <span class="setting-value" id="target-white-value">1.40</span>
             </div>
-            <p class="setting-desc">推荐 <b>1.40×</b>（16float 画布）；8bit 画布上限 1.25×，16float 最高 2.0。白点是确定值，不会再被内部参数偷偷抬上去</p>
+            <p class="setting-desc" data-i18n="targetWhiteDesc">推荐 **1.40×**（16float 画布）；8bit 画布上限 1.25×，16float 最高 2.0。白点是确定值，不会再被内部参数偷偷抬上去</p>
             <input type="range" id="target-white" value="1.40" data-range="targetWhite">
           </div>
 
           <div class="setting-item">
             <div class="setting-header">
-              <label for="target-mid">目标中调</label>
+              <label for="target-mid" data-i18n="targetMidLabel">目标中调</label>
               <span class="setting-value" id="target-mid-value">0.50</span>
             </div>
-            <p class="setting-desc">推荐 <b>0.50</b>。中灰（输入 0.5）映射到的输出亮度。调高画面更通透，调低更厚重；与白点相互独立。范围 0.30–0.70，与曲线求解器一致</p>
+            <p class="setting-desc" data-i18n="targetMidDesc">推荐 **0.50**。中灰（输入 0.5）映射到的输出亮度。调高画面更通透，调低更厚重；与白点相互独立。范围 0.30–0.70，与曲线求解器一致</p>
             <input type="range" id="target-mid" value="0.50" data-range="targetMid">
           </div>
 
@@ -261,7 +261,7 @@
               <label for="brightness-threshold" data-i18n="brightnessThreshold">亮度阈值</label>
               <span class="setting-value" id="brightness-threshold-value">75%</span>
             </div>
-            <p class="setting-desc">高光增强的起始亮度：低于它的像素几乎不增益，越低增强范围越大。推荐 <b>75%</b></p>
+            <p class="setting-desc" data-i18n="brightnessThresholdDesc">高光增强的起始亮度：低于它的像素几乎不增益，越低增强范围越大。推荐 **75%**</p>
             <input type="range" id="brightness-threshold" value="75" data-range="brightnessThreshold">
           </div>
 
@@ -270,7 +270,7 @@
               <label for="max-boost" data-i18n="maxBoost">最大增强</label>
               <span class="setting-value" id="max-boost-value">1.40x</span>
             </div>
-            <p class="setting-desc">高光最多放大到多少倍。推荐 <b>1.40×</b>；1.00 = 不增强</p>
+            <p class="setting-desc" data-i18n="maxBoostDesc">高光最多放大到多少倍。推荐 **1.40×**；1.00 = 不增强</p>
             <input type="range" id="max-boost" value="1.4" data-range="maxBoost">
           </div>
 
@@ -279,7 +279,7 @@
               <label for="shadow-threshold" data-i18n="shadowThreshold">暗部阈值</label>
               <span class="setting-value" id="shadow-threshold-value">15%</span>
             </div>
-            <p class="setting-desc">低于该亮度才做暗部压缩。推荐 <b>15%</b></p>
+            <p class="setting-desc" data-i18n="shadowThresholdDesc">低于该亮度才做暗部压缩。推荐 **15%**</p>
             <input type="range" id="shadow-threshold" value="15" data-range="shadowThreshold">
           </div>
 
@@ -288,7 +288,7 @@
               <label for="shadow-crush" data-i18n="shadowCrush">暗部压缩</label>
               <span class="setting-value" id="shadow-crush-value">0.00</span>
             </div>
-            <p class="setting-desc">0.00 = 不压；越大暗部越黑、越厚。推荐 <b>0.00</b></p>
+            <p class="setting-desc" data-i18n="shadowCrushDesc">0.00 = 不压；越大暗部越黑、越厚。推荐 **0.00**</p>
             <input type="range" id="shadow-crush" value="0" data-range="shadowCrush">
           </div>
         </div>
@@ -298,27 +298,27 @@
         <!-- 1.3.1：层数滑块是唯一入口，原来的「双层合成」开关已移除（1 层即关闭） -->
         <div class="setting-item" id="dual-layer-count-item">
           <div class="setting-header">
-            <label for="dual-layer-count">分层合成</label>
+            <label for="dual-layer-count" data-i18n="dualLayerLabel">分层合成</label>
             <span class="setting-value" id="dual-layer-count-value">2</span>
           </div>
           <input type="range" id="dual-layer-count" value="2" data-range="dualLayers">
-          <p class="setting-desc">推荐 <b>2 层</b>（一键推荐值）。1 = 单层（关闭）；2 = 1r 主 base 加 <b>0.5r 中频探针</b>（低频走完整色调映射、细节在末端压缩后叠加）；3 = 在 2 层基础上再叠一层 <b>1 源像素</b>的细部探针（<b>4 层 = 这一层加倍</b>）。3/4 层的探针半径<b>不随「局部半径」缩放</b>，所以任意半径下都能吃到 3–6px 的细纹理；1.3.21 之前是 0.25r，探针随半径被推远，大半径下 3/4 层对细纹理完全失效（只在中频起作用）。所有层都用<b>全分辨率</b>双边环、范围权重 0.05 的窄带探针：只放行低对比纹理、把边缘邻居挡在外面，所以强边和低对比边都不留暗带或重影；也不替换色调映射的 base，加层是「更锐」而不是「换尺度重算」。2/3/4 层共用同一个 1r base，整体亮度不变。代价：2 层多 9 次采样（去色带开启时复用其环，净增 0）；3/4 层各多 18 次（净增 9）。仅 BT.2446a + LUT 路径生效，HDR 源接管（PQ / HLG）时整段跳过；旧分区模式固定 2 层</p>
+          <p class="setting-desc" data-i18n="dualLayerDesc">推荐 **2 层**（一键推荐值）。1 = 单层（关闭）；2 = 1r 主 base 加 **0.5r 中频探针**（低频走完整色调映射、细节在末端压缩后叠加）；3 = 在 2 层基础上再叠一层 **1 源像素**的细部探针（**4 层 = 这一层加倍**）。3/4 层的探针半径**不随「局部半径」缩放**，所以任意半径下都能吃到 3–6px 的细纹理；1.3.21 之前是 0.25r，探针随半径被推远，大半径下 3/4 层对细纹理完全失效（只在中频起作用）。所有层都用**全分辨率**双边环、范围权重 0.05 的窄带探针：只放行低对比纹理、把边缘邻居挡在外面，所以强边和低对比边都不留暗带或重影；也不替换色调映射的 base，加层是「更锐」而不是「换尺度重算」。2/3/4 层共用同一个 1r base，整体亮度不变。代价：2 层多 9 次采样（去色带开启时复用其环，净增 0）；3/4 层各多 18 次（净增 9）。仅 BT.2446a + LUT 路径生效，HDR 源接管（PQ / HLG）时整段跳过；旧分区模式固定 2 层</p>
         </div>
         <div class="setting-item" id="dual-radius-item">
           <div class="setting-header">
-            <label for="dual-radius">局部半径</label>
+            <label for="dual-radius" data-i18n="dualRadiusLabel">局部半径</label>
             <span class="setting-value" id="dual-radius-value">12</span>
           </div>
           <input type="range" id="dual-radius" value="12" data-range="dualRadius">
-          <p class="setting-desc">推荐 <b>12</b>，单位是<b>源像素</b>而非显示像素。它决定 <b>2 层</b>放大哪一段尺度：<b><span id="dual-radius-band">主要增强 10–16px · 切到 3 层可再补 3–6px 细节</span></b>。这个核是<b>带通</b>而不是低通：比 0.8r 更细的纹理大多落在采样环的反相区，会被范围权重拒掉，所以继续调「细节增益」也进不来；比 1.3r 更粗的结构（约 1.7r 以上）基本不放大。3/4 层的细部探针固定 1 源像素、<b>不受这个半径影响</b></p>
+          <p class="setting-desc"><span data-i18n="dualRadiusDescA">推荐 **12**，单位是**源像素**而非显示像素。它决定 **2 层**放大哪一段尺度：</span><b><span id="dual-radius-band">主要增强 10–16px · 切到 3 层可再补 3–6px 细节</span></b><span data-i18n="dualRadiusDescB">。这个核是**带通**而不是低通：比 0.8r 更细的纹理大多落在采样环的反相区，会被范围权重拒掉，所以继续调「细节增益」也进不来；比 1.3r 更粗的结构（约 1.7r 以上）基本不放大。3/4 层的细部探针固定 1 源像素、**不受这个半径影响**</span></p>
         </div>
         <div class="setting-item" id="dual-detail-item">
           <div class="setting-header">
-            <label for="dual-detail">细节增益</label>
+            <label for="dual-detail" data-i18n="dualDetailLabel">细节增益</label>
             <span class="setting-value" id="dual-detail-value">1.10</span>
           </div>
           <input type="range" id="dual-detail" value="1.10" data-range="dualDetail">
-          <p class="setting-desc">推荐 <b>1.10</b>（2 层沿用 1.2 基线）。detail 层叠加倍数：1.0 = 与单层等价的局部对比，&gt;1 增强纹理与边缘；&lt;1 是柔化而不是中性。只在分层合成层数大于 1 时生效，HDR 源接管时不生效</p>
+          <p class="setting-desc" data-i18n="dualDetailDesc">推荐 **1.10**（2 层沿用 1.2 基线）。detail 层叠加倍数：1.0 = 与单层等价的局部对比，&gt;1 增强纹理与边缘；&lt;1 是柔化而不是中性。只在分层合成层数大于 1 时生效，HDR 源接管时不生效</p>
         </div>
 
         <div class="setting-item" id="deband-toggle-item">
@@ -337,27 +337,27 @@
             <span class="setting-value" id="deband-strength-value">0.012</span>
           </div>
           <input type="range" id="deband-strength" value="0.012" data-range="debandThreshold">
-          <p class="setting-desc">0.002–0.030。值越大越保守（只平滑更平坦的区域），越小去色带越强、也越容易糊掉细节。推荐 <b>0.012</b></p>
+          <p class="setting-desc" data-i18n="debandStrengthDesc">0.002–0.030。值越大越保守（只平滑更平坦的区域），越小去色带越强、也越容易糊掉细节。推荐 **0.012**</p>
         </div>
 
         <!-- ★ 新增：锐化（CAS） -->
         <div class="setting-item" id="sharpen-toggle-item">
           <div class="setting-header">
-            <label for="sharpen-toggle">锐化（CAS）</label>
+            <label for="sharpen-toggle" data-i18n="sharpenLabel">锐化（CAS）</label>
             <input type="checkbox" id="sharpen-toggle" style="width:auto;">
           </div>
-          <p class="setting-desc">推荐关闭（默认）；想要更锐可开。对比度自适应锐化，与「去色带」互斥，只能同时开启一个</p>
+          <p class="setting-desc" data-i18n="sharpenDesc">推荐关闭（默认）；想要更锐可开。对比度自适应锐化，与「去色带」互斥，只能同时开启一个</p>
           <p class="setting-desc setting-desc-strong" id="sharpen-hdr-hint" hidden></p>
           <p class="setting-desc" data-i18n="sharpenVideoOnly">仅视频：图片走独立渲染路径，不执行 CAS 锐化</p>
         </div>
 
         <div class="setting-item" id="sharpen-strength-item">
           <div class="setting-header">
-            <label for="sharpen-strength">锐化强度</label>
+            <label for="sharpen-strength" data-i18n="sharpenStrengthLabel">锐化强度</label>
             <span class="setting-value" id="sharpen-strength-value">0.50</span>
           </div>
           <input type="range" id="sharpen-strength" value="0.5" data-range="sharpenStrength">
-          <p class="setting-desc">0–1.00。推荐 <b>0.50</b>；与「去色带」互斥，建议只开一个</p>
+          <p class="setting-desc" data-i18n="sharpenStrengthDesc">0–1.00。推荐 **0.50**；与「去色带」互斥，建议只开一个</p>
         </div>
 
         <div class="subsection-title" data-i18n="performanceSection">性能</div>
@@ -367,7 +367,7 @@
             <label for="render-scale" data-i18n="renderScale">渲染缩放</label>
             <span class="setting-value" id="render-scale-value">100%</span>
           </div>
-          <p class="setting-desc">推荐 <b>100%</b>（原视频分辨率渲染）；降低可减少 GPU 负载</p>
+          <p class="setting-desc" data-i18n="renderScaleDesc">推荐 **100%**（原视频分辨率渲染）；降低可减少 GPU 负载</p>
           <input type="range" id="render-scale" value="1.0" data-range="renderScale">
         </div>
 
@@ -388,7 +388,7 @@
          aria-labelledby="recommended-modal-title" aria-describedby="recommended-dialog-desc">
       <div class="modal-header">
         <h2 class="modal-title" id="recommended-modal-title" data-i18n="recommendedDialogTitle">应用前确认显示参数</h2>
-        <button class="modal-close" id="recommended-close" type="button" aria-label="关闭">×</button>
+        <button class="modal-close" id="recommended-close" type="button">×</button>
       </div>
       <p class="modal-desc" id="recommended-dialog-desc" data-i18n="recommendedDialogDesc">这两个值浏览器读不到：请在 Windows 设置里看 SDR 内容亮度，在显示器规格书里看 HDR 峰值。它们只参与推荐值的收敛，不改动其他无关设置。</p>
       <p class="modal-note" id="recommended-capture-note"></p>

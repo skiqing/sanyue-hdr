@@ -818,5 +818,241 @@
    "recommendedSdrFallback": {
       "description": "Recommendation dialog: brightness field empty or invalid",
       "message": "Brightness missing or invalid; previewing with the current {pct}% — still required to apply"
+   },
+   "statusInactive": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "HDR inactive"
+   },
+   "advancedSaveHint": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Sliders save on release; for text inputs click Save settings"
+   },
+   "saveSettings": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Save settings"
+   },
+   "systemReference": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "System reference"
+   },
+   "hdrSourceSection": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "HDR source (AV1 / HEVC)"
+   },
+   "hdrSourceModeLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "HDR source handling"
+   },
+   "hdrSourceModeDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "**Skip** by default: the extension stays out of the way and lets Chrome / the OS play it natively. To take HDR over with a consistent look, choose **Auto** (detected per frame; PQ / HLG use the HDR path) — Apply recommended settings also selects this."
+   },
+   "hdrSourceOff": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Skip · play the HDR source as-is (recommended)"
+   },
+   "hdrSourceAuto": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Take over · detect from frame metadata"
+   },
+   "hdrSourcePq": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Take over · force PQ (HDR10)"
+   },
+   "hdrSourceHlg": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Take over · force HLG (broadcast / Bilibili)"
+   },
+   "hdrSourceSdr": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Take over · treat as SDR"
+   },
+   "hdrPeakLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "HDR source output peak"
+   },
+   "hdrPeakDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Enter your display's real peak (HDR400 / 600 / 1000 — use the matching tier); if you can't find it, keep **1000 nits**, the most common tier. HDR highlights are soft-limited to this level."
+   },
+   "cropTopLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Top crop"
+   },
+   "cropTopDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "**0** (auto-detect) is recommended. If a green / colored edge remains at the top, try 16 (1080 padding is 8 rows; some encoders pad 16); cropping stretches the image by 1.5%, invisible to the eye."
+   },
+   "sectionOutput": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Output"
+   },
+   "canvasModeLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Output canvas"
+   },
+   "canvasModeDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "**Auto** is recommended: when the display supports HDR it uses the 16float extended canvas so highlights can exceed SDR white; without HDR, or if configure fails, it falls back to 8bit. If colored bands / blocks appear (a few AMD drivers), switch back to 8bit."
+   },
+   "canvasAuto": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Auto (prefer 16float HDR canvas, default)"
+   },
+   "canvasSdr": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "8bit canvas (compatibility fallback)"
+   },
+   "canvasEncodingLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Canvas encoding (advanced)"
+   },
+   "canvasEncodingDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "**sRGB** is recommended (spec default): an HDR canvas should carry sRGB-encoded values. If the picture looks washed out, try linear once."
+   },
+   "encodingSrgb": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "sRGB (spec default)"
+   },
+   "encodingLinear": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Linear scRGB"
+   },
+   "highlightCeilingLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "SDR highlight ceiling"
+   },
+   "highlightCeilingDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "**1.20×** is recommended. It compresses highlights only and leaves midtones alone, and applies only to **SDR content + 16float canvas**. When an HDR source is taken over, the HDR source peak is used instead. Lower it when large light areas (walls, sheets, snow) go dead white; raise it to make signage brighter."
+   },
+   "outputGainLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Overall strength"
+   },
+   "outputGainDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "**1.05** is recommended (one-click value); **1.00** = untouched. The last step on every path, a single multiplier: >1 is brighter. It sits after the soft knee / highlight ceiling, so highlights rise with it — it can exceed SDR white on a 16float canvas and clips to pure white on 8bit. Brightness only; contrast and color relationships are unchanged."
+   },
+   "sectionBasic": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Basic parameters"
+   },
+   "exposureDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Overall exposure offset (EV), ±2.00. Recommended: BT.2446a **0.00**, power curve **+0.20**"
+   },
+   "saturationDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "OKLab chroma gain: 1.00 = unchanged, >1 more vivid. Recommended: BT.2446a **1.10**, power curve **1.20**"
+   },
+   "peakBrightnessDescText": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Luminance ceiling multiplier in custom power-curve mode. Recommended 10.00; read only by the power curve — BT.2446a uses target white / target midtone instead."
+   },
+   "targetWhiteLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Target white"
+   },
+   "targetWhiteDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "**1.40×** is recommended (16float canvas); the 8bit canvas caps at 1.25×, 16float at 2.0. The white point is a fixed value and is no longer raised behind your back."
+   },
+   "targetMidLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Target midtone"
+   },
+   "targetMidDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "**0.50** is recommended. The output luminance that mid grey (input 0.5) maps to. Higher looks airier, lower looks denser; independent of the white point. Range 0.30–0.70, matching the curve solver."
+   },
+   "brightnessThresholdDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Where highlight boost starts: pixels below it get almost no gain, so a lower value boosts a wider range. Recommended **75%**"
+   },
+   "maxBoostDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "How far highlights can be magnified. Recommended **1.40×**; 1.00 = no boost"
+   },
+   "shadowThresholdDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Shadow compression applies only below this luminance. Recommended **15%**"
+   },
+   "shadowCrushDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "0.00 = no compression; higher makes shadows darker and denser. Recommended **0.00**"
+   },
+   "dualLayerLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Layered compositing"
+   },
+   "dualLayerDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "**2 layers** is recommended (one-click value). 1 = single layer (off); 2 = the 1r main base plus a **0.5r mid-frequency probe** (low frequencies go through the full tone map, detail is compressed and added at the end); 3 = one more detail probe at **1 source pixel** on top of 2 layers (**4 layers = that layer doubled**). The 3/4-layer probe radius **does not scale with Local radius**, so 3–6px texture is reached at any radius; before 1.3.21 it was 0.25r, so the probe was pushed away at large radii and 3/4 layers did nothing for fine texture (only mid frequencies). Every layer uses a **full-resolution** bilateral ring with a narrow 0.05 range weight: only low-contrast texture passes and edge neighbours are held out, so strong and low-contrast edges keep no dark halos or ghosting; the tone-mapped base is never replaced, so adding layers means sharper rather than re-scaled. Layers 2/3/4 share the same 1r base, so overall brightness is unchanged. Cost: 2 layers +9 samples (0 net when deband is on, it reuses that ring); 3/4 layers +18 each (9 net). BT.2446a + LUT path only; skipped entirely when an HDR source is taken over. Legacy zone mode is fixed at 2 layers."
+   },
+   "dualRadiusLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Local radius"
+   },
+   "dualDetailLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Detail gain"
+   },
+   "dualDetailDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "**1.10** is recommended (2 layers keep the 1.2 baseline). Multiplier applied to the detail layer: 1.0 = local contrast equivalent to a single layer, >1 sharper texture and edges; <1 softens rather than staying neutral. Only active when layers > 1; not applied when an HDR source is taken over."
+   },
+   "debandStrengthDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "0.002–0.030. Higher is more conservative (only flatter areas), lower debands harder and blurs detail sooner. Recommended **0.012**"
+   },
+   "sharpenLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Sharpen (CAS)"
+   },
+   "sharpenDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Off by default; enable for a crisper look. Contrast-adaptive sharpening, mutually exclusive with deband — only one can be on."
+   },
+   "sharpenStrengthLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Sharpen strength"
+   },
+   "sharpenStrengthDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "0–1.00. Recommended **0.50**; exclusive with deband, keep just one on"
+   },
+   "renderScaleDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "**100%** is recommended (render at source resolution); lower it to cut GPU load"
+   },
+   "highlightCeilingUnit": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "× white"
+   },
+   "dualRadiusDescA": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "**12** is recommended, in **source pixels** rather than display pixels. It decides which scale **2 layers** amplifies: "
+   },
+   "dualRadiusDescB": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": ". This kernel is **band-pass**, not low-pass: texture finer than 0.8r mostly falls in the ring anti-phase region and is rejected by the range weight, so raising detail gain will not pull it back; structure coarser than 1.3r (roughly above 1.7r) is barely amplified. The 3/4-layer detail probe is fixed at 1 source pixel and **is not affected by this radius**"
+   },
+   "dualBandOff": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Layered compositing off · no detail band"
+   },
+   "dualBandLayers2": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Main boost {lo}–{hi}px · add a 3rd layer for another 3–6px"
+   },
+   "dualBandLayers3": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "Main boost {lo}–{hi}px; layers 3/4 add 3–6px (fixed, not scaled by radius)"
+   },
+   "targetWhiteClamped": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": " (clamped)"
    }
 }

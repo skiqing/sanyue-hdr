@@ -818,5 +818,241 @@
    "recommendedSdrFallback": {
       "description": "Recommendation dialog: brightness field empty or invalid",
       "message": "亮度未填或无效，按当前设置的 {pct}% 预览；应用前仍需填写"
+   },
+   "statusInactive": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "HDR 未激活"
+   },
+   "advancedSaveHint": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "滑块松手即保存；输入框改完点「保存设置」"
+   },
+   "saveSettings": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "保存设置"
+   },
+   "systemReference": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "系统参考"
+   },
+   "hdrSourceSection": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "HDR 源（AV1 / HEVC）"
+   },
+   "hdrSourceModeLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "HDR 源处理方式"
+   },
+   "hdrSourceModeDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "默认 **跳过**：扩展完全不介入，交给 Chrome / 系统原生播放。想让扩展统一接管 HDR 观感，选 **自动**（按帧信息识别，PQ / HLG 走 HDR 专线）——「应用推荐设置」也会切到这一项"
+   },
+   "hdrSourceOff": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "跳过 · HDR 源原样播放（推荐）"
+   },
+   "hdrSourceAuto": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "接管 · 按帧信息自动识别"
+   },
+   "hdrSourcePq": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "接管 · 强制 PQ（HDR10）"
+   },
+   "hdrSourceHlg": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "接管 · 强制 HLG（广播 / B站）"
+   },
+   "hdrSourceSdr": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "接管 · 按 SDR 处理"
+   },
+   "hdrPeakLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "HDR 源输出峰值"
+   },
+   "hdrPeakDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "推荐按显示器规格填实际峰值（HDR400 / 600 / 1000 就填对应档）；查不到就保持 **1000 nits**，这是最常见的档位。HDR 源的高光会软限幅到这个亮度"
+   },
+   "cropTopLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "顶部裁切"
+   },
+   "cropTopDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "推荐 **0**（自动检测）。若顶部仍有一条绿边/彩边，填 16 再试（1080 的补齐是 8 行，部分编码器补 16 行）；裁切会按比例拉伸 1.5%，肉眼不可见"
+   },
+   "sectionOutput": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "输出"
+   },
+   "canvasModeLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "输出画布"
+   },
+   "canvasModeDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "推荐 **自动**：显示器支持 HDR 时启用 16float 扩展画布，高光可以真正超过 SDR 白；不支持 HDR 或 configure 失败会自动回退 8bit。若出现彩色条带/方块伪影（个别 AMD 驱动），切回 8bit 即可"
+   },
+   "canvasAuto": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "自动（优先 16float HDR 画布，默认）"
+   },
+   "canvasSdr": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "8bit 画布（兼容兜底）"
+   },
+   "canvasEncodingLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "画布编码（高级）"
+   },
+   "canvasEncodingDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "推荐 **sRGB**（规范默认）：HDR 画布应写 sRGB 编码值。若画面发灰发白，可切到线性再试一次"
+   },
+   "encodingSrgb": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "sRGB（规范默认）"
+   },
+   "encodingLinear": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "线性 scRGB"
+   },
+   "highlightCeilingLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "SDR 高光上限"
+   },
+   "highlightCeilingDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "推荐 **1.20×**。只压高光、不动中间调，只作用于 **SDR 内容 + 16float 画布**。HDR 源接管时走的是「HDR 源输出峰值」，这里不参与。大面积浅色（白墙、床单、雪景）发死白时往下调；想让灯牌更亮就往上调"
+   },
+   "outputGainLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "整体强度"
+   },
+   "outputGainDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "推荐 **1.05**（一键推荐值）；**1.00** = 完全原样。所有路径的最后一步，整体乘一个系数：>1 更亮。它排在软膝/高光上限之后，所以会连同高光一起抬高——16float 画布下可超过 SDR 白，8bit 画布会直接裁成纯白。只改总亮度，不改对比与色彩关系"
+   },
+   "sectionBasic": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "基础参数"
+   },
+   "exposureDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "整体曝光偏移（EV），范围 ±2.00。推荐 BT.2446a **0.00**、幂函数 **+0.20**"
+   },
+   "saturationDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "OKLab 色度增益：1.00 = 不变，>1 更艳。推荐 BT.2446a **1.10**、幂函数 **1.20**"
+   },
+   "peakBrightnessDescText": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "自定义幂函数模式下的亮度上限倍数。推荐 10.00；只有幂函数模式读取，BT.2446a 改用「目标白点 / 目标中调」"
+   },
+   "targetWhiteLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "目标白点"
+   },
+   "targetWhiteDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "推荐 **1.40×**（16float 画布）；8bit 画布上限 1.25×，16float 最高 2.0。白点是确定值，不会再被内部参数偷偷抬上去"
+   },
+   "targetMidLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "目标中调"
+   },
+   "targetMidDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "推荐 **0.50**。中灰（输入 0.5）映射到的输出亮度。调高画面更通透，调低更厚重；与白点相互独立。范围 0.30–0.70，与曲线求解器一致"
+   },
+   "brightnessThresholdDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "高光增强的起始亮度：低于它的像素几乎不增益，越低增强范围越大。推荐 **75%**"
+   },
+   "maxBoostDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "高光最多放大到多少倍。推荐 **1.40×**；1.00 = 不增强"
+   },
+   "shadowThresholdDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "低于该亮度才做暗部压缩。推荐 **15%**"
+   },
+   "shadowCrushDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "0.00 = 不压；越大暗部越黑、越厚。推荐 **0.00**"
+   },
+   "dualLayerLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "分层合成"
+   },
+   "dualLayerDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "推荐 **2 层**（一键推荐值）。1 = 单层（关闭）；2 = 1r 主 base 加 **0.5r 中频探针**（低频走完整色调映射、细节在末端压缩后叠加）；3 = 在 2 层基础上再叠一层 **1 源像素**的细部探针（**4 层 = 这一层加倍**）。3/4 层的探针半径**不随「局部半径」缩放**，所以任意半径下都能吃到 3–6px 的细纹理；1.3.21 之前是 0.25r，探针随半径被推远，大半径下 3/4 层对细纹理完全失效（只在中频起作用）。所有层都用**全分辨率**双边环、范围权重 0.05 的窄带探针：只放行低对比纹理、把边缘邻居挡在外面，所以强边和低对比边都不留暗带或重影；也不替换色调映射的 base，加层是「更锐」而不是「换尺度重算」。2/3/4 层共用同一个 1r base，整体亮度不变。代价：2 层多 9 次采样（去色带开启时复用其环，净增 0）；3/4 层各多 18 次（净增 9）。仅 BT.2446a + LUT 路径生效，HDR 源接管（PQ / HLG）时整段跳过；旧分区模式固定 2 层"
+   },
+   "dualRadiusLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "局部半径"
+   },
+   "dualDetailLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "细节增益"
+   },
+   "dualDetailDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "推荐 **1.10**（2 层沿用 1.2 基线）。detail 层叠加倍数：1.0 = 与单层等价的局部对比，>1 增强纹理与边缘；<1 是柔化而不是中性。只在分层合成层数大于 1 时生效，HDR 源接管时不生效"
+   },
+   "debandStrengthDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "0.002–0.030。值越大越保守（只平滑更平坦的区域），越小去色带越强、也越容易糊掉细节。推荐 **0.012**"
+   },
+   "sharpenLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "锐化（CAS）"
+   },
+   "sharpenDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "推荐关闭（默认）；想要更锐可开。对比度自适应锐化，与「去色带」互斥，只能同时开启一个"
+   },
+   "sharpenStrengthLabel": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "锐化强度"
+   },
+   "sharpenStrengthDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "0–1.00。推荐 **0.50**；与「去色带」互斥，建议只开一个"
+   },
+   "renderScaleDesc": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "推荐 **100%**（原视频分辨率渲染）；降低可减少 GPU 负载"
+   },
+   "highlightCeilingUnit": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "×白"
+   },
+   "dualRadiusDescA": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "推荐 **12**，单位是**源像素**而非显示像素。它决定 **2 层**放大哪一段尺度："
+   },
+   "dualRadiusDescB": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "。这个核是**带通**而不是低通：比 0.8r 更细的纹理大多落在采样环的反相区，会被范围权重拒掉，所以继续调「细节增益」也进不来；比 1.3r 更粗的结构（约 1.7r 以上）基本不放大。3/4 层的细部探针固定 1 源像素、**不受这个半径影响**"
+   },
+   "dualBandOff": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "分层合成关闭 · 无细节通带"
+   },
+   "dualBandLayers2": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "主要增强 {lo}–{hi}px · 切到 3 层可再补 3–6px 细节"
+   },
+   "dualBandLayers3": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "主要增强 {lo}–{hi}px，3/4 层再补 3–6px 细节（不随半径变化）"
+   },
+   "targetWhiteClamped": {
+      "description": "Popup UI text (1.3.30 i18n)",
+      "message": "（已收敛）"
    }
 }

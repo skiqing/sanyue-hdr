@@ -194,11 +194,29 @@
     return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
   }
 
+  // 语言文件里用 ** 包住关键数值/结论（如 **1.20×**）来保留 HTML 里的强调。
+  // 不用 innerHTML：locale 是数据，不该被当 HTML 解析；这里只按分隔符切成
+  // 文本节点与 <b>，节点数由 ** 的对数决定。** 必须成对，奇数个会让尾段变粗体。
+  function setI18nContent(node, msg) {
+    node.textContent = '';
+    const parts = msg.split('**');
+    for (let i = 0; i < parts.length; i++) {
+      if (!parts[i]) continue;
+      if (i % 2 === 1) {
+        const b = document.createElement('b');
+        b.textContent = parts[i];
+        node.appendChild(b);
+      } else {
+        node.appendChild(document.createTextNode(parts[i]));
+      }
+    }
+  }
+
   function applyI18n() {
     document.querySelectorAll('[data-i18n]').forEach((e) => {
       const key = e.getAttribute('data-i18n');
       const msg = chrome.i18n.getMessage(key);
-      if (msg) e.textContent = msg;
+      if (msg) setI18nContent(e, msg);
     });
     if (el.recommendedClose) {
       el.recommendedClose.setAttribute('aria-label', t('recommendedCloseLabel', '关闭'));
@@ -814,14 +832,14 @@
   // （0.92–0.99），再调半径也放大不了更粗的结构。
   // 3/4 层探针是绝对 1 源像素，贡献固定在 3–6px，r=12 与 r=4 实测逐位相同。
   function bandHint(radius, layers) {
-    if (layers <= 1) return '分层合成关闭 · 无细节通带';
+    if (layers <= 1) return t('dualBandOff', '分层合成关闭 · 无细节通带');
     const r = Math.round(radius);
     const lo = Math.round(r * 0.8);
     const hi = Math.round(r * 1.3);
     if (layers >= 3) {
-      return `主要增强 ${lo}–${hi}px，3/4 层再补 3–6px 细节（不随半径变化）`;
+      return tf('dualBandLayers3', '主要增强 {lo}–{hi}px，3/4 层再补 3–6px 细节（不随半径变化）', { lo, hi });
     }
-    return `主要增强 ${lo}–${hi}px · 切到 3 层可再补 3–6px 细节`;
+    return tf('dualBandLayers2', '主要增强 {lo}–{hi}px · 切到 3 层可再补 3–6px 细节', { lo, hi });
   }
 
   function render() {
@@ -872,7 +890,7 @@
     el.targetWhite.value = shownWhite;
     el.targetWhite.max = String(whiteMax);
     el.targetWhiteValue.textContent =
-      shownWhite.toFixed(2) + (shownWhite < desiredWhite - 0.001 ? '（已收敛）' : '');
+      shownWhite.toFixed(2) + (shownWhite < desiredWhite - 0.001 ? t('targetWhiteClamped', '（已收敛）') : '');
     el.targetMid.value = desiredMid;
     el.targetMidValue.textContent = desiredMid.toFixed(2);
 

@@ -32,7 +32,13 @@ function loadPopupFn(src, name) {
     else if (src[i] === '}' && --depth === 0) { end = i + 1; break; }
   }
   if (end < 0) return null;
-  const ctx = { console };
+  const ctx = {
+    console,
+    // bandHint 走 t()/tf()，沙箱里没有 chrome.i18n；按「缺键回退中文」的真实行为补两个桩
+    t: (k, f) => (f == null ? '' : f),
+    tf: (k, f, vars) => String(f == null ? '' : f)
+      .replace(/\{(\w+)\}/g, (m, n) => (vars && vars[n] != null ? String(vars[n]) : m)),
+  };
   ctx.globalThis = ctx;
   vm.createContext(ctx);
   vm.runInContext(src.slice(at, end) + `\nthis.fn = ${name};`, ctx);
@@ -799,8 +805,8 @@ test('1.2.17：SDR 提示不再冒充高光上限，上限行给出花费/额度
 
   // 分组：高光上限属于「输出」，不再挂在「HDR 源」下
   const hdrStart = popupHtml.indexOf('HDR 源（AV1 / HEVC）');
-  const outStart = popupHtml.indexOf('<div class="subsection-title">输出</div>');
-  const baseStart = popupHtml.indexOf('<div class="subsection-title">基础参数</div>');
+  const outStart = popupHtml.search(/<div class="subsection-title"[^>]*>输出</);
+  const baseStart = popupHtml.search(/<div class="subsection-title"[^>]*>基础参数</);
   assert.ok(hdrStart > 0 && outStart > hdrStart && baseStart > outStart, '分组顺序应为 HDR 源 → 输出 → 基础参数');
   assert.ok(!/id="highlight-ceiling"/.test(popupHtml.slice(hdrStart, outStart)), 'HDR 源分组不应再包含高光上限');
   assert.ok(popupHtml.indexOf('id="highlight-ceiling-hint"') > outStart, '读数行应在输出分组内');
@@ -6071,4 +6077,50 @@ test('夹紧行为：未知字段名退回 fallback，不静默放行', () => {
   assert.equal(S.clampField('hdrPeakNits', '1000', 1000), 1000, '字符串不参与夹紧');
   assert.equal(S.clampField('hdrPeakNits', NaN, 1000), 1000);
   assert.equal(S.clampField('hdrPeakNits', Infinity, 1000), 1000);
+});
+
+// ===== 1.3.30：界面文案的 i18n 护栏 =====
+// 英文界面长期混着中文：新增的 HDR 源、输出、基础参数整段都没接 data-i18n，
+// 用户看到「HDR source handling」下面是中文说明。下面三条把「漏接」「漏翻」
+// 「强调标记写坏」都变成红灯，不再靠人眼扫 HTML。
+
+test('P3-10 行为：界面里没有未接 i18n 的中文文案', () => {
+  const html = read('src/popup/popup.html');
+  const offenders = [];
+  html.split('\n').forEach((line, i) => {
+    if (!/[\u4e00-\u9fff]/.test(line)) return;
+    if (line.includes('<!--') || line.includes('-->')) return;   // 注释不是文案
+    if (line.includes('data-i18n')) return;
+    if (/alt="卅月 HDR"/.test(line)) return;                      // 品牌名中英一致
+    offenders.push((i + 1) + ': ' + line.trim().slice(0, 80));
+  });
+  assert.deepEqual(offenders, [], '这些行含中文但没有 data-i18n');
+});
+
+test('P3-11 行为：data-i18n 的每个键在中英两侧都存在且非空', () => {
+  const html = read('src/popup/popup.html');
+  const keys = [...html.matchAll(/data-i18n="([^"]+)"/g)].map((m) => m[1]);
+  const zh = JSON.parse(read('_locales/zh_CN/messages.json'));
+  const en = JSON.parse(read('_locales/en/messages.json'));
+  const missing = [];
+  for (const k of new Set(keys)) {
+    if (!zh[k] || !zh[k].message) missing.push('zh_CN:' + k);
+    if (!en[k] || !en[k].message) missing.push('en:' + k);
+  }
+  assert.deepEqual(missing, []);
+  // 键数量掉下去通常意味着某次改动把整段属性删了
+  assert.ok(keys.length >= 100, 'data-i18n 只有 ' + keys.length + ' 处，明显偏少');
+});
+
+test('P3-12 行为：文案里的 ** 强调标记必须成对', () => {
+  // setI18nContent 按 ** 切分：奇数个会让尾段整段变粗体，且不报错
+  const bad = [];
+  for (const loc of ['zh_CN', 'en']) {
+    const msgs = JSON.parse(read('_locales/' + loc + '/messages.json'));
+    for (const [k, v] of Object.entries(msgs)) {
+      const n = (String(v.message).match(/\*\*/g) || []).length;
+      if (n % 2 === 1) bad.push(loc + ':' + k);
+    }
+  }
+  assert.deepEqual(bad, []);
 });
