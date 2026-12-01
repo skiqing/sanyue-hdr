@@ -132,12 +132,14 @@
     dualDetailItem: document.getElementById('dual-detail-item'),
 
     debandToggle: document.getElementById('deband-toggle'),
+    debandHdrHint: document.getElementById('deband-hdr-hint'),
     debandStrength: document.getElementById('deband-strength'),
     debandStrengthValue: document.getElementById('deband-strength-value'),
     debandStrengthItem: document.getElementById('deband-strength-item'),
     debandToggleItem: document.getElementById('deband-toggle-item'),
 
     sharpenToggle: document.getElementById('sharpen-toggle'),
+    sharpenHdrHint: document.getElementById('sharpen-hdr-hint'),
     sharpenStrength: document.getElementById('sharpen-strength'),
     sharpenStrengthValue: document.getElementById('sharpen-strength-value'),
     sharpenStrengthItem: document.getElementById('sharpen-strength-item'),
@@ -792,10 +794,13 @@
   }
 
   // ★ 层数滑块是唯一入口：1 层时半径/细节没有作用对象，置灰避免「拧了没反应」
+  //   1.3.29：HDR 源接管时同样没作用 —— 那条路径只做解码 + 去色带/CAS + 软肩，
+  //   不执行分层合成（见 shaders.js 的早退块）。不置灰的话，用户会一直拧一个死滑块。
   function updateDualState() {
-    const on = (settings.dualLayer?.layers || 1) > 1;
-    el.dualLayerCountItem?.classList.remove('disabled');
-    if (el.dualLayerCount) el.dualLayerCount.disabled = false;
+    const hdrSrc = settings.hdrSourceMode !== 'off';
+    const on = (settings.dualLayer?.layers || 1) > 1 && !hdrSrc;
+    el.dualLayerCountItem?.classList.toggle('disabled', hdrSrc);
+    if (el.dualLayerCount) el.dualLayerCount.disabled = hdrSrc;
     el.dualRadiusItem.classList.toggle('disabled', !on);
     el.dualDetailItem.classList.toggle('disabled', !on);
     el.dualRadius.disabled = !on;
@@ -887,7 +892,9 @@
       el.dualRadius.value = settings.dualLayer.radius;
       el.dualRadiusValue.textContent = String(Math.round(settings.dualLayer.radius));
       if (el.dualRadiusBand) {
-        el.dualRadiusBand.textContent = bandHint(settings.dualLayer.radius, settings.dualLayer.layers);
+        el.dualRadiusBand.textContent = settings.hdrSourceMode !== 'off'
+          ? t('hdrSrcDualHint', 'HDR 源接管时不执行分层合成（只做解码 + 去色带/锐化 + 软肩）')
+          : bandHint(settings.dualLayer.radius, settings.dualLayer.layers);
       }
       el.dualDetail.value = settings.dualLayer.detail;
       el.dualDetailValue.textContent = Number(settings.dualLayer.detail).toFixed(2);
@@ -900,6 +907,19 @@
     el.sharpenToggle.checked = settings.sharpen.enabled;
     el.sharpenStrength.value = settings.sharpen.strength;
     el.sharpenStrengthValue.textContent = settings.sharpen.strength.toFixed(2);
+
+    // 1.3.29：HDR 源路径的说明。1.3.28 及之前这两个开关在 HDR 源上完全不执行，
+    // 界面也不说 —— 用户会以为「开了没用是 bug」。现在生效了，但作用在解码前的
+    // 编码值上，与 SDR 路径的位置不同，需要写明。
+    const hdrSrcActive = settings.hdrSourceMode !== 'off';
+    const hdrQualityHint = hdrSrcActive
+      ? t('hdrSrcQualityHint', 'HDR 源接管时作用于解码前的编码值，阈值与 SDR 路径一致')
+      : '';
+    for (const hint of [el.debandHdrHint, el.sharpenHdrHint]) {
+      if (!hint) continue;
+      hint.textContent = hdrQualityHint;
+      hint.hidden = !hdrSrcActive;
+    }
 
     el.renderScale.value = settings.renderScale;
     el.renderScaleValue.textContent = Math.round(settings.renderScale * 100) + '%';
@@ -1597,6 +1617,21 @@
     // 自身的 manifest 版本摆出来：它和刚重载的版本不一致，就说明界面没换新。
     add('diagUiVersion', tr('diagUiVersion', '界面版本'),
       EXT_VERSION ? diagFill(tr('diagUiVersionValue', '{v}（popup 自身）'), { v: EXT_VERSION }) : '');
+
+    // ①-c 实际生效的渲染环节（1.3.29）
+    //   设置面板里有 5 个开关，但 HDR 源接管时分层的整段不执行 —— 只报「双层已开」
+    //   会误导用户去调一个没作用的滑块。这里按真实路径列出，越往后越难看出来。
+    //   cfg 兜底：buildDiagRows 在测试沙箱里被单独调用，闭包外的 settings 不存在。
+    const cfg = typeof settings === 'undefined' ? null : settings;
+    const hdrActive = ((cfg && cfg.hdrSourceMode) || 'auto') !== 'off';
+    const chain = [hdrActive ? '解码（PQ/HLG）' : '逆色调映射'];
+    if (cfg && cfg.deband?.enabled) chain.push('去色带');
+    if (cfg && cfg.sharpen?.enabled) chain.push('锐化');
+    if (!hdrActive && cfg && (cfg.dualLayer?.layers || 1) > 1) {
+      chain.push('分层合成 ' + cfg.dualLayer.layers + ' 层');
+    }
+    chain.push(hdrActive ? '峰值软肩' : '画布软膝');
+    add('diagChain', tr('diagChain', '生效环节'), chain.join(' → ') + (hdrActive ? '（分层合成未执行）' : ''));
 
     // ② 取帧路径（多视频页面标明是第几个，避免截图指向别的渲染器）
     let pathText = '';

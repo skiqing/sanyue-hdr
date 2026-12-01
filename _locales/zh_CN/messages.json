@@ -219,6 +219,18 @@
       "description": "Localized UI text (Stage 4 / P3-5)",
       "message": "请刷新页面后重试（扩展已更新，页面脚本仍是旧版）"
    },
+   "hdrSrcQualityHint": {
+      "description": "Localized UI text (Stage 4 / P3-5)",
+      "message": "HDR 源接管时作用于解码前的编码值，阈值与 SDR 路径一致"
+   },
+   "hdrSrcDualHint": {
+      "description": "Localized UI text (Stage 4 / P3-5)",
+      "message": "HDR 源接管时不执行分层合成（只做解码 + 去色带/锐化 + 软肩）"
+   },
+   "diagChain": {
+      "description": "Localized UI text (Stage 4 / P3-5)",
+      "message": "生效环节"
+   },
    "needs16floatCanvas": {
       "description": "Localized UI text (Stage 4 / P3-5)",
       "message": "（需 16float 画布）"

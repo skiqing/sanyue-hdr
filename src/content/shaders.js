@@ -42,8 +42,8 @@ const DETAIL = Object.freeze({
   baseMixSpreadHi: 0.30,
   softClip: 0.12,        // detail 的 tanh 软限幅
   layer2Gain: 0.25,      // 0.5r 中频探针权重；2/3/4 层共用，保证层数严格单调
-  layer3Gain: 0.55,      // 3 层探针权重
-  layer4ExtraGain: 0.35, // 4 层在同一频段再加的权重
+  layer3Gain: 0.35,      // 3 层探针权重（1.3.29：0.55 → 0.35，压缩源过冲）
+  layer4ExtraGain: 0.20, // 4 层在同一频段再加的权重（1.3.29：0.35 → 0.20）
 });
 const wgslNum = (x) => (Number.isInteger(x) ? x.toFixed(1) : String(x));
 
@@ -566,8 +566,11 @@ fn displayPeakShoulder(l: f32, peakRatio: f32) -> f32 {
   return pr + (l - pr) / (1.0 + (l - pr) / pr);
 }
 
-// HDR 源主路径：解码 → 归一化到 SDR 参考白 → 输出（不套逆色调映射，避免二次映射）
-fn decodeHDRSource(cIn: vec3<f32>) -> vec3<f32> {
+// HDR 源：解码 → 归一化到 SDR 参考白。
+// ★ 1.3.29：从 decodeHDRSource 拆出前半段，给去色带 / CAS 留出插入点。
+//   归一化后 1.0 = 参考白，与 SDR 源的 0..1 同域，空间算子的阈值可以直接复用；
+//   在 PQ 编码域里算方差会失真（暗部编码密集），所以必须放在解码之后。
+fn decodeHDRToLinear(cIn: vec3<f32>) -> vec3<f32> {
 var lin: vec3<f32>;
 if (uniforms.inputTransfer < 1.5) {
   // PQ：0..1 → 0..10000 nits
@@ -587,8 +590,13 @@ if (uniforms.inputBT2020 > 0.5) {
 }
 
 let refWhite = max(uniforms.refWhiteNits, 1.0);
-lin = max(lin, vec3<f32>(0.0)) * uniforms.exposureMultiplier / refWhite;
+return max(lin, vec3<f32>(0.0)) * uniforms.exposureMultiplier / refWhite;
+}
 
+// HDR 源：线性域 → 输出（不套逆色调映射，避免二次映射）
+fn mapHDROutput(linIn: vec3<f32>) -> vec3<f32> {
+var lin = linIn;
+let refWhite = max(uniforms.refWhiteNits, 1.0);
 let peakRatio = max(uniforms.displayPeakNits, refWhite) / refWhite;
 
 var outc: vec3<f32>;
@@ -853,9 +861,18 @@ let lumaMax = max(max(max(lumaN, lumaS), max(lumaE, lumaW_)),
                   max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
 
 // 软钳制
+// ★ 1.3.29：上界分三种情况。原来硬编码 2.0 —— 1.3.28 把 SDR 源 + HDR 画布的
+//   headroom 放到 4.55 后，高光会先在 CAS 这里被截到 2.0，等于白放一半。
+//   - SDR 源 + SDR 画布：2.0（那里不该出现 >1 的值，只是防极端）
+//   - SDR 源 + HDR 画布：2×peakRatio，与 displayPeakShoulder 的渐近线对齐，
+//     让软肩去收高光，CAS 不抢在它前面截断
+//   - HDR 源：输入是 0..1 的编码值，2.0 足够
 let range = max(lumaMax - lumaMin, 1e-5);
 let softMin = max(0.0, lumaMin - range * 0.25);
-let softMax = min(2.0, lumaMax + range * 0.25);
+let peakRatio = uniforms.displayPeakNits / max(uniforms.refWhiteNits, 1.0);
+let softMaxCap = select(max(2.0, 2.0 * peakRatio), 2.0,
+  uniforms.hdrSourceMode > 0.5 || uniforms.outputIsHDR < 0.5);
+let softMax = min(softMaxCap, lumaMax + range * 0.25);
 
 // 8 邻居加权平均
 let avg = (cN + cS + cE + cW) * 0.125 + (cNE + cNW + cSE + cSW) * 0.0625;
@@ -1078,9 +1095,25 @@ var ring12Samples = array<vec3<f32>, 8>(
   vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
 var hasRing12 = 0.0;
 
-// ★ HDR 源：走 PQ/HLG 解码专线，跳过逆色调映射与 deband/CAS
+// ★ HDR 源：走 PQ/HLG 解码专线，不套逆色调映射（避免二次映射）。
+//   1.3.29：deband / CAS 在这条路径上也生效 —— 两者只做空间滤波，与传输函数无关，
+//   但必须放在解码后的线性域（1.0 = 参考白，与 SDR 源同域）里跑：
+//   在 PQ 编码域算方差会失真（暗部编码密集），阈值语义也对不上。
 if (uniforms.hdrSourceMode > 0.5) {
-  var hdrOut = decodeHDRSource(color);
+  // ★ 1.3.29：deband / CAS 在**解码之前**、对编码值做。
+  //   原因：applyDeband / applyCAS 内部的邻域采样直接读 videoTexture（原始编码值），
+  //   只把 centerColor 换成解码后的线性值会造成「中心一个域、邻域另一个域」——
+  //   实测暗部渐变两端被提亮 7.8 倍，比不做还糟。
+  //   PQ / HLG 都是感知编码（0..1 均匀分布），与 SDR 源的 sRGB 编码域同构，
+  //   阈值 0.012 在两者里都约等于 3 个 8bit 码值，语义可以直接复用。
+  var hdrIn = color;
+  if (uniforms.debandEnabled > 0.5) {
+    hdrIn = applyDeband(uv, hdrIn, uniforms.debandThreshold).color;
+  }
+  if (uniforms.sharpenEnabled > 0.5) {
+    hdrIn = applyCAS(uv, hdrIn, uniforms.sharpenStrength);
+  }
+  var hdrOut = mapHDROutput(decodeHDRToLinear(hdrIn));
   if (uniforms.outputLinear > 0.5) { hdrOut = srgbDecodeVec(hdrOut); }
   return vec4<f32>(hdrOut * uniforms.outputGain, 1.0);
 }
@@ -1139,6 +1172,14 @@ if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   // 实测 3/4 层平坦区 RMS 0.00470/0.00557，比输入噪声 0.0045 还高。
   // 取 debandOnlyColor 既保留「不重复叠 CAS 锐化」的语义，又不绕过 deband。
   // deband 关闭时 debandOnlyColor === rawColor，数值逐位不变。
+  // ★ 1.3.29：但「中心取去色带结果、探针邻域仍采样原始纹理」在硬边处是错配 ——
+  //   deband 对阶跃的改动越大，差分越大。实测把 3 层整体换回 rawColor：
+  //   noise-ring 梯度 3.34× → 2.12×（r=12）、3.81× → 2.16×（r=4），
+  //   而 noise-block 反而 1.61× → 2.32×（块边界被 deband 抹过的台阶又捡回来）。
+  // 1.3.29：试过让 3/4 层改取 CAS 之后的 color（即 2 层的源）：noise-ring 梯度
+  //   3.34× → 2.12×，但 noise-block 1.48× → 2.18× —— 一边改善一边越线；
+  //   试过按极差/改动量逐像素择源：同一画面相邻像素口径不同，detail 是空间算子
+  //   必然跨源，平坦区 RMS 反而 1.60× → 6.83×。结论：保持单一来源。
   let detailSrc = select(color, debandOnlyColor, uniforms.dualLayerCount > 2.5);
   origLuma = luminance(detailSrc * uniforms.exposureMultiplier);
   // 1.3.5：金字塔纹理是**画布空间**的（L1 = canvas/2，第一级 pass 已经把

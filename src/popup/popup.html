@@ -327,6 +327,7 @@
             <input type="checkbox" id="deband-toggle" style="width:auto;">
           </div>
           <p class="setting-desc" data-i18n="debandEnabledDesc">推荐开启。自适应抹平渐变区域的大范围色带，保护纹理细节</p>
+          <p class="setting-desc setting-desc-strong" id="deband-hdr-hint" hidden></p>
           <p class="setting-desc" data-i18n="debandVideoOnly">仅视频：图片走独立渲染路径，不执行去色带</p>
         </div>
 
@@ -346,6 +347,7 @@
             <input type="checkbox" id="sharpen-toggle" style="width:auto;">
           </div>
           <p class="setting-desc">推荐关闭（默认）；想要更锐可开。对比度自适应锐化，与「去色带」互斥，只能同时开启一个</p>
+          <p class="setting-desc setting-desc-strong" id="sharpen-hdr-hint" hidden></p>
           <p class="setting-desc" data-i18n="sharpenVideoOnly">仅视频：图片走独立渲染路径，不执行 CAS 锐化</p>
         </div>
 

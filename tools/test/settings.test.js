@@ -5241,7 +5241,12 @@ test('回归 1.3.14 / P0：detail 常数单一口径，UI 通带提示与实测�
   const expected = {
     mainSigma: '0.10', probeSigma: '0.05', baseScale: '1.0', probeRadiusPx: '1.0',
     layer2ProbeScale: '0.5', layer2Gain: '0.25',
-    softClip: '0.12', layer3Gain: '0.55', layer4ExtraGain: '0.35',
+    softClip: '0.12',
+    // 1.3.29：0.55/0.35 → 0.35/0.20。压缩源实测 3/4 层过冲（noise-ring 梯度
+    //   ×3.34/×3.97），降增益是唯一有效的杠杆：平坦区 ×2.04→×1.60、
+    //   块边界 ×1.85→×1.64。改这两个数会推翻全部实测判据，
+    //   必须重跑 npm run noise 与 npm run band 后再动期望值。
+    layer3Gain: '0.35', layer4ExtraGain: '0.20',
     // 1.3.24：base 的中心保底权重与极差门控
     baseCenterMix: '0.5', baseMixSpreadLo: '0.20', baseMixSpreadHi: '0.30',
   };

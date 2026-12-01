@@ -51,6 +51,10 @@ const SCENES = [
   { id: 'mid-8px', w: 48, h: 48, src: 'function (x) { return g(150 + 25 * Math.sin(2 * Math.PI * x / 8)); }' },
   { id: 'hud-edge', w: 48, h: 48, src: 'function (x, y, W) { return g(x < W / 2 ? 40 : 220); }' },
   { id: 'sat-bands', w: 48, h: 48, src: 'function (x, y, W) { var C = [[255, 0, 0], [255, 128, 0], [255, 255, 0], [0, 255, 0], [0, 128, 255], [255, 0, 255]]; return C[Math.min(5, Math.floor(x / (W / 6)))]; }' },
+  // 1.3.29：暗部大范围渐变（20 码值跨 96px）。8bit 量化在这里必然产生台阶，
+  //   是 deband 唯一能测出来的形态 —— 前六个场景的色阶/色带都太平或太陡，
+  //   detailMask 不是恒 1 就是恒 0，deband 开着等于没测（实测 5/6 逐位相同）。
+  { id: 'band-20', w: 96, h: 48, src: 'function (x, y, W) { return g(20 * x / (W - 1)); }' },
 ];
 
 const BASE = {
@@ -75,8 +79,14 @@ const BASE = {
 const PROFILES = [
   { id: 'sdr-2l', u: {} },
   { id: 'sdr-4l', u: { dualLayerCount: 4 } },
+
   { id: 'hdrsrc-sdr', u: { hdrSourceMode: 1, inputTransfer: 1, dualLayerEnabled: 0, debandEnabled: 0, sharpenEnabled: 0 } },
   { id: 'hdrsrc-hdr', u: { hdrSourceMode: 1, inputTransfer: 1, outputIsHDR: 1, dualLayerEnabled: 0, debandEnabled: 0, sharpenEnabled: 0 } },
+  // 1.3.29：HDR 源开始执行 deband / CAS，这两档专门测「是否真的生效」。
+  //   原 4 档把两个开关显式关掉，等于 P1 之前 HDR 路径没有验证网。
+  { id: 'hdrsrc-sdr-db', u: { hdrSourceMode: 1, inputTransfer: 1, dualLayerEnabled: 0, debandEnabled: 1, sharpenEnabled: 0 } },
+
+  { id: 'hdrsrc-hdr-cas', u: { hdrSourceMode: 1, inputTransfer: 1, outputIsHDR: 1, dualLayerEnabled: 0, debandEnabled: 0, sharpenEnabled: 1 } },
 ];
 
 // ---------------- 页面 ----------------
@@ -689,8 +699,25 @@ async function runNoise(shaderSpec, args, pkg) {
   const spec = Object.assign({}, shaderSpec, { scenes: NOISE_SCENES, profiles, base: BASE, noise: { mode: 'region' } });
   const res = await renderPage(spec);
 
+  // ★ D1 诊断：3/4 层的 detailSrc 口径。
+  //   `detailSrc` 取 debandOnlyColor（去色带之后），但 cascadeExtraDetail 的探针
+  //   邻域仍采样**原始纹理** —— 中心干净、邻域脏，硬边处 deband 改动越大，差分越大。
+  //   把 detailSrc 换回 rawColor 再跑一轮，与 3 层现状对比：
+  //   若梯度明显下降，说明过冲来自「两侧口径不一致」，不是 detail 增益本身。
+  const SRC_EXPR = 'select(color, debandOnlyColor, uniforms.dualLayerCount > 2.5)';
+  let rawRes = null;
+  if (shaderSpec.shader.includes(SRC_EXPR)) {
+    rawRes = await renderPage(Object.assign({}, shaderSpec, {
+      shader: shaderSpec.shader.replace(SRC_EXPR, 'color'),
+      scenes: NOISE_SCENES,
+      profiles: radii.map((r) => ({ id: 'r' + r + '-l3raw', u: { dualLayerRadius: r, dualLayerCount: 3 } })),
+      base: BASE,
+      noise: { mode: 'region' },
+    }));
+  }
+
   const M = {};   // M[档位][场景] = { rms, maxGrad }
-  for (const f of res.files) {
+  for (const f of res.files.concat(rawRes ? rawRes.files : [])) {
     const m = f.name.match(/^(.*)__(noise-\w+)$/);
     (M[m[1]] = M[m[1]] || {})[m[2]] = { rms: f.rms, maxGrad: f.maxGrad };
   }
@@ -698,7 +725,10 @@ async function runNoise(shaderSpec, args, pkg) {
   console.log('压缩退化：detail 把噪声放大了多少  版本 ' + pkg.version);
   console.log('场景 96×96，中心区 x/y∈[16,80)；比值以「双层开 + detail 增益 0」为 1.00。');
   console.log('RMS↑ = 颗粒变粗，maxGrad↑ = 块边界/振铃被强化。');
+  console.log('「3层raw」= detailSrc 回退到 rawColor 的对照档：用来判断 3/4 层过冲是否来自');
+  console.log('  中心（去色带后）与探针邻域（原始纹理）的口径不一致。');
   const warn = [];
+  const rawVsCur = [];
   for (const r of radii) {
     console.log('');
     console.log('--- r=' + r + ' ---');
@@ -720,11 +750,28 @@ async function runNoise(shaderSpec, args, pkg) {
       row('l2', '2 层');
       row('l3', '3 层');
       row('l4', '4 层');
+      const rawKey = 'r' + r + '-l3raw';
+      if (M[rawKey] && M[rawKey][sc.id]) {
+        const v = M[rawKey][sc.id];
+        const cur = M['r' + r + '-l3'][sc.id];
+        const rr = base.rms > 1e-9 ? v.rms / base.rms : null;
+        const rg = base.maxGrad > 1e-9 ? v.maxGrad / base.maxGrad : null;
+        console.log(''.padEnd(16) + '3层raw'.padEnd(8) + v.rms.toFixed(5).padEnd(11) +
+          (rr == null ? '-' : rr.toFixed(2)).padEnd(9) + v.maxGrad.toFixed(5).padEnd(11) +
+          (rg == null ? '-' : rg.toFixed(2)));
+        if (cur && cur.maxGrad > 1e-9) {
+          rawVsCur.push(sc.id + ' r=' + r + ' 梯度 ' + (v.maxGrad / cur.maxGrad).toFixed(2) + '×');
+        }
+      }
       console.log('  ' + sc.id.padEnd(14) + '(d0 基准: RMS ' + base.rms.toFixed(5) + '  梯度 ' + base.maxGrad.toFixed(5) +
         '  off RMS ' + off.rms.toFixed(5) + ')');
     }
   }
   console.log('');
+  if (rawVsCur.length) {
+    console.log('D1 口径对照（3层raw ÷ 3层现状，梯度）：' + rawVsCur.join('、'));
+    console.log('  <0.85 说明过冲主要来自「中心干净 / 邻域脏」的口径不一致；≈1.00 说明在 detail 增益本身。');
+  }
   if (warn.length) {
     console.log('⚠ 放大超过 2 倍：' + warn.join('、'));
     console.log('  这些档位在压缩源上会把噪声/块边界一起放大，用户会看到「颗粒跳动」或「块状网格」。');

@@ -219,6 +219,18 @@
       "description": "Localized UI text (Stage 4 / P3-5)",
       "message": "Refresh the page (the extension was updated but this page still runs the old script)"
    },
+   "hdrSrcQualityHint": {
+      "description": "Localized UI text (Stage 4 / P3-5)",
+      "message": "On an HDR source this runs on the coded values before decoding; thresholds match the SDR path"
+   },
+   "hdrSrcDualHint": {
+      "description": "Localized UI text (Stage 4 / P3-5)",
+      "message": "Layered compositing is not applied when an HDR source is taken over (decode + deband/CAS + peak shoulder only)"
+   },
+   "diagChain": {
+      "description": "Localized UI text (Stage 4 / P3-5)",
+      "message": "Active stages"
+   },
    "needs16floatCanvas": {
       "description": "Localized UI text (Stage 4 / P3-5)",
       "message": " (needs 16float canvas)"
