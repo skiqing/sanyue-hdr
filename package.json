@@ -1,6 +1,6 @@
 {
   "name": "hdr-vision",
-  "version": "1.3.27",
+  "version": "1.3.28",
   "private": true,
   "description": "HDR Vision Chrome extension - dev tooling only (node_modules is not part of the extension bundle)",
   "scripts": {
