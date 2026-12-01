@@ -1,6 +1,6 @@
 {
   "name": "hdr-vision",
-  "version": "1.3.26",
+  "version": "1.3.27",
   "private": true,
   "description": "HDR Vision Chrome extension - dev tooling only (node_modules is not part of the extension bundle)",
   "scripts": {
@@ -11,6 +11,8 @@
     "band": "node tools/baseline.js --band --radius 12,4",
     "noise": "node tools/baseline.js --noise --radius 12,4",
     "verify": "node tools/verify-baseline.js",
+    "perf": "node tools/perf.js",
+    "perf:samples": "node tools/perf.js --samples",
     "check": "npm run lint && npm test && node tools/check-wgsl.js && node tools/check-shader-parity.js && node tools/check-dual-output.js && node tools/probe-knobs.js && node tools/baseline.js --check"
   },
   "devDependencies": {

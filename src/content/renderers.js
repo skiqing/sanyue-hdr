@@ -842,18 +842,21 @@ class VideoRenderer {
       const t = this._getTargetSize();
       if (t.width > 0 && t.height > 0) { srcW = t.width; srcH = t.height; }
     }
-    return {
-      outputIsHDR: this.canvasFormat === 'rgba16float',
-      outputLinear: this.canvasFormat === 'rgba16float' &&
-        this.settings?.canvasEncoding === 'linear',
-      hdrMode: this.hdrMode,
-      inputBT2020: this.probe?.bt2020 === true,
-      sourceTexelWidth: srcW > 0 ? 1 / srcW : 0,
-      sourceTexelHeight: srcH > 0 ? 1 / srcH : 0,
-      // 指纹不变时 update 是空操作；上传失败时自动退回 legacy 曲线
-      lutReady: this.shared?.toneLut
-        ? this.shared.toneLut.update(this.settings.bt2446a) : false,
-    };
+    // 1.3.27：每帧一次，返回的对象只被 computeUniformData 立刻读一遍就丢，
+    //   没有调用方跨帧持有它（_getTargetSize 的返回值不同，那个仍每次新建）。
+    //   复用实例字段，省掉每帧一次 8 属性对象分配。
+    const x = this._uniformExtraOut || (this._uniformExtraOut = {});
+    x.outputIsHDR = this.canvasFormat === 'rgba16float';
+    x.outputLinear = this.canvasFormat === 'rgba16float' &&
+      this.settings?.canvasEncoding === 'linear';
+    x.hdrMode = this.hdrMode;
+    x.inputBT2020 = this.probe?.bt2020 === true;
+    x.sourceTexelWidth = srcW > 0 ? 1 / srcW : 0;
+    x.sourceTexelHeight = srcH > 0 ? 1 / srcH : 0;
+    // 指纹不变时 update 是空操作；上传失败时自动退回 legacy 曲线
+    x.lutReady = this.shared?.toneLut
+      ? this.shared.toneLut.update(this.settings.bt2446a) : false;
+    return x;
   }
 
   _updateUniformBuffer(force = false) {
@@ -2048,16 +2051,22 @@ class VideoRenderer {
 
       const commandEncoder = this.device.createCommandEncoder();
       const textureView = this.context.getCurrentTexture().createView();
-      const renderPass = commandEncoder.beginRenderPass({
-        colorAttachments: [
-          {
-            view: textureView,
+      // 1.3.27：渲染描述符每帧复用，只换 view。beginRenderPass 读完立即取值，
+      //   规范不保留引用（与 createBindGroup 同理），因此共享同一个对象是安全的。
+      //   省掉每帧 3 个临时对象（colorAttachments 数组 + 附件 + clearValue）。
+      let passDesc = this._passDesc;
+      if (!passDesc) {
+        passDesc = this._passDesc = {
+          colorAttachments: [{
+            view: null,
             loadOp: 'clear',
             storeOp: 'store',
             clearValue: { r: 0, g: 0, b: 0, a: 1 },
-          },
-        ],
-      });
+          }],
+        };
+      }
+      passDesc.colorAttachments[0].view = textureView;
+      const renderPass = commandEncoder.beginRenderPass(passDesc);
       renderPass.setPipeline(this.pipeline);
       renderPass.setBindGroup(0, bindGroup);
       renderPass.draw(3);

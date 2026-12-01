@@ -638,14 +638,24 @@ const FUSED_BASE_ENABLED = true;
 //   分档阈值是均匀量，不会造成 warp 内分支发散。
 //   注意：offset 用 stepX/4、stepX/3 —— 一个画布像素在 UV 上正好跨 stepX，
 //   与倍率无关，所以这里不需要再乘倍率。
-fn sampleVideoBase(uv: vec2<f32>) -> vec3<f32> {
+// 1.3.27 / O5：把一个画布像素跨过多少源像素的倍率单独暴露出来。
+// 调用方要用它判断「中心采样是否就是一次普通的点采样」—— ratio<1.5 时
+// sampleVideoBase(uv, ratio) 与单点 textureSampleBaseClampToEdge 是同一句，
+// 探针中心可以直接复用 rawColor，省掉每像素一次纹理读取。
+fn sampleScaleRatio() -> f32 {
 let canvasW = max(uniforms.canvasWidth, 1.0);
 let canvasH = max(uniforms.canvasHeight, 1.0);
 let stepX = uniforms.uvScaleX / canvasW;
 let stepY = uniforms.uvScaleY / canvasH;
-// 一个画布像素跨过多少个源像素（≥1 才需要多点）
-let ratio = max(stepX / max(uniforms.sourceTexelWidth, 1e-9),
-                stepY / max(uniforms.sourceTexelHeight, 1e-9));
+return max(stepX / max(uniforms.sourceTexelWidth, 1e-9),
+           stepY / max(uniforms.sourceTexelHeight, 1e-9));
+}
+
+fn sampleVideoBase(uv: vec2<f32>, ratio: f32) -> vec3<f32> {
+let canvasW = max(uniforms.canvasWidth, 1.0);
+let canvasH = max(uniforms.canvasHeight, 1.0);
+let stepX = uniforms.uvScaleX / canvasW;
+let stepY = uniforms.uvScaleY / canvasH;
 if (ratio < 1.5) {
   return textureSampleBaseClampToEdge(videoTexture, videoSampler, uv).rgb;
 }
@@ -1056,7 +1066,9 @@ let uv = vec2<f32>(
 );
 // ★ P0-2：保留未增强的中心像素，融合路径算 base 时要用它（与原 9-tap 的中心一致）
 // ★ 1.2.51：中心像素改走缩采样（画布小于源时按比例 2×2 / 3×3）
-let rawColor = sampleVideoBase(uv);
+// 1.3.27 / O5：倍率同时留给下面的 detail 探针复用中心像素用
+let sampleRatio = sampleScaleRatio();
+let rawColor = sampleVideoBase(uv, sampleRatio);
 var color = rawColor;
 // 1.3.25：3/4 层 detail 的源。取 deband 之后、CAS 之前的图像 ——
 // 沿用 rawColor 会让高频差分把 deband 压掉的噪声原样搬回来（见 detailSrc）。
@@ -1139,8 +1151,14 @@ if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   // 且 l > cap 时仍会改像素，必须保留。用 != 0.0 而非 > 0.0，保住负增益语义。
   // 1.3.26 / O2：中心只采一次供两个探针共享；层数 ≤1.5 时原本就没有探针，
   // 这里也不采样，保持采样次数不变。
+  // 1.3.27 / O5：ratio<1.5 时 sampleVideoBase 返回的就是单点采样，
+  //   probeCenter 与 rawColor 是同一个表达式的结果，直接复用即可（逐位相同）。
+  //   ratio≥1.5 时 rawColor 是多点平均，不能顶替探针中心 —— 仍单独采一次。
   if (uniforms.dualLayerDetail != 0.0 && uniforms.dualLayerCount > 1.5) {
-    let probeCenter = textureSampleBaseClampToEdge(videoTexture, videoSampler, uv).rgb;
+    var probeCenter = rawColor;
+    if (sampleRatio >= 1.5) {
+      probeCenter = textureSampleBaseClampToEdge(videoTexture, videoSampler, uv).rgb;
+    }
     cascadeDetail = cascadeExtraDetail(uv, origLuma, uniforms.dualLayerCount, probeCenter);
   }
 }

@@ -305,6 +305,11 @@ class SharedVideoResources {
     try { this.toneLut?.destroy(); } catch {}
     try { this._probeTexture?.destroy(); } catch {}
     try { this._probeReadback?.destroy(); } catch {}
+    // 1.3.27：pyramidDummy 是这个类自己建的纹理，之前漏了释放。
+    //   只有 1×1，字节数可忽略，但 device 重建时每轮都会留下一个孤儿 GPU 对象；
+    //   destroy 的契约是「释放自己创建的全部 GPU 资源」，缺一个就是缺一个。
+    try { this.pyramidDummy?.destroy(); } catch {}
+    this.pyramidDummy = null;
     this._probeTexture = null;
     this._probeReadback = null;
     this._probePipelineExt = null;

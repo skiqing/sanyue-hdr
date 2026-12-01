@@ -3901,8 +3901,10 @@ test('1.2.51 行为：源 texel 进 uniform；缺省退回画布 texel（图片�
 
 test('1.2.51 契约：缩小倍率分档采样，滤镜半径改用源 texel', () => {
   const shaders = read('src/content/shaders.js');
-  assert.match(shaders, /fn sampleVideoBase\(uv: vec2<f32>\) -> vec3<f32>/);
-  assert.match(shaders, /let rawColor = sampleVideoBase\(uv\);/,
+  // 1.3.27 / O5：倍率由 sampleScaleRatio 单独算出后传入，探针中心才能复用它判断分档
+  assert.match(shaders, /fn sampleScaleRatio\(\) -> f32/);
+  assert.match(shaders, /fn sampleVideoBase\(uv: vec2<f32>, ratio: f32\) -> vec3<f32>/);
+  assert.match(shaders, /let rawColor = sampleVideoBase\(uv, sampleRatio\);/,
     '基础采样必须走缩采样，否则缩小后细纹理闪烁');
 
   const fn = shaders.slice(shaders.indexOf('fn sampleVideoBase'), shaders.indexOf('fn sampleRingWithStats'));
@@ -5651,4 +5653,70 @@ test('1.3.24 行为：base 保底权重按环样本极差门控，硬边不混�
   assert.ok(mixW(50 / 255) > alpha * 0.95, '低对比纹理要吃到全量保底，否则塌陷修不回来');
   // 平坦区极差 0
   assert.equal(mixW(0), alpha);
+});
+
+test('1.3.27 / O5：1:1 时探针中心复用 rawColor，多点缩采样时仍单独采', () => {
+  const shaders = read('src/content/shaders.js');
+
+  // rawColor 必须是 let：const/let 保证它不会被 deband 或后续步骤改写，
+  // 「复用」才等价于「在同一个 uv 上重新采样一次」
+  assert.match(shaders, /let rawColor = sampleVideoBase\(uv, sampleRatio\);/);
+  assert.doesNotMatch(shaders, /var rawColor = sampleVideoBase/);
+
+  // 倍率必须先算出来
+  const atRatio = shaders.indexOf('let sampleRatio = sampleScaleRatio();');
+  const atColor = shaders.indexOf('let rawColor = sampleVideoBase(uv, sampleRatio);');
+  assert.ok(atRatio > 0 && atColor > atRatio, 'sampleRatio 必须在 rawColor 之前求值');
+
+  // 复用的前提：ratio<1.5 分支与探针中心是同一次点采样
+  const baseFn = shaders.slice(shaders.indexOf('fn sampleVideoBase'),
+    shaders.indexOf('fn sampleRingWithStats'));
+  const branch = baseFn.slice(baseFn.indexOf('ratio < 1.5'), baseFn.indexOf('ratio < 2.5'));
+  assert.match(branch, /return textureSampleBaseClampToEdge\(videoTexture, videoSampler, uv\)\.rgb;/,
+    'ratio<1.5 分支必须是一次点采样，否则复用 rawColor 会改变探针中心');
+  assert.equal((branch.match(/textureSampleBaseClampToEdge/g) || []).length, 1,
+    '1:1 分支只能有 1 次采样');
+
+  // 多点缩采样时 rawColor 是平均值，不能顶替点采样
+  const probe = shaders.slice(shaders.indexOf('if (uniforms.dualLayerDetail != 0.0'),
+    shaders.indexOf('color = applyColorPipeline(color, dualBase);'));
+  assert.match(probe, /var probeCenter = rawColor;/);
+  assert.match(probe,
+    /if \(sampleRatio >= 1\.5\) \{\s*probeCenter = textureSampleBaseClampToEdge\(videoTexture, videoSampler, uv\)\.rgb;/,
+    'ratio≥1.5 必须单独采一次点采样兜底');
+});
+
+test('1.3.27：每帧临时对象复用，且 destroy 释放自建的全部 GPU 资源', () => {
+  const renderers = read('src/content/renderers.js');
+
+  // 渲染描述符必须复用：内联字面量会让每帧多建 3 个对象，
+  // 而 beginRenderPass 不保留引用，共享同一个是安全的
+  // （图片渲染器只画一次，不在这条约束内 —— 所以只检查视频的 _renderFrame）
+  const frameFn = renderers.slice(renderers.indexOf('  _renderFrame() {'),
+    renderers.indexOf('  stopRendering() {'));
+  assert.match(frameFn, /passDesc\.colorAttachments\[0\]\.view = textureView;/);
+  assert.match(frameFn, /const renderPass = commandEncoder\.beginRenderPass\(passDesc\);/);
+  assert.doesNotMatch(frameFn,
+    /beginRenderPass\(\{\s*colorAttachments:[\s\S]{0,80}?view: textureView/,
+    '每帧新建描述符字面量 —— 回归了');
+
+  // _uniformExtra 的返回值没有跨帧持有者，可以复用；_getTargetSize 有，必须每次新建
+  const extraFn = renderers.slice(renderers.indexOf('  _uniformExtra() {'),
+    renderers.indexOf('  _updateUniformBuffer(force = false) {'));
+  assert.match(extraFn, /const x = this\._uniformExtraOut \|\| \(this\._uniformExtraOut = \{\}\);/);
+  assert.match(extraFn, /x\.sourceTexelWidth = srcW > 0 \? 1 \/ srcW : 0;/);
+  assert.doesNotMatch(extraFn, /return \{/, '_uniformExtra 不应再返回字面量');
+  // 反向：_getTargetSize 的返回值被测试与快照路径跨调用持有，不能复用
+  const sizeFn = renderers.slice(renderers.indexOf('  _getTargetSize() {'),
+    renderers.indexOf('  _requestRepaint() {'));
+  assert.match(sizeFn, /return \{ width: srcW, height: srcH \};/,
+    '_getTargetSize 必须每次新建 —— 调用方会持有上一个结果做对比');
+
+  // 共享资源 destroy 必须覆盖自己创建的每个 GPU 对象
+  const shared = read('src/content/shared-resources.js');
+  const destroyFn = shared.slice(shared.indexOf('  destroy() {'),
+    shared.indexOf('class SharedImageResources'));
+  assert.match(destroyFn, /pyramidDummy\?\.destroy\(\)/,
+    'pyramidDummy 由本类创建，destroy 里漏了它就会在 device 重建时留下孤儿纹理');
+  assert.match(destroyFn, /this\.pyramidDummy = null;/);
 });
