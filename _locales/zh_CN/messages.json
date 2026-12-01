@@ -357,7 +357,7 @@
    },
    "recommendedSdrHint": {
       "description": "Recommendation input dialog (1.2.32)",
-      "message": "Windows「设置 → 系统 → 显示 → HDR → SDR 内容亮度」，范围 0–100"
+      "message": "Windows「设置 → 系统 → 显示 → HDR → SDR 内容亮度」，范围 0–100；留空时按当前设置预览"
    },
    "recommendedPreviewEmpty": {
       "description": "Recommendation input dialog (1.2.32)",
@@ -842,5 +842,21 @@
    "diagLayersNarrow": {
       "description": "Diagnostics (1.3.6 narrow-band)",
       "message": "{n} 层 · 窄带细节（全分辨率）"
+   },
+   "recommendedBandTight": {
+      "description": "Recommendation dialog: headroom band",
+      "message": "余量紧张：高光几乎无处可放"
+   },
+   "recommendedBandLimited": {
+      "description": "Recommendation dialog: headroom band",
+      "message": "余量受限：白点与上限已按物理上限收敛"
+   },
+   "recommendedBandAmple": {
+      "description": "Recommendation dialog: headroom band",
+      "message": "余量充足：三项都保持推荐值"
+   },
+   "recommendedSdrFallback": {
+      "description": "Recommendation dialog: brightness field empty or invalid",
+      "message": "亮度未填或无效，按当前设置的 {pct}% 预览；应用前仍需填写"
    }
 }

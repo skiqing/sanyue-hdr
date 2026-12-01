@@ -433,13 +433,102 @@
     };
   }
 
+  // ==================== 推荐输入的回退与余量档位 ====================
+  // 亮度（sdrSliderPercent）与峰值（hdrPeakNits）是推荐的两项物理输入。
+  // recommendedTargets 是「校验表单输入」的严格层：任一不合法就整体拒绝 ——
+  // 这是弹窗要的语义。但「用已保存的设置重新推荐」是另一条路径：字段可能来自
+  // 旧版本迁移或手工编辑的 storage，缺一个字段不该让整份推荐消失。
+  //
+  // 亮度信息的使用范围（这条边界要守住，别扩）：
+  //   只经 nits = 80 + 4·pct 参与 headroom = 峰值 ÷ nits，进而影响三项渲染量
+  //   targetWhite / highlightCeiling / outputGain。
+  //   不参与 detail / deband / radius / split / soft / capturePath —— 它们在源域
+  //   工作，与屏幕上的绝对亮度没有物理关系。「屏幕调暗就多锐化」这类直觉在本
+  //   项目里没有实测依据，不要据此加映射。
+  const MARGIN_BANDS = [
+    { id: 'tight', upTo: 1.05 },   // 与 outputGain 的降档阈值同源
+    { id: 'limited', upTo: 1.4 },  // 与 highDynamic 预设白点同源
+    { id: 'ample', upTo: Infinity },
+  ];
+
+  function isValidPeakNits(v) {
+    return typeof v === 'number' && isFinite(v) && Number.isInteger(v) &&
+      v >= RANGES.hdrPeakNits.min && v <= RANGES.hdrPeakNits.max &&
+      v % RANGES.hdrPeakNits.step === 0;
+  }
+
+  function isValidSdrPercent(v) {
+    return typeof v === 'number' && isFinite(v) && Number.isInteger(v) &&
+      v >= RANGES.sdrSliderPercent.min && v <= RANGES.sdrSliderPercent.max;
+  }
+
+  // 用「物理余量」而不是亮度百分比分档：余量才是推荐公式真正读取的量，
+  // 三个阈值直接取公式里既有的断点，不另立一套口径。
+  function marginBandOf(headroom) {
+    const h = typeof headroom === 'number' && isFinite(headroom) ? headroom : 0;
+    for (const band of MARGIN_BANDS) {
+      if (h < band.upTo) return band.id;
+    }
+    return 'ample';
+  }
+
+  // 输入来源优先级：显式传入 > 已保存设置 > schema 默认。
+  // 返回 source 取「最不可信的那一侧」，让 UI 能如实说明这次推荐是基于什么算的。
+  const PHYSICAL_SOURCE_RANK = { explicit: 0, settings: 1, default: 2 };
+
+  /**
+   * 用「当前设置」推导推荐方案，缺失或异常的字段回退而不是拒绝。
+   * 与 recommendedTargets 的分工：那个是严格校验层，这个是不拒绝的派生层。
+   * 三者（显式值 / 设置 / 默认）都不可用时才会 fail，实际不可达，仅作兜底。
+   */
+  function resolveRecommendation(settings, peakNits, sdrPercent) {
+    const base = settings && typeof settings === 'object' ? settings : {};
+    const peakOk = isValidPeakNits(peakNits);
+    const pctOk = isValidSdrPercent(sdrPercent);
+    const peakInBase = isValidPeakNits(base.hdrPeakNits);
+    const pctInBase = isValidSdrPercent(base.sdrSliderPercent);
+
+    const peak = peakOk ? peakNits
+      : (peakInBase ? base.hdrPeakNits : DEFAULT_SETTINGS.hdrPeakNits);
+    const pct = pctOk ? sdrPercent
+      : (pctInBase ? base.sdrSliderPercent : DEFAULT_SETTINGS.sdrSliderPercent);
+
+    const peakSource = peakOk ? 'explicit' : (peakInBase ? 'settings' : 'default');
+    const pctSource = pctOk ? 'explicit' : (pctInBase ? 'settings' : 'default');
+    const source = PHYSICAL_SOURCE_RANK[peakSource] >= PHYSICAL_SOURCE_RANK[pctSource]
+      ? peakSource
+      : pctSource;
+
+    const plan = recommendedTargets(peak, pct, base.highlightCeiling);
+    if (!plan.ok) return { ...plan, luminance: null };
+
+    return {
+      ...plan,
+      luminance: {
+        pct,
+        nits: plan.nits,
+        source,
+        fallbackFields: [
+          ...(peakOk ? [] : ['peakNits']),
+          ...(pctOk ? [] : ['sdrPercent']),
+        ],
+        band: marginBandOf(plan.headroom),
+      },
+    };
+  }
+
   /**
    * 推荐设置 = 全局推荐组合 + 两个物理事实 + 按余量收敛。
    * 返回 { ...recommendedTargets, next, previous }；next 已 normalize，可直接写盘。
+   *
+   * 物理输入走 resolveRecommendation：显式给的峰值/亮度不合法时，退回当前设置里
+   * 的值，再不行才用默认值 —— 而不是像 1.2.32 那样整份推荐直接失败。
+   * 表单路径不受影响：弹窗自己有严格校验（validateRecommendedInputs），
+   * 走到这里时两个值已经是合法的。
    */
   function computeRecommended(settings, peakNits, sdrPercent) {
     const base = settings && typeof settings === 'object' ? settings : DEFAULT_SETTINGS;
-    const plan = recommendedTargets(peakNits, sdrPercent, base.highlightCeiling);
+    const plan = resolveRecommendation(base, peakNits, sdrPercent);
     if (!plan.ok) return { ...plan, next: null, previous: {} };
 
     const next = deepClone(base);
@@ -854,6 +943,9 @@
     sliderToNits,
     computeCalibration,
     recommendedTargets,
+    resolveRecommendation,
+    marginBandOf,
+    MARGIN_BANDS,
     computeRecommended,
     MANUAL_COMPAT_FIELDS,
     manualCompatOverrides,

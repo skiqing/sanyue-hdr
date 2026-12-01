@@ -671,7 +671,11 @@
     const sdrRaw = String(el.recommendedSdr ? el.recommendedSdr.value : '').trim();
     const emptyText = t('recommendedPreviewEmpty', '填入两个数值后，这里会显示将写入的精细参数');
 
-    if (!peakRaw || !sdrRaw) {
+    // 峰值必须填：没有它连余量都算不出来。
+    // 亮度可以留空预览 —— 留空 = 沿用当前设置里的值，与「不填就不改」的直觉一致；
+    // 非数字同样回退，但会在警告里点明用的是哪个值，静默替换会让人以为填的生效了。
+    // 这里只放宽「预览」，应用仍走 readRecommendedInputs 的必填校验。
+    if (!peakRaw) {
       el.recommendedPreview.textContent = emptyText;
       if (el.recommendedWarning) {
         el.recommendedWarning.textContent = '';
@@ -680,7 +684,12 @@
       return;
     }
 
-    const plan = HDRSettings.recommendedTargets(Number(peakRaw), Number(sdrRaw),
+    const pctInSettings = clampByRange('sdrSliderPercent', settings.sdrSliderPercent ?? 35, 35);
+    const sdrNumber = Number(sdrRaw);
+    const sdrUsable = sdrRaw !== '' && Number.isFinite(sdrNumber);
+    const sdrValue = sdrUsable ? sdrNumber : pctInSettings;
+
+    const plan = HDRSettings.recommendedTargets(Number(peakRaw), sdrValue,
       settings.highlightCeiling);
     if (!plan.ok) {
       el.recommendedPreview.textContent = emptyText;
@@ -691,6 +700,14 @@
       return;
     }
 
+    // 余量档位由 plan.headroom 决定（阈值与推荐公式里的断点同源），
+    // 让「亮度变了 → 推荐被怎么约束」这件事在界面上可读，而不只是三个数字在跳。
+    const bandText = {
+      tight: t('recommendedBandTight', '余量紧张：高光几乎无处可放'),
+      limited: t('recommendedBandLimited', '余量受限：白点与上限已按物理上限收敛'),
+      ample: t('recommendedBandAmple', '余量充足：三项都保持推荐值'),
+    }[HDRSettings.marginBandOf(plan.headroom)];
+
     el.recommendedPreview.textContent = tf('recommendedPreview',
       '参考白 {nits} nits · 余量 {headroom}× · 白点 {white}× · 高光上限 {ceiling}× · 强度 {gain}×', {
         nits: plan.nits,
@@ -698,9 +715,13 @@
         white: plan.targetWhite.toFixed(2),
         ceiling: plan.highlightCeiling.toFixed(2),
         gain: plan.outputGain.toFixed(2),
-      });
+      }) + ' · ' + bandText;
 
     const warnings = [];
+    if (!sdrUsable) {
+      warnings.push(tf('recommendedSdrFallback',
+        '亮度未填或无效，按当前设置的 {pct}% 预览；应用前仍需填写', { pct: sdrValue }));
+    }
     if (plan.headroom < 1) {
       warnings.push(tf('recommendedWarnLowPeak',
         '峰值低于参考白 {nits} nits，高光会被面板裁切；请调低系统亮度或核对峰值', {

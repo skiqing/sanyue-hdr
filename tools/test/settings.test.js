@@ -5784,3 +5784,150 @@ test('1.3.27：每帧临时对象复用，且 destroy 释放自建的全部 GPU 
     'pyramidDummy 由本类创建，destroy 里漏了它就会在 device 重建时留下孤儿纹理');
   assert.match(destroyFn, /this\.pyramidDummy = null;/);
 });
+
+// ---------- 推荐输入：亮度回退与余量档位 ----------
+
+test('推荐回退：显式输入优先，缺失时依次退回设置与默认值', () => {
+  const base = S.normalizeSettings({ hdrPeakNits: 1400, sdrSliderPercent: 60 });
+
+  // 两个都显式合法 → 全部采用，不触发任何回退
+  const explicit = S.resolveRecommendation(base, 1000, 35);
+  assert.equal(explicit.ok, true);
+  assert.equal(explicit.luminance.source, 'explicit');
+  assert.deepEqual(Array.from(explicit.luminance.fallbackFields), []);
+  assert.equal(explicit.peak, 1000);
+  assert.equal(explicit.sdrPercent, 35);
+  assert.equal(explicit.nits, 220);
+
+  // 只缺亮度 → 用设置里的 60%，峰值仍用显式值
+  const pctFromSettings = S.resolveRecommendation(base, 1000);
+  assert.equal(pctFromSettings.luminance.source, 'settings');
+  assert.deepEqual(Array.from(pctFromSettings.luminance.fallbackFields), ['sdrPercent']);
+  assert.equal(pctFromSettings.peak, 1000);
+  assert.equal(pctFromSettings.sdrPercent, 60);
+  assert.equal(pctFromSettings.nits, 320);
+
+  // 两个都缺 → 全取设置值
+  const fromSettings = S.resolveRecommendation(base);
+  assert.equal(fromSettings.luminance.source, 'settings');
+  assert.equal(fromSettings.peak, 1400);
+  assert.equal(fromSettings.sdrPercent, 60);
+  assert.equal(fromSettings.nits, 320);
+
+  // 设置里也没有 → schema 默认 1000 / 35，结果必须与原推荐逻辑逐位一致
+  const fallback = S.resolveRecommendation({});
+  const original = S.recommendedTargets(1000, 35);
+  assert.equal(fallback.luminance.source, 'default');
+  assert.deepEqual(Array.from(fallback.luminance.fallbackFields), ['peakNits', 'sdrPercent']);
+  for (const key of ['nits', 'headroom', 'available', 'targetWhite',
+    'highlightCeiling', 'outputGain']) {
+    assert.equal(fallback[key], original[key], key + ' 必须与原推荐逻辑一致');
+  }
+});
+
+test('推荐回退：异常亮度 / 峰值被纠正，而不是让整份推荐失败', () => {
+  const base = S.normalizeSettings({ hdrPeakNits: 1000, sdrSliderPercent: 35 });
+
+  // 亮度侧的异常一律回退到设置里的 35，且不改变 ok
+  for (const bad of [NaN, Infinity, -Infinity, '35', 35.5, -1, 101, null, undefined]) {
+    const r = S.resolveRecommendation(base, 1000, bad);
+    assert.equal(r.ok, true, String(bad) + ' 不应让推荐失败');
+    assert.equal(r.sdrPercent, 35, String(bad) + ' 应回退到设置里的 35');
+    assert.deepEqual(Array.from(r.luminance.fallbackFields), ['sdrPercent']);
+  }
+
+  // 峰值侧的异常同样回退：401 不是 50 的倍数，不得进入公式
+  const badPeak = S.resolveRecommendation(base, 401, 35);
+  assert.equal(badPeak.ok, true);
+  assert.equal(badPeak.peak, 1000, '401 不是 step 的倍数，应回退到设置值');
+  assert.equal(badPeak.luminance.source, 'settings');
+  assert.deepEqual(Array.from(badPeak.luminance.fallbackFields), ['peakNits']);
+
+  // 回退只发生在推荐层：严格校验函数 recommendedTargets 仍然拒绝非法输入
+  assert.equal(S.recommendedTargets(401, 35).ok, false,
+    'recommendedTargets 是表单校验层，不得放宽');
+});
+
+test('余量档位：阈值直接取推荐公式的断点，不是另立口径', () => {
+  assert.equal(S.marginBandOf(0.5), 'tight');
+  assert.equal(S.marginBandOf(1.049), 'tight');
+  assert.equal(S.marginBandOf(1.05), 'limited');
+  assert.equal(S.marginBandOf(1.399), 'limited');
+  assert.equal(S.marginBandOf(1.4), 'ample');
+  assert.equal(S.marginBandOf(9.09), 'ample');
+  assert.equal(S.marginBandOf(NaN), 'tight', '非有限值按最保守档处理');
+
+  // 档位必须能解释公式的实际行为，否则这层就是装饰
+  const tight = S.recommendedTargets(400, 90);      // 参考白 440 → 余量 0.91
+  assert.equal(S.marginBandOf(tight.headroom), 'tight');
+  assert.equal(tight.outputGain, 1.0, '紧张档的增益必须已降到 1.00');
+
+  const limited = S.recommendedTargets(400, 70);    // 参考白 360 → 余量 1.11
+  assert.equal(S.marginBandOf(limited.headroom), 'limited');
+  assert.equal(limited.tuned.targetWhite, true, '受限档的白点必须已被压');
+
+  const ample = S.recommendedTargets(1000, 35);     // 余量 4.55
+  assert.equal(S.marginBandOf(ample.headroom), 'ample');
+  assert.equal(ample.tuned.targetWhite, false);
+  assert.equal(ample.tuned.outputGain, false);
+});
+
+test('亮度只影响三项渲染量，不触碰源域的纹理参数', () => {
+  const src = S.normalizeSettings({});
+  // 峰值固定 400，只让参考白从 120 变到 440：
+  //   暗屏余量 3.33 → 白点取满 1.40；亮屏余量 0.91 → 白点被压到 0.91
+  const dim = S.computeRecommended(src, 400, 10);
+  const bright = S.computeRecommended(src, 400, 90);
+  assert.equal(dim.ok, true);
+  assert.equal(bright.ok, true);
+  assert.equal(dim.next.bt2446a.targetWhite, 1.4);
+  assert.equal(bright.next.bt2446a.targetWhite, 1.0,
+    '参考白升到 440 后白点必须被余量压到下限（available 的地板是 1.0）');
+
+  // 这三项是亮度唯一的作用面
+  assert.notEqual(dim.next.highlightCeiling, bright.next.highlightCeiling);
+  assert.notEqual(dim.next.outputGain, bright.next.outputGain);
+
+  // 纹理与取帧参数在源域工作，与屏幕绝对亮度没有物理关系，不得随亮度漂移
+  for (const key of ['dualLayer', 'deband', 'sharpen']) {
+    assert.deepEqual(dim.next[key], bright.next[key], key + ' 不应随亮度变化');
+  }
+  for (const key of ['mappingMode', 'capturePath', 'canvasMode', 'hdrSourceMode']) {
+    assert.equal(dim.next[key], bright.next[key], key + ' 不应随亮度变化');
+  }
+});
+
+test('应用推荐：亮度缺失时回退而不是整份失败', () => {
+  const src = S.normalizeSettings({ hdrPeakNits: 1000, sdrSliderPercent: 35 });
+
+  const fallback = S.computeRecommended(src);
+  assert.equal(fallback.ok, true, '缺亮度不应让推荐整体失败');
+  assert.equal(fallback.luminance.source, 'settings');
+
+  // 显式给同样的值时，结果必须与回退一致（除时间戳外逐项相同）
+  const explicit = S.computeRecommended(src, 1000, 35);
+  assert.equal(explicit.luminance.source, 'explicit');
+  for (const key of ['hdrPeakNits', 'sdrSliderPercent', 'highlightCeiling', 'outputGain']) {
+    assert.equal(fallback.next[key], explicit.next[key], key + ' 回退与显式应同值');
+  }
+  assert.deepEqual(fallback.next.bt2446a, explicit.next.bt2446a);
+  assert.equal(fallback.luminance.band, 'ample');
+});
+
+test('推荐弹窗：峰值必填，亮度留空按当前设置预览并标注来源', () => {
+  const start = popup.indexOf('  function updateRecommendedPreview() {');
+  const end = popup.indexOf('  function openRecommendedDialog() {');
+  assert.ok(start > 0 && end > start);
+  const block = popup.slice(start, end);
+
+  // 只有峰值是硬性前提；不能退回「两个都必须填」的旧写法
+  assert.match(block, /if \(!peakRaw\) \{/);
+  assert.equal(/if \(!peakRaw \|\| !sdrRaw\)/.test(block), false,
+    '亮度留空必须能预览，否则回退路径在界面上不可见');
+  assert.match(block, /const sdrValue = sdrUsable \? sdrNumber : pctInSettings;/);
+  assert.match(block, /settings\.sdrSliderPercent \?\? 35/,
+    '回退值取当前设置，不是写死 35 —— 否则预览与真实设置不符');
+  // 回退时必须说出来，静默替换会让用户以为填的值生效了
+  assert.match(block, /recommendedSdrFallback/);
+  assert.match(block, /HDRSettings\.marginBandOf\(plan\.headroom\)/);
+});
