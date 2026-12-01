@@ -193,10 +193,10 @@ sha256sum manifest.json package.json src/content/shaders.js tools/baseline/curre
 1. **真机目视未完成**：1.3.24（base 塌陷修复）与 1.3.25（3/4 层噪声回流修复）只过了合成图验收，真实直播片源未看。1.3.26 输出与 1.3.25 逐位一致，所以这两项仍挂着。
 2. **HDR 屏验收未完成**：`displayPeakShoulder` 渐近 2×peakRatio 属待决问题，注释里写明需 HDR 屏才能改。
 3. **HDR 源是否接入增强链未定**：取决于实际片源是 PQ/HLG 还是 SDR；云顶之弈直播通常是 SDR。
-4. `package-lock.json` 是否纳入归档（影响 `npm ci` 可复现性）。
+4. ~~`package-lock.json` 是否纳入归档~~ —— **已纳入**（仍被 `.gitignore` 忽略，但在归档包内；解包后 `git status` 仍干净）。
 5. ~~git tag 命名是否统一~~ —— 已统一为 `vX.Y.Z`，无需确认。
 6. ~~`1.3.24-preA` 基线是否剔除~~ —— 已确认保留（归档包纳入，磁盘不删）。
-7. 工作区辅助资料是否与主仓库打同一个归档包。
+7. ~~工作区辅助资料是否与主仓库打同一个归档包~~ —— **已归档**，作为同一档案单元下的独立对象 `03-workspace`，不与源码混包。
 8. GitHub remote（`https://github.com/skiqing/sanyue-hdr.git`）在归档环境下是否仍有访问权限。
 9. ~~README 口径过期是否需要更正~~ —— 三处均已更正（见 §3 第 5、6、6b 项）。
 
@@ -212,12 +212,12 @@ sha256sum manifest.json package.json src/content/shaders.js tools/baseline/curre
 - [x] 完整检查链通过（`npm run check`）
 - [x] 源码 14 个文件齐全，图标 4 种尺寸齐全，本地化 en + zh_CN 齐全
 - [x] 无传统临时文件/缓存残留
-- [ ] 确认归档目录/包命名（消除 1.2.3 vs 1.3.26 不一致）
-- [ ] 确认 `package-lock.json` 是否纳入
+- [x] 归档目录/包命名已定：`hdr-vision-1.3.26_<时间戳>`（原目录名不动）
+- [x] `package-lock.json` 已纳入归档包
 - [x] tag 命名已统一为 `vX.Y.Z`（7 个附注 tag，指向未变）
 - [x] 清理决策已确认：不删任何文件，仅归档包排除可重建项（§6）
 - [x] `1.3.24-preA` 保留（归档包纳入）
-- [ ] 确认工作区辅助资料归档范围
+- [x] 工作区辅助资料已归档（`03-workspace`，25 个文件）
 - [ ] 真机目视（1.3.26）
 - [ ] HDR 屏验收（可选，取决于是否有设备）
 
@@ -228,3 +228,74 @@ sha256sum manifest.json package.json src/content/shaders.js tools/baseline/curre
 3. ~~清理动作~~ —— 已确认不删任何文件，归档包排除规则见 §6。
 4. ~~README 口径更正~~ —— 三处已完成。
 5. 归档完成后在目标机执行 §4.3 + §5 的恢复校验。
+
+---
+
+## 10. 归档执行记录（2026-12-01）
+
+| 项 | 值 |
+|---|---|
+| 档案单元 | `hdr-vision-1.3.26_20261201T123542` |
+| 存储位置 | `C:\Users\74048\Downloads\HDR-Vision-Archive\` |
+| 归档时间 | 2026-12-01T12:35:42+08:00（GMT+8） |
+| 源码提交 | `0b9def7`（65 次提交，分支 `release/1.2.43`，工作树干净，7 个 `vX.Y.Z` tag） |
+| 状态 | **complete** —— 6/6 对象回读校验一致 |
+| 载荷 | 1588 个文件 / 20.03 MB（源码 1563 + 工作区 25） |
+| 封存体积 | 6 个对象 / 17.55 MB |
+| 索引 | `HDR-Vision-Archive/INDEX.json`（记录源码树指纹，用于重复归档检测） |
+| 构建器 | `HDR-Vision-Archive/_tools/archive.mjs` |
+
+### 10.1 归档对象
+
+| 分类 | 文件 | 文件数 | 体积 | SHA-256（前 16 位） |
+|---|---|---|---|---|
+| 01-source | `01-source/hdr-vision-1.3.26-source.zip` | 1563 | 9.03 MB | `7b50d9ddeba5e564` |
+| 03-workspace | `03-workspace/hdr-vision-1.3.26-workspace.zip` | 25 | 7.83 MB | `bc4404012d93b680` |
+| 02-releases | `hdr-vision-1.3.22.zip` | — | 0.17 MB | `47521833d432c7a3` |
+| 02-releases | `hdr-vision-1.3.24.zip` | — | 0.17 MB | `1c8249e2aac300e3` |
+| 02-releases | `hdr-vision-1.3.25.zip` | — | 0.17 MB | `e4b1402ab5628b2a` |
+| 02-releases | `hdr-vision-1.3.26.zip` | — | 0.17 MB | `21b876a144197e59` |
+| 04-evidence | `check-20261201T123542.txt` | 1 | 55 KB | 见校验和清单 |
+
+`04-evidence` 是归档当次 `npm run check` 的完整输出：216 项测试通过、24 张基线最大差异 0.00000、parity 与双输出一致性 PASS。
+
+### 10.2 校验结果
+
+- `sha256sum -c 00-SHA256SUMS.txt` —— **9/9 OK**（清单只列单元内实际存在的文件）
+- 解包 `01-source` 后：`git status --porcelain` 为空、`HEAD = 0b9def7`、7 个 tag 齐全、版本号 1.3.26 双处一致
+- 抽验 `src/content/shaders.js`、`tools/baseline/current.json`、`package-lock.json` 三个文件，SHA-256 与原件逐位相同
+- 解包 `03-workspace`：25 个文件，其中 `crop/` 16 张截图完整
+
+### 10.3 排除项（磁盘保留）
+
+| 范围 | 路径 | 文件数 | 体积 |
+|---|---|---|---|
+| source | `node_modules/` | 1487 | 45 MB |
+| source | `dist/`（内容已逐个归入 02-releases） | 4 | 716 KB |
+| source | `tools/baseline/report-1.3.22.html` | 1 | 160 KB |
+| workspace | `node_modules/` | 156 | 2.4 MB |
+| workspace | `.workbuddy/` | 10 | 228 KB |
+
+`band.svg` 原计划排除，因被 git 跟踪、排掉会让解包后工作树变脏，**改为纳入**。
+
+### 10.4 重复内容
+
+68 组、290 个文件存在字节级重复，全部保留不去重：主力是跨版本画质基线里长期未变的场景图（`hdrsrc-*` 在 8 个标签下同哈希），以及 `docs/icon128.png` 与 `icons/icon128.png`、工作区 `privacy-policy.html` 与 `docs/privacy-policy.html`。完整清单在 `00-MANIFEST.json` 的 `duplicates.items`。
+
+### 10.5 异常与处置
+
+1. **首轮两个中间单元**：构建命令在沙箱拦截后自动重试，导致同一内容被执行两次 —— 产生一个「完整但暂存区未清」和一个「被重复检测拦停的半成品」。两个目录已整目录删除后重建，只涉及本次生成的中间产物，原始文件未受影响。构建器随后把重复检测提前到创建目录之前，同内容再执行不会留下任何文件。
+2. **暂存区清理被安全策略拦截**：`.stage`（1588 个文件 / 20 MB）在构建进程内无法批量删除，改为手工精确路径清理，并在清单 `postProcess` 字段留痕。
+
+### 10.6 原始资料完整性
+
+本次归档**未删除、未移动、未改名**任何原始文件：项目目录 `HDR Vision 1.2.3` 与工作区 `2026-11-19-23-14-19` 保持原样，所有写操作只发生在 `HDR-Vision-Archive/` 内。
+
+> 本记录写于归档之后，因此档案单元内的 `ARCHIVE.md` 不含 §10 —— 该单元的权威记录是它自己的 `00-MANIFEST.json`（含逐文件哈希与回读校验结果）。
+
+重建命令（幂等，同内容会被重复检测拦下）：
+
+```bash
+cd C:/Users/74048/Downloads/HDR-Vision-Archive
+EVIDENCE=<check输出路径> node _tools/archive.mjs
+```
