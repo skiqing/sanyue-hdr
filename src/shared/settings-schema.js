@@ -157,11 +157,89 @@
   // 按范围夹紧；非数值 / NaN / Infinity 一律退回 fallback。
   // 之所以不接受字符串数字：导入的快照可能是手工编辑的，"0.8" 这类值
   // 在后续 Math.pow / 比较里行为不一致，宁可退回默认。
+  // 未知 name 说明调用方写错了字段名：以前原样返回 value，等于「静默不夹紧」，
+  // 比退回 fallback 更难排查。现在一律回退（已验证现有调用点的 key 全在 RANGES）。
   function clampField(name, value, fallback) {
     const range = RANGES[name];
+    if (!range) return fallback;
     if (typeof value !== 'number' || !isFinite(value)) return fallback;
-    if (!range) return value;
     return Math.min(Math.max(value, range.min), range.max);
+  }
+
+  // ==================== 数值校验（唯一实现） ====================
+  // 「峰值 / SDR 亮度」这套规则曾被写三遍：recommendedTargets 内联一份、
+  // resolveRecommendation 的 isValid* 一份、popup 的 readRecommendedInputs 一份。
+  // 三份都要跟着 RANGES 改，上一轮就漏同步过一处。这里收敛成两层：
+  //   parseIntInput          只判「文本格式」（表单输入）
+  //   validatePeakNits 等    只判「数值合法性」（类型 / 范围 / 步长）
+  // 两层分开是因为调用方拿到的形态不同：storage 里已是 number，表单里是字符串。
+  // 合成一层就只能放宽类型判断，让 '1000' 这类字符串混过 storage 校验。
+  //
+  // 判定顺序即错误优先级：类型 → 范围 → 步长。返回的 code 供 UI 映射本地化文案，
+  // reason 是同一句话的中文形态，供日志与无 i18n 的场景兜底。
+
+  // 「是不是有限数」在本文件里出现过近十次（校准、迁移、推荐都在判），
+  // 单独写一遍比每处都重复 `typeof x === 'number' && isFinite(x)` 更不容易漏。
+  // 注意它只管类型与有限性，不管范围 —— 范围判定走 inRange / validate*。
+  function isFiniteNumber(value) {
+    return typeof value === 'number' && isFinite(value);
+  }
+
+  // 只判「有限数且落在区间内」，不要求整数 —— 取整是调用方策略
+  // （snapshot 里的 35.7 要四舍五入，表单里的 35.7 要报错）。
+  function inRange(value, range) {
+    return isFiniteNumber(value) && value >= range.min && value <= range.max;
+  }
+
+  // 只接受可选符号 + 十进制数字。Number() 会放过 '1e3' / '0x3E8' / '1000.0'，
+  // 它们在滑杆上都是无效表达：读数和实际取值看起来一样，精度却已经变了。
+  // 超过 2^53 的整数会静默丢精度，同样视为非法（RANGES 上界远小于它，
+  // 这里拦在前面只是为了让「格式错误」和「范围错误」不互相冒充）。
+  const INTEGER_TEXT = /^[+-]?\d+$/;
+
+  function parseIntInput(value) {
+    if (typeof value === 'number') return Number.isSafeInteger(value) ? value : null;
+    if (typeof value !== 'string') return null;
+    const text = value.trim();
+    if (!INTEGER_TEXT.test(text)) return null;
+    const n = Number(text);
+    return Number.isSafeInteger(n) ? n : null;
+  }
+
+  function validatePeakNits(value) {
+    if (!isFiniteNumber(value) || !Number.isInteger(value)) {
+      return { ok: false, code: 'type', field: 'peakNits', reason: '显示器峰值必须是整数' };
+    }
+    const range = RANGES.hdrPeakNits;
+    if (!inRange(value, range)) {
+      return {
+        ok: false, code: 'range', field: 'peakNits',
+        reason: '显示器峰值需在 ' + range.min + '–' + range.max + ' nits 之间',
+      };
+    }
+    // 高级设置里的峰值滑杆 step=50；非 50 倍数的值会被 range 控件吸附，
+    // 导致读数 401、滑块停 400。直接拒绝，避免显示与生效不一致。
+    if (value % range.step !== 0) {
+      return {
+        ok: false, code: 'step', field: 'peakNits',
+        reason: '显示器峰值需按 ' + range.step + ' nits 递增',
+      };
+    }
+    return { ok: true, code: 'ok', field: null, reason: '', value };
+  }
+
+  function validateSdrPercent(value) {
+    if (!isFiniteNumber(value) || !Number.isInteger(value)) {
+      return { ok: false, code: 'type', field: 'sdrPercent', reason: '系统 SDR 亮度必须是整数' };
+    }
+    const range = RANGES.sdrSliderPercent;
+    if (!inRange(value, range)) {
+      return {
+        ok: false, code: 'range', field: 'sdrPercent',
+        reason: '系统 SDR 亮度需在 ' + range.min + '–' + range.max + ' 之间',
+      };
+    }
+    return { ok: true, code: 'ok', field: null, reason: '', value };
   }
 
   // ==================== 系统 SDR 亮度同步（1.2.26） ====================
@@ -188,17 +266,16 @@
   function normalizeCalibration(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return emptyCalibration();
     if (raw.version !== CALIBRATION_VERSION) return emptyCalibration();
-    const pct = (typeof raw.sdrPercent === 'number' && isFinite(raw.sdrPercent) &&
-                 raw.sdrPercent >= RANGES.sdrSliderPercent.min &&
-                 raw.sdrPercent <= RANGES.sdrSliderPercent.max)
+    // 范围判定复用 inRange，取整留在这里：快照里的 35.7 表示「四舍五入后的
+    // 35.7」，而表单里的 35.7 必须报错 —— 两个场景的取整策略不同，不能合并。
+    const pct = inRange(raw.sdrPercent, RANGES.sdrSliderPercent)
       ? Math.round(raw.sdrPercent) : null;
-    const nits = (typeof raw.nits === 'number' && isFinite(raw.nits) && raw.nits > 0)
-      ? raw.nits : null;
+    const nits = (isFiniteNumber(raw.nits) && raw.nits > 0) ? raw.nits : null;
     const cleanMap = (obj) => {
       const out = {};
       if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
       for (const key of CALIBRATABLE_FIELDS) {
-        if (typeof obj[key] !== 'number' || !isFinite(obj[key])) continue;
+        if (!isFiniteNumber(obj[key])) continue;
         out[key] = clampField(key, obj[key], DEFAULT_SETTINGS[key]);
       }
       return out;
@@ -207,8 +284,7 @@
       version: CALIBRATION_VERSION,
       sdrPercent: pct,
       nits: nits,
-      appliedAt: (typeof raw.appliedAt === 'number' && isFinite(raw.appliedAt) && raw.appliedAt > 0)
-        ? raw.appliedAt : 0,
+      appliedAt: (isFiniteNumber(raw.appliedAt) && raw.appliedAt > 0) ? raw.appliedAt : 0,
       source: raw.source === 'import' ? 'import' : 'manual',
       derived: cleanMap(raw.derived),
       previous: cleanMap(raw.previous),
@@ -245,11 +321,15 @@
       ok: false, changed: false, reason, next: null,
       derived: {}, skipped: [], warnings: [], nits: null, headroom: null,
     });
-    if (typeof percent !== 'number' || !isFinite(percent)) {
-      return fail('系统亮度必须是 0–100 的数字');
+    const sdrRange = RANGES.sdrSliderPercent;
+    const span = sdrRange.min + '–' + sdrRange.max;
+    if (!isFiniteNumber(percent)) {
+      return fail('系统亮度必须是 ' + span + ' 的数字');
     }
-    if (percent < RANGES.sdrSliderPercent.min || percent > RANGES.sdrSliderPercent.max) {
-      return fail('系统亮度必须在 0–100 之间');
+    // 与沿用同一区间的 validateSdrPercent 共用 inRange：范围定义只留 RANGES 一处，
+    // 改区间时两条路径（同步 / 推荐）不会各自漂移。
+    if (!inRange(percent, sdrRange)) {
+      return fail('系统亮度必须在 ' + span + ' 之间');
     }
 
     const pct = Math.round(percent);
@@ -374,25 +454,12 @@
       tuned: { targetWhite: false, highlightCeiling: false, outputGain: false },
       warnings: [],
     });
-    if (typeof peakNits !== 'number' || !isFinite(peakNits) || !Number.isInteger(peakNits)) {
-      return fail('显示器峰值必须是整数', 'peakNits');
-    }
-    if (peakNits < RANGES.hdrPeakNits.min || peakNits > RANGES.hdrPeakNits.max) {
-      return fail('显示器峰值需在 ' + RANGES.hdrPeakNits.min + '–' +
-        RANGES.hdrPeakNits.max + ' nits 之间', 'peakNits');
-    }
-    // 高级设置里的峰值滑杆 step=50；非 50 倍数的值会被 range 控件吸附，
-    // 导致读数 401、滑块停 400。输入步骤直接拒绝，避免显示与生效不一致。
-    if (peakNits % RANGES.hdrPeakNits.step !== 0) {
-      return fail('显示器峰值需按 ' + RANGES.hdrPeakNits.step + ' nits 递增', 'peakNits');
-    }
-    if (typeof sdrPercent !== 'number' || !isFinite(sdrPercent) || !Number.isInteger(sdrPercent)) {
-      return fail('系统 SDR 亮度必须是整数', 'sdrPercent');
-    }
-    if (sdrPercent < RANGES.sdrSliderPercent.min || sdrPercent > RANGES.sdrSliderPercent.max) {
-      return fail('系统 SDR 亮度需在 ' + RANGES.sdrSliderPercent.min + '–' +
-        RANGES.sdrSliderPercent.max + ' 之间', 'sdrPercent');
-    }
+    // 严格层：任一不合法即整体拒绝（弹窗表单要的就是这个语义）。
+    // 规则与文案都来自 validate*，与 popup 的表单校验、SDR 同步共用同一份。
+    const peakCheck = validatePeakNits(peakNits);
+    if (!peakCheck.ok) return fail(peakCheck.reason, peakCheck.field);
+    const pctCheck = validateSdrPercent(sdrPercent);
+    if (!pctCheck.ok) return fail(pctCheck.reason, pctCheck.field);
 
     const peak = peakNits;
     const pct = sdrPercent;
@@ -451,21 +518,10 @@
     { id: 'ample', upTo: Infinity },
   ];
 
-  function isValidPeakNits(v) {
-    return typeof v === 'number' && isFinite(v) && Number.isInteger(v) &&
-      v >= RANGES.hdrPeakNits.min && v <= RANGES.hdrPeakNits.max &&
-      v % RANGES.hdrPeakNits.step === 0;
-  }
-
-  function isValidSdrPercent(v) {
-    return typeof v === 'number' && isFinite(v) && Number.isInteger(v) &&
-      v >= RANGES.sdrSliderPercent.min && v <= RANGES.sdrSliderPercent.max;
-  }
-
   // 用「物理余量」而不是亮度百分比分档：余量才是推荐公式真正读取的量，
   // 三个阈值直接取公式里既有的断点，不另立一套口径。
   function marginBandOf(headroom) {
-    const h = typeof headroom === 'number' && isFinite(headroom) ? headroom : 0;
+    const h = isFiniteNumber(headroom) ? headroom : 0;
     for (const band of MARGIN_BANDS) {
       if (h < band.upTo) return band.id;
     }
@@ -483,10 +539,10 @@
    */
   function resolveRecommendation(settings, peakNits, sdrPercent) {
     const base = settings && typeof settings === 'object' ? settings : {};
-    const peakOk = isValidPeakNits(peakNits);
-    const pctOk = isValidSdrPercent(sdrPercent);
-    const peakInBase = isValidPeakNits(base.hdrPeakNits);
-    const pctInBase = isValidSdrPercent(base.sdrSliderPercent);
+    const peakOk = validatePeakNits(peakNits).ok;
+    const pctOk = validateSdrPercent(sdrPercent).ok;
+    const peakInBase = validatePeakNits(base.hdrPeakNits).ok;
+    const pctInBase = validateSdrPercent(base.sdrSliderPercent).ok;
 
     const peak = peakOk ? peakNits
       : (peakInBase ? base.hdrPeakNits : DEFAULT_SETTINGS.hdrPeakNits);
@@ -853,8 +909,7 @@
           merged.bt2446a.saturation = clampField('saturation', b.saturation, merged.bt2446a.saturation);
         }
 
-        const hasTargets = (typeof b.targetWhite === 'number' && isFinite(b.targetWhite)) &&
-                           (typeof b.targetMid === 'number' && isFinite(b.targetMid));
+        const hasTargets = isFiniteNumber(b.targetWhite) && isFiniteNumber(b.targetMid);
         if (hasTargets) {
           merged.bt2446a.targetWhite = clampField('targetWhite', b.targetWhite, merged.bt2446a.targetWhite);
           merged.bt2446a.targetMid = clampField('targetMid', b.targetMid, merged.bt2446a.targetMid);
@@ -879,13 +934,15 @@
       }
       if (raw.dualLayer && typeof raw.dualLayer === 'object') {
         // 老配置只有 enabled（开 = 2 层、关 = 1 层）；新配置以 layers 为准。
-        if (raw.dualLayer.layers !== undefined) {
-          merged.dualLayer.layers = Math.round(clampField('dualLayers', raw.dualLayer.layers, merged.dualLayer.layers));
-        } else if (typeof raw.dualLayer.enabled === 'boolean') {
-          merged.dualLayer.layers = raw.dualLayer.enabled ? 2 : 1;
-        }
-        if (typeof raw.dualLayer.enabled === 'boolean' && !raw.dualLayer.enabled) {
+        // 顺序即优先级：enabled === false 表示「关」，要压过同一条里的 layers。
+        // 以前写成「三元 + 追加一条覆盖」，那条覆盖让 `: 1` 成了永不到达的分支，
+        // 也让 enabled === false 时的 clampField 计算白做一次。
+        if (raw.dualLayer.enabled === false) {
           merged.dualLayer.layers = 1;
+        } else if (raw.dualLayer.layers !== undefined) {
+          merged.dualLayer.layers = Math.round(clampField('dualLayers', raw.dualLayer.layers, merged.dualLayer.layers));
+        } else if (raw.dualLayer.enabled === true) {
+          merged.dualLayer.layers = 2;
         }
         if (raw.dualLayer.mode === 'zone' || raw.dualLayer.mode === 'local') {
           merged.dualLayer.mode = raw.dualLayer.mode;
@@ -940,6 +997,9 @@
     GLOBAL_RECOMMENDED_SATURATION,
     RANGES,
     clampField,
+    parseIntInput,
+    validatePeakNits,
+    validateSdrPercent,
     sliderToNits,
     computeCalibration,
     recommendedTargets,

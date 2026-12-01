@@ -236,12 +236,16 @@
     }
   }
 
-  // 读数用的同源夹紧（避免读数按 100..4000 算余量、滑块只能到 2000）
+  // 读数用的同源夹紧（避免读数按 100..4000 算余量、滑块只能到 2000）。
+  // 注意这里用 Number() 而不是 HDRSettings.clampField 的严格 typeof：
+  // 调用方有两类来源 —— settings（已是 number）和滑块的 input.value（字符串）。
+  // 后者的 '35' 必须能用，所以这里不能换成拒绝字符串的 clampField，
+  // 两个函数看着像，语义不同，别合并。
   function clampByRange(key, value, fallback) {
     const range = HDRSettings.RANGES[key];
     const n = Number(value);
     if (!isFinite(n)) return fallback;
-    return range ? Math.min(Math.max(n, range.min), range.max) : n;
+    return range ? Math.min(Math.max(n, range.min), range.max) : fallback;
   }
 
   function activePresets() {
@@ -606,45 +610,49 @@
   }
 
   function readRecommendedInputs() {
-    const peakRaw = String(el.recommendedPeak ? el.recommendedPeak.value : '').trim();
-    const sdrRaw = String(el.recommendedSdr ? el.recommendedSdr.value : '').trim();
-    const peakRange = HDRSettings.RANGES.hdrPeakNits;
-    const sdrRange = HDRSettings.RANGES.sdrSliderPercent;
     const errors = {};
     let peak = null;
     let pct = null;
+    const peakRange = HDRSettings.RANGES.hdrPeakNits;
+    const sdrRange = HDRSettings.RANGES.sdrSliderPercent;
 
-    if (!peakRaw) {
-      errors.peak = t('recommendedErrPeakRequired', '请输入显示器峰值亮度');
-    } else {
-      peak = Number(peakRaw);
-      if (!Number.isFinite(peak) || !Number.isInteger(peak)) {
-        errors.peak = t('recommendedErrInteger', '请输入整数');
-      } else if (peak < peakRange.min || peak > peakRange.max) {
-        errors.peak = tf('recommendedErrPeakRange', '峰值需在 {min}–{max} nits 之间', {
-          min: peakRange.min,
-          max: peakRange.max,
-        });
-      } else if (peak % peakRange.step !== 0) {
-        errors.peak = tf('recommendedErrPeakStep', '峰值需按 {step} nits 递增', {
-          step: peakRange.step,
-        });
-      }
-    }
+    // 校验规则只有一份（HDRSettings.parseIntInput + validate*），与渲染端和
+    // SDR 同步共用；这里只负责把结果的 code 翻成界面文案。
+    // 以前这里内联了「整数 / 范围 / 步长」三条判断，和 schema 那份各改各的，
+    // 而且用 Number() 解析会放过 '1e3' / '0x3E8' / '1000.0' —— 滑杆上它们
+    // 和 1000 看起来一样，精度却已经变了。
+    const readField = (node, validate, messages) => {
+      const raw = String(node ? node.value : '').trim();
+      if (!raw) return { error: messages.required };
+      const result = validate(HDRSettings.parseIntInput(raw));
+      if (result.ok) return { value: result.value };
+      return { error: messages[result.code] || messages.type };
+    };
 
-    if (!sdrRaw) {
-      errors.sdr = t('recommendedErrSdrRequired', '请输入系统 SDR 亮度');
-    } else {
-      pct = Number(sdrRaw);
-      if (!Number.isFinite(pct) || !Number.isInteger(pct)) {
-        errors.sdr = t('recommendedErrInteger', '请输入整数');
-      } else if (pct < sdrRange.min || pct > sdrRange.max) {
-        errors.sdr = tf('recommendedErrSdrRange', '系统 SDR 亮度需在 {min}–{max} 之间', {
-          min: sdrRange.min,
-          max: sdrRange.max,
-        });
-      }
-    }
+    const peakResult = readField(el.recommendedPeak, HDRSettings.validatePeakNits, {
+      required: t('recommendedErrPeakRequired', '请输入显示器峰值亮度'),
+      type: t('recommendedErrInteger', '请输入整数'),
+      range: tf('recommendedErrPeakRange', '峰值需在 {min}–{max} nits 之间', {
+        min: peakRange.min,
+        max: peakRange.max,
+      }),
+      step: tf('recommendedErrPeakStep', '峰值需按 {step} nits 递增', {
+        step: peakRange.step,
+      }),
+    });
+    if (peakResult.error) errors.peak = peakResult.error;
+    else peak = peakResult.value;
+
+    const sdrResult = readField(el.recommendedSdr, HDRSettings.validateSdrPercent, {
+      required: t('recommendedErrSdrRequired', '请输入系统 SDR 亮度'),
+      type: t('recommendedErrInteger', '请输入整数'),
+      range: tf('recommendedErrSdrRange', '系统 SDR 亮度需在 {min}–{max} 之间', {
+        min: sdrRange.min,
+        max: sdrRange.max,
+      }),
+    });
+    if (sdrResult.error) errors.sdr = sdrResult.error;
+    else pct = sdrResult.value;
 
     return { ok: Object.keys(errors).length === 0, peak, pct, errors };
   }
@@ -671,32 +679,41 @@
     const sdrRaw = String(el.recommendedSdr ? el.recommendedSdr.value : '').trim();
     const emptyText = t('recommendedPreviewEmpty', '填入两个数值后，这里会显示将写入的精细参数');
 
+    // 预览清空只有一种样子，抽出来避免三处各写一遍再慢慢走样。
+    const clearPreview = () => {
+      el.recommendedPreview.textContent = emptyText;
+      if (el.recommendedWarning) {
+        el.recommendedWarning.textContent = '';
+        el.recommendedWarning.hidden = true;
+      }
+    };
+
     // 峰值必须填：没有它连余量都算不出来。
     // 亮度可以留空预览 —— 留空 = 沿用当前设置里的值，与「不填就不改」的直觉一致；
     // 非数字同样回退，但会在警告里点明用的是哪个值，静默替换会让人以为填的生效了。
     // 这里只放宽「预览」，应用仍走 readRecommendedInputs 的必填校验。
     if (!peakRaw) {
-      el.recommendedPreview.textContent = emptyText;
-      if (el.recommendedWarning) {
-        el.recommendedWarning.textContent = '';
-        el.recommendedWarning.hidden = true;
-      }
+      clearPreview();
+      return;
+    }
+
+    // 解析口径与 readRecommendedInputs 一致：预览说能算的，应用时必须也能过。
+    // 用 Number() 的话 '1e3' 会在这里算出一套值、点应用却报「请输入整数」。
+    const peakNumber = HDRSettings.parseIntInput(peakRaw);
+    if (peakNumber === null) {
+      clearPreview();
       return;
     }
 
     const pctInSettings = clampByRange('sdrSliderPercent', settings.sdrSliderPercent ?? 35, 35);
-    const sdrNumber = Number(sdrRaw);
-    const sdrUsable = sdrRaw !== '' && Number.isFinite(sdrNumber);
+    const sdrNumber = HDRSettings.parseIntInput(sdrRaw);
+    const sdrUsable = sdrNumber !== null;
     const sdrValue = sdrUsable ? sdrNumber : pctInSettings;
 
-    const plan = HDRSettings.recommendedTargets(Number(peakRaw), sdrValue,
+    const plan = HDRSettings.recommendedTargets(peakNumber, sdrValue,
       settings.highlightCeiling);
     if (!plan.ok) {
-      el.recommendedPreview.textContent = emptyText;
-      if (el.recommendedWarning) {
-        el.recommendedWarning.textContent = '';
-        el.recommendedWarning.hidden = true;
-      }
+      clearPreview();
       return;
     }
 

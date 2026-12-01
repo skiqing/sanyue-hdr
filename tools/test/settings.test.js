@@ -5931,3 +5931,139 @@ test('推荐弹窗：峰值必填，亮度留空按当前设置预览并标注�
   assert.match(block, /recommendedSdrFallback/);
   assert.match(block, /HDRSettings\.marginBandOf\(plan\.headroom\)/);
 });
+
+// ---------- 数值校验：格式 / 类型 / 范围 / 步长（1.3.29 合并为单一实现） ----------
+
+test('校验行为：输入解析只接受十进制整数文本，指数与十六进制算格式错误', () => {
+  // 合法：可有符号、可有首尾空白
+  for (const [input, want] of [['1000', 1000], [' 1000 ', 1000], ['+1000', 1000],
+    ['-50', -50], ['0', 0]]) {
+    assert.equal(S.parseIntInput(input), want, JSON.stringify(input));
+  }
+  // 非法：Number() 会放过前三个，但它们在滑杆上都不是有效表达 ——
+  // 读数看着都是 1000，一个带指数、一个带十六进制、一个带被丢弃的小数位。
+  for (const bad of ['1e3', '0x3E8', '1000.0', '', '  ', '12abc', '1,000',
+    'Infinity', 'NaN', '--1', '1 000']) {
+    assert.equal(S.parseIntInput(bad), null, JSON.stringify(bad) + ' 应判为格式错误');
+  }
+  // 类型化输入：整数直通，小数与特殊值拒绝
+  assert.equal(S.parseIntInput(1000), 1000);
+  assert.equal(S.parseIntInput(1000.5), null);
+  assert.equal(S.parseIntInput(NaN), null);
+  assert.equal(S.parseIntInput(Infinity), null);
+  for (const bad of [null, undefined, {}, [], true]) {
+    assert.equal(S.parseIntInput(bad), null, String(bad) + ' 不是数值输入');
+  }
+  // 超过 2^53 的整数在 Number 里会静默丢精度，必须拦在格式层
+  assert.equal(S.parseIntInput('9007199254740993'), null);
+});
+
+test('校验行为：错误码与字段一一对应，判定顺序是类型 → 范围 → 步长', () => {
+  const pick = (r) => ({ ok: r.ok, code: r.code, field: r.field });
+
+  assert.deepEqual(pick(S.validatePeakNits(1000)), { ok: true, code: 'ok', field: null });
+  assert.equal(S.validatePeakNits(1000).value, 1000);
+  // 字符串即使内容是数字也算类型错误：这条被 resolveRecommendation 依赖，
+  // 放宽会让 '1000' 混进 storage 路径。
+  assert.deepEqual(pick(S.validatePeakNits('1000')), { ok: false, code: 'type', field: 'peakNits' });
+  assert.deepEqual(pick(S.validatePeakNits(1000.5)), { ok: false, code: 'type', field: 'peakNits' });
+  assert.deepEqual(pick(S.validatePeakNits(NaN)), { ok: false, code: 'type', field: 'peakNits' });
+  assert.deepEqual(pick(S.validatePeakNits(399)), { ok: false, code: 'range', field: 'peakNits' });
+  assert.deepEqual(pick(S.validatePeakNits(2001)), { ok: false, code: 'range', field: 'peakNits' });
+  assert.deepEqual(pick(S.validatePeakNits(401)), { ok: false, code: 'step', field: 'peakNits' });
+
+  assert.deepEqual(pick(S.validateSdrPercent(35)), { ok: true, code: 'ok', field: null });
+  assert.deepEqual(pick(S.validateSdrPercent(35.5)), { ok: false, code: 'type', field: 'sdrPercent' });
+  assert.deepEqual(pick(S.validateSdrPercent(-1)), { ok: false, code: 'range', field: 'sdrPercent' });
+  assert.deepEqual(pick(S.validateSdrPercent(101)), { ok: false, code: 'range', field: 'sdrPercent' });
+
+  // 边界值本身必须放行，否则「上下限」是假的
+  assert.equal(S.validatePeakNits(400).ok, true);
+  assert.equal(S.validatePeakNits(2000).ok, true);
+  assert.equal(S.validateSdrPercent(0).ok, true);
+  assert.equal(S.validateSdrPercent(100).ok, true);
+
+  // reason 必须非空且指向同一个字段，否则 UI 只能显示空错误框
+  const fail = S.validatePeakNits(401);
+  assert.match(fail.reason, /50/);
+  assert.match(S.validateSdrPercent(101).reason, /0–100/);
+});
+
+test('校验行为：推荐层的拒绝理由必须来自校验器，不能各写一份', () => {
+  // 每个拒绝路径都对应一个校验器结论，文案逐字相同 —— 否则两边会各自漂移
+  const cases = [
+    [399, 35], [2001, 35], [401, 35], [1000, -1], [1000, 101],
+  ];
+  for (const [peak, pct] of cases) {
+    const plan = S.recommendedTargets(peak, pct);
+    assert.equal(plan.ok, false, peak + '/' + pct + ' 应被拒绝');
+    const byPeak = S.validatePeakNits(peak);
+    const byPct = S.validateSdrPercent(pct);
+    const expected = !byPeak.ok ? byPeak.reason : byPct.reason;
+    assert.equal(plan.reason, expected, '拒绝理由应与校验器逐字一致：' + peak + '/' + pct);
+    assert.equal(plan.field, (!byPeak.ok ? byPeak.field : byPct.field));
+    // 失败时不能漏出半成品数值，否则调用方会拿 null 去算 headroom
+    for (const key of ['peak', 'sdrPercent', 'nits', 'headroom', 'available']) {
+      assert.equal(plan[key], null, key + ' 在拒绝时应为 null');
+    }
+  }
+
+  // 合法输入仍走原路径
+  const ok = S.recommendedTargets(1000, 35);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.nits, 220);
+  assert.equal(ok.headroom, 1000 / 220);
+});
+
+test('校验行为：表单与应用同源，指数记法在两边都算格式错误', () => {
+  const start = popup.indexOf('  function readRecommendedInputs() {');
+  const end = popup.indexOf('  function showRecommendedErrors');
+  assert.ok(start > 0 && end > start);
+  const ctx = {
+    HDRSettings: S,
+    el: { recommendedPeak: { value: '' }, recommendedSdr: { value: '' } },
+    t: (k, f) => f,
+    tf: (k, f, vars) => String(f).replace(/\{(\w+)\}/g,
+      (m, key) => (vars && vars[key] !== undefined ? vars[key] : m)),
+  };
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(popup.slice(start, end) + '\nthis.fn = readRecommendedInputs;', ctx);
+
+  // '1e3' 数学上等于 1000，但不是滑杆能表达的值：以前 Number() 放过它，
+  // 于是预览按 1000 算出一套参数、点应用却报错
+  ctx.el.recommendedPeak.value = '1e3';
+  ctx.el.recommendedSdr.value = '35';
+  let r = ctx.fn();
+  assert.equal(r.ok, false);
+  assert.match(r.errors.peak, /整数/);
+
+  ctx.el.recommendedPeak.value = '1000.0';
+  assert.equal(ctx.fn().ok, false, '带小数点的整数同样不是有效输入');
+
+  ctx.el.recommendedPeak.value = '0x3E8';
+  assert.equal(ctx.fn().ok, false, '十六进制不是有效输入');
+
+  // 正常文本仍通过，且返回的是数值 —— 下游拿它直接进公式
+  ctx.el.recommendedPeak.value = ' 1000 ';
+  r = ctx.fn();
+  assert.equal(r.ok, true);
+  assert.equal(r.peak, 1000);
+  assert.equal(typeof r.peak, 'number');
+
+  // 范围与步长的提示不能退化成「请输入整数」
+  ctx.el.recommendedPeak.value = '399';
+  assert.match(ctx.fn().errors.peak, /400/);
+  ctx.el.recommendedPeak.value = '401';
+  assert.match(ctx.fn().errors.peak, /50/);
+});
+
+test('夹紧行为：未知字段名退回 fallback，不静默放行', () => {
+  // 字段名写错时以前原样返回 value，等于「悄悄没夹紧」；现在显式回退
+  assert.equal(S.clampField('noSuchField', 123, 7), 7);
+  assert.equal(S.clampField('hdrPeakNits', 999999, 1000), 2000);
+  assert.equal(S.clampField('hdrPeakNits', -5, 1000), 400);
+  assert.equal(S.clampField('hdrPeakNits', '1000', 1000), 1000, '字符串不参与夹紧');
+  assert.equal(S.clampField('hdrPeakNits', NaN, 1000), 1000);
+  assert.equal(S.clampField('hdrPeakNits', Infinity, 1000), 1000);
+});
