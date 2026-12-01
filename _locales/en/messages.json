@@ -219,58 +219,6 @@
       "description": "Localized UI text (Stage 4 / P3-5)",
       "message": "Refresh the page (the extension was updated but this page still runs the old script)"
    },
-   "profileOverwritten": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "Overwrote \"{name}\""
-   },
-   "profileSaved": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "Saved \"{name}\""
-   },
-   "profileSaveFailed": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "Save failed: browser storage unavailable"
-   },
-   "profileApplied": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "Applied \"{name}\""
-   },
-   "profileDeleted": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "Deleted \"{name}\""
-   },
-   "profileExported": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "Exported {count} profiles"
-   },
-   "profileExportEmpty": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "No profiles to export"
-   },
-   "profileImportFailed": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "Import failed: file is not valid JSON"
-   },
-   "profileImported": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "Imported {count} profiles"
-   },
-   "profileImportedSkipped": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "Imported {count} profiles ({skipped} skipped)"
-   },
-   "profileImportEmpty": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "No profiles to import"
-   },
-   "profileImportedName": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "Imported profile"
-   },
-   "profileImportSeq": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "Import {seq}"
-   },
    "needs16floatCanvas": {
       "description": "Localized UI text (Stage 4 / P3-5)",
       "message": " (needs 16float canvas)"

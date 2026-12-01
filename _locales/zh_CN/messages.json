@@ -219,58 +219,6 @@
       "description": "Localized UI text (Stage 4 / P3-5)",
       "message": "请刷新页面后重试（扩展已更新，页面脚本仍是旧版）"
    },
-   "profileOverwritten": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "已覆盖「{name}」"
-   },
-   "profileSaved": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "已保存「{name}」"
-   },
-   "profileSaveFailed": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "保存失败：浏览器存储不可用"
-   },
-   "profileApplied": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "已应用「{name}」"
-   },
-   "profileDeleted": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "已删除「{name}」"
-   },
-   "profileExported": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "已导出 {count} 个配置"
-   },
-   "profileExportEmpty": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "当前没有配置，导出的是空列表"
-   },
-   "profileImportFailed": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "导入失败：文件不是有效的 JSON"
-   },
-   "profileImported": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "已导入 {count} 个配置"
-   },
-   "profileImportedSkipped": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "已导入 {count} 个配置（跳过 {skipped} 项）"
-   },
-   "profileImportEmpty": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "没有可导入的配置"
-   },
-   "profileImportedName": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "导入配置"
-   },
-   "profileImportSeq": {
-      "description": "Localized UI text (Stage 4 / P3-5)",
-      "message": "导入 {seq}"
-   },
    "needs16floatCanvas": {
       "description": "Localized UI text (Stage 4 / P3-5)",
       "message": "（需 16float 画布）"

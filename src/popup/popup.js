@@ -161,19 +161,7 @@
     capturePathList: document.getElementById('capture-path-list'),
     captureStatus: document.getElementById('capture-status'),
     cropTopPx: document.getElementById('crop-top'),
-    profileName: document.getElementById('profile-name'),
-    profileSave: document.getElementById('profile-save'),
-    profileList: document.getElementById('profile-list'),
-    profileExport: document.getElementById('profile-export'),
-    profileImport: document.getElementById('profile-import'),
-    profileFile: document.getElementById('profile-file'),
-    profileHint: document.getElementById('profile-hint'),
   };
-
-  // ★ 配置快照：设置本身自动保存，这里存的是可切换/可导出的快照
-  const PROFILE_KEY = 'hdr_vision_profiles_v1';
-  const MAX_PROFILES = 20;
-  const PROFILE_HINT = '设置本身会自动保存；这里是存成可切换的快照，方便备份、对比和回滚';
 
   let settings = HDRSettings.deepClone(DEFAULT_SETTINGS);
   let advancedDirty = false;  // 高级设置是否有未保存改动
@@ -195,6 +183,13 @@
   function tf(key, fallback, vars) {
     const raw = String(chrome.i18n.getMessage(key) || fallback);
     return raw.replace(/\{(\w+)\}/g, (m, k) => (vars && vars[k] !== undefined ? vars[k] : m));
+  }
+
+  // MM-DD HH:mm 短时间戳：校准记录与保存状态共用（原属配置快照，功能移除后保留）
+  function fmtTime(ts) {
+    const d = new Date(ts || Date.now());
+    const p = (n) => String(n).padStart(2, '0');
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
   }
 
   function applyI18n() {
@@ -258,197 +253,6 @@
     // 预设可能被删除（如 v14 的 twoLayer）；不校验会让按钮全部失去高亮。
     if (key && presets[key]) return key;
     return presets.standard ? 'standard' : '';
-  }
-
-  // ===== 配置快照 =====
-  function fmtTime(ts) {
-    const d = new Date(ts || Date.now());
-    const p = (n) => String(n).padStart(2, '0');
-    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
-  }
-
-  async function readProfiles() {
-    try {
-      const res = await chrome.storage.local.get(PROFILE_KEY);
-      const list = res?.[PROFILE_KEY];
-      return Array.isArray(list) ? list.filter((p) => p && p.id && p.settings) : [];
-    } catch {
-      return [];
-    }
-  }
-
-  async function writeProfiles(list) {
-    try {
-      await chrome.storage.local.set({ [PROFILE_KEY]: list });
-      return true;
-    } catch (e) {
-      console.warn('[HDR Vision] 配置快照写入失败:', e);
-      return false;
-    }
-  }
-
-  let profileHintTimer = null;
-  function flashProfileHint(text) {
-    if (!el.profileHint) return;
-    el.profileHint.textContent = text;
-    el.profileHint.classList.add('setting-desc-strong');
-    if (profileHintTimer) clearTimeout(profileHintTimer);
-    profileHintTimer = setTimeout(() => {
-      el.profileHint.textContent = PROFILE_HINT;
-      el.profileHint.classList.remove('setting-desc-strong');
-    }, 2600);
-  }
-
-  function renderProfiles(list) {
-    if (!el.profileList) return;
-    el.profileList.textContent = '';
-    const sorted = list.slice().sort((a, b) => (b.ts || 0) - (a.ts || 0));
-    for (const p of sorted) {
-      const row = document.createElement('div');
-      row.className = 'profile-item';
-
-      const name = document.createElement('span');
-      name.className = 'profile-name';
-      name.textContent = p.name;
-      name.title = p.name;
-
-      const time = document.createElement('span');
-      time.className = 'profile-time';
-      time.textContent = fmtTime(p.ts);
-
-      const applyBtn = document.createElement('button');
-      applyBtn.type = 'button';
-      applyBtn.className = 'ghost-btn mini';
-      applyBtn.textContent = '应用';
-      applyBtn.addEventListener('click', () => applyProfile(p.id));
-
-      const delBtn = document.createElement('button');
-      delBtn.type = 'button';
-      delBtn.className = 'ghost-btn mini';
-      delBtn.textContent = '删除';
-      delBtn.addEventListener('click', () => deleteProfile(p.id));
-
-      row.append(name, time, applyBtn, delBtn);
-      el.profileList.appendChild(row);
-    }
-  }
-
-  async function saveProfile() {
-    const typed = (el.profileName?.value || '').trim().slice(0, 24);
-    const now = new Date();
-    const fallback = `配置 ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-    const name = typed || fallback;
-
-    const list = await readProfiles();
-    const item = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      name,
-      ts: Date.now(),
-      settings: HDRSettings.deepClone(settings),
-    };
-    const idx = list.findIndex((p) => p.name === name);
-    if (idx >= 0) list[idx] = item;
-    else list.push(item);
-
-    const trimmed = list.sort((a, b) => (b.ts || 0) - (a.ts || 0)).slice(0, MAX_PROFILES);
-    const ok = await writeProfiles(trimmed);
-    renderProfiles(trimmed);
-    if (ok) {
-      if (el.profileName) el.profileName.value = '';
-      flashProfileHint(tf(idx >= 0 ? 'profileOverwritten' : 'profileSaved',
-        idx >= 0 ? '已覆盖「{name}」' : '已保存「{name}」', { name }));
-    } else {
-      flashProfileHint(t('profileSaveFailed', '保存失败：浏览器存储不可用'));
-    }
-  }
-
-  async function applyProfile(id) {
-    const list = await readProfiles();
-    const item = list.find((p) => p.id === id);
-    if (!item) return;
-    settings = normalize(item.settings);
-    render();
-    save();
-    flashProfileHint(tf('profileApplied', '已应用「{name}」', { name: item.name }));
-  }
-
-  async function deleteProfile(id) {
-    const list = await readProfiles();
-    const item = list.find((p) => p.id === id);
-    const next = list.filter((p) => p.id !== id);
-    await writeProfiles(next);
-    renderProfiles(next);
-    if (item) flashProfileHint(tf('profileDeleted', '已删除「{name}」', { name: item.name }));
-  }
-
-  async function exportProfiles() {
-    const list = await readProfiles();
-    const payload = {
-      app: 'HDR Vision',
-      schema: 1,
-      exportedAt: new Date().toISOString(),
-      profiles: list,
-    };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const d = new Date();
-    const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `hdr-vision-profiles-${stamp}.json`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
-    flashProfileHint(list.length
-      ? tf('profileExported', '已导出 {count} 个配置', { count: list.length })
-      : t('profileExportEmpty', '当前没有配置，导出的是空列表'));
-  }
-
-  async function importProfiles(file) {
-    let data;
-    try {
-      data = JSON.parse(await file.text());
-    } catch {
-      flashProfileHint(t('profileImportFailed', '导入失败：文件不是有效的 JSON'));
-      return;
-    }
-    let incoming = [];
-    if (Array.isArray(data)) incoming = data;
-    else if (Array.isArray(data?.profiles)) incoming = data.profiles;
-    else if (data && typeof data === 'object') {
-      incoming = [{ name: t('profileImportedName', '导入配置'), settings: data }];
-    }
-
-    const list = await readProfiles();
-    let added = 0;
-    let skipped = 0;
-    for (const raw of incoming) {
-      const src = raw && typeof raw === 'object' ? (raw.settings ?? raw) : null;
-      if (!src || typeof src !== 'object') { skipped++; continue; }
-      const fallbackName = tf('profileImportSeq', '导入 {seq}', { seq: added + 1 });
-      const name = String(raw.name || fallbackName).trim().slice(0, 24) || fallbackName;
-      const item = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${added}`,
-        name,
-        ts: Date.now(),
-        settings: normalize(src),
-      };
-      const idx = list.findIndex((p) => p.name === name);
-      if (idx >= 0) list[idx] = item;
-      else list.push(item);
-      added++;
-      if (added >= MAX_PROFILES) break;
-    }
-
-    const trimmed = list.sort((a, b) => (b.ts || 0) - (a.ts || 0)).slice(0, MAX_PROFILES);
-    await writeProfiles(trimmed);
-    renderProfiles(trimmed);
-    flashProfileHint(added
-      ? (skipped
-        ? tf('profileImportedSkipped', '已导入 {count} 个配置（跳过 {skipped} 项）', { count: added, skipped })
-        : tf('profileImported', '已导入 {count} 个配置', { count: added }))
-      : t('profileImportEmpty', '没有可导入的配置'));
   }
 
   async function loadSettings() {
@@ -1500,26 +1304,6 @@
       save();
     });
 
-    // ★ 配置快照
-    if (el.profileSave) el.profileSave.addEventListener('click', saveProfile);
-    if (el.profileName) {
-      el.profileName.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          saveProfile();
-        }
-      });
-    }
-    if (el.profileExport) el.profileExport.addEventListener('click', exportProfiles);
-    if (el.profileImport && el.profileFile) {
-      el.profileImport.addEventListener('click', () => el.profileFile.click());
-      el.profileFile.addEventListener('change', async () => {
-        const file = el.profileFile.files && el.profileFile.files[0];
-        if (file) await importProfiles(file);
-        el.profileFile.value = '';
-      });
-    }
-
     // input 只置脏：保存按钮立刻可点，关窗兜底也能写盘；否则输入后直接去点保存，
     // change 还没触发（输入框未失焦），按钮仍是 disabled，点击会被吞掉。
     el.cropTopPx.addEventListener('input', () => {
@@ -2276,12 +2060,6 @@
     } finally {
       // 无论成功、失败还是超时，都必须解锁，否则界面会永久不可点
       document.body.classList.remove('booting');
-    }
-
-    try {
-      renderProfiles(await readProfiles());
-    } catch (e) {
-      console.error('[HDR Vision] 读取预设失败:', e);
     }
 
     try {

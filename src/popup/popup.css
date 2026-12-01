@@ -717,8 +717,7 @@ input[type="checkbox"] {
   -moz-appearance: textfield;
 }
 
-.select-input,
-.text-input {
+.select-input {
   width: 100%;
   margin-top: var(--sp-1);
   padding: 7px 9px;
@@ -732,13 +731,8 @@ input[type="checkbox"] {
   transition: border-color 0.15s;
 }
 
-.select-input:focus,
-.text-input:focus {
+.select-input:focus {
   border-color: var(--accent-dim);
-}
-
-.text-input::placeholder {
-  color: var(--text-muted);
 }
 
 /* 实际白点读数：两种模式共用一条 */
@@ -816,54 +810,6 @@ input[type="checkbox"] {
 }
 
 .calibration-row .ghost-btn {
-  flex: 1;
-}
-
-/* ===== 配置快照 ===== */
-.profile-list {
-  margin-top: var(--sp-2);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.profile-list:empty {
-  display: none;
-}
-
-.profile-item {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: var(--sp-1) var(--sp-2);
-  border-radius: 16px;
-  border: 1px solid var(--border);
-  background: var(--bg-card);
-}
-
-.profile-name {
-  flex: 1;
-  min-width: 0;
-  font-size: var(--fs-md);
-  color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.profile-time {
-  font-size: var(--fs-xs);
-  color: var(--text-muted);
-  flex-shrink: 0;
-}
-
-.profile-actions {
-  display: flex;
-  gap: var(--sp-2);
-  margin-top: var(--sp-2);
-}
-
-.profile-actions .ghost-btn {
   flex: 1;
 }
 
