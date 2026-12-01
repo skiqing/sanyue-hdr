@@ -157,22 +157,34 @@ sha256sum manifest.json package.json src/content/shaders.js tools/baseline/curre
 
 ---
 
-## 6. 清理候选（**仅列候选，未执行删除**）
+## 6. 清理决策（已确认：不删除任何文件）
 
-按个人文件安全规则，以下项目需逐项确认后才可处理；原始资料与核心内容一律不动。
+用户已确认「仅更新归档说明」，即：**文件系统中的任何文件都不删除、不移动、不改名**。
+下面区分「归档包排除」与「磁盘删除」—— 前者只是打归档包时不放进去，原件一律保留。
 
-| 候选 | 体积 | 类型 | 建议 | 理由 |
+| 候选 | 体积 | 类型 | 决策 | 理由 |
 |---|---|---|---|---|
-| `node_modules/` | 45 MB | 依赖缓存 | 归档时排除，不删原目录 | `npm install` 可恢复 |
-| 工作区 `node_modules/` | 2.4 MB | 依赖缓存 | 归档时排除，不删原目录 | 可恢复 |
-| `tools/baseline/1.3.24-preA/` | 424 KB | 派生基线副本 | **待确认** | 与 `1.3.24` 逐像素 0 差异；但它是 1.3.25 改前的验收证据 |
-| `tools/baseline/report-1.3.22.html` | 160 KB | 派生报告 | 归档时排除，保留原件 | `npm run verify` 可重建 |
-| `tools/baseline/band.svg` | 6 KB | 派生图 | 归档时排除，保留原件 | `npm run band` 可重建 |
-| `dist/*.zip`（4 个） | 716 KB | 发布产物 | **建议保留** | 历史发布证据，非缓存 |
-| 工作区 `privacy-policy.html` | 3 KB | 重复文件 | **建议保留** | 原始资料，虽与 docs 版本哈希相同 |
-| 工作区 `crop/` | 7.7 MB | 原始截图 | **建议保留** | 原始资料 |
+| `node_modules/` | 45 MB | 依赖缓存 | 归档包**排除**，磁盘保留 | `npm install` 可恢复 |
+| 工作区 `node_modules/` | 2.4 MB | 依赖缓存 | 归档包**排除**，磁盘保留 | 可恢复 |
+| `tools/baseline/1.3.24-preA/` | 424 KB | 派生基线副本 | 归档包**纳入**，磁盘保留 | 虽与 `1.3.24` 逐像素 0 差异，但它是 1.3.25 改前的验收证据 |
+| `tools/baseline/report-1.3.22.html` | 160 KB | 派生报告 | 归档包**排除**，磁盘保留 | `npm run verify` 可重建 |
+| `tools/baseline/band.svg` | 6 KB | 派生图 | 归档包**排除**，磁盘保留 | `npm run band` 可重建 |
+| `dist/*.zip`（4 个） | 716 KB | 发布产物 | 归档包**纳入**，磁盘保留 | 历史发布证据，非缓存 |
+| 工作区 `privacy-policy.html` | 3 KB | 重复文件 | 归档包**纳入**，磁盘保留 | 原始资料，虽与 docs 版本哈希相同 |
+| 工作区 `crop/` | 7.7 MB | 原始截图 | 归档包**纳入**，磁盘保留 | 原始资料 |
 
-传统临时文件扫描结果：`*.log`、`_*`、`*.tmp`、`*.bak`、`*.orig`、`.DS_Store`、`Thumbs.db`、`*.pyc` —— **均未发现**。
+传统临时文件扫描结果：`*.log`、`_*`、`*.tmp`、`*.bak`、`*.orig`、`.DS_Store`、`Thumbs.db`、`*.pyc` —— **均未发现**，无需清理。
+
+### 归档打包规则
+
+```bash
+# 主仓库归档包：排除依赖缓存与可重建的派生报告
+# 排除：node_modules/、tools/baseline/report-*.html、tools/baseline/band.svg
+# 纳入：.git/（含 7 个 vX.Y.Z tag）、src/、_locales/、icons/、docs/、
+#       tools/（含 8 套基线）、dist/*.zip（4 个）、四个根文件 + ARCHIVE.md
+```
+
+**未执行任何删除操作**；若后续要实际清理，需另行走确认流程（备份 → 回收站 → 分批核对）。
 
 ---
 
@@ -183,7 +195,7 @@ sha256sum manifest.json package.json src/content/shaders.js tools/baseline/curre
 3. **HDR 源是否接入增强链未定**：取决于实际片源是 PQ/HLG 还是 SDR；云顶之弈直播通常是 SDR。
 4. `package-lock.json` 是否纳入归档（影响 `npm ci` 可复现性）。
 5. ~~git tag 命名是否统一~~ —— 已统一为 `vX.Y.Z`，无需确认。
-6. `1.3.24-preA` 基线是否剔除。
+6. ~~`1.3.24-preA` 基线是否剔除~~ —— 已确认保留（归档包纳入，磁盘不删）。
 7. 工作区辅助资料是否与主仓库打同一个归档包。
 8. GitHub remote（`https://github.com/skiqing/sanyue-hdr.git`）在归档环境下是否仍有访问权限。
 9. ~~README 口径过期是否需要更正~~ —— 三处均已更正（见 §3 第 5、6、6b 项）。
@@ -203,7 +215,8 @@ sha256sum manifest.json package.json src/content/shaders.js tools/baseline/curre
 - [ ] 确认归档目录/包命名（消除 1.2.3 vs 1.3.26 不一致）
 - [ ] 确认 `package-lock.json` 是否纳入
 - [x] tag 命名已统一为 `vX.Y.Z`（7 个附注 tag，指向未变）
-- [ ] 确认 `1.3.24-preA` 与派生产物是否剔除
+- [x] 清理决策已确认：不删任何文件，仅归档包排除可重建项（§6）
+- [x] `1.3.24-preA` 保留（归档包纳入）
 - [ ] 确认工作区辅助资料归档范围
 - [ ] 真机目视（1.3.26）
 - [ ] HDR 屏验收（可选，取决于是否有设备）
@@ -211,7 +224,7 @@ sha256sum manifest.json package.json src/content/shaders.js tools/baseline/curre
 ## 9. 待办事项（按优先级）
 
 1. **用户侧真机目视 1.3.26**：重点看 HUD 边缘是否变虚、平坦区颗粒是否变少、细纹理是否变糊。
-2. 确认 §7 的 9 项待决内容，特别是 lockfile、tag 命名、归档范围。
-3. 确认后再决定清理动作；本说明未删除任何文件。
-4. 如需要，更正 README 两处过期口径（属文档改动，不动核心代码）。
+2. 确认 §7 剩余待决内容：`package-lock.json` 是否纳入、工作区辅助资料归档范围、remote 权限。
+3. ~~清理动作~~ —— 已确认不删任何文件，归档包排除规则见 §6。
+4. ~~README 口径更正~~ —— 三处已完成。
 5. 归档完成后在目标机执行 §4.3 + §5 的恢复校验。
