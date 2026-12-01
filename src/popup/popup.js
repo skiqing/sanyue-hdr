@@ -834,6 +834,23 @@
     }
   }
 
+  // ★ 滑块行程按物理余量收窄。
+  //   RANGES.highlightCeiling.max = 25 是 storage 域（峰值上限 2000 ÷ 参考白下限 80），
+  //   直接拿它当滑块上限，推荐值 1.20 会落在最左 0.8%，2400 个档位里鼠标拖不准。
+  //   这里收到 max(2, 余量)：常用区间占满行程，余量不足 2× 时也不把滑块压得太短。
+  //   注意上限值本身没变 —— 渲染端仍按 min(设定, 余量) 夹紧，这里只决定 UI 行程。
+  function ceilingSliderMax(headroom, storageMax) {
+    const h = Number(headroom);
+    if (!isFinite(h) || h <= 0) return storageMax;
+    return Math.min(storageMax, Math.max(2, Math.ceil(h * 100) / 100));
+  }
+
+  function syncCeilingSliderRange(headroom) {
+    if (!el.highlightCeiling) return;
+    const next = String(ceilingSliderMax(headroom, HDRSettings.RANGES.highlightCeiling.max));
+    if (el.highlightCeiling.max !== next) el.highlightCeiling.max = next;
+  }
+
   // ★ 高光上限的「花费 / 额度」读数：你设的值 vs 物理允许的最大值
   //   额度 = 峰值 ÷ SDR 白，夹紧公式必须与渲染端 utils.js 完全一致：
   //   min(max(用户值, 1.0), max(1.0, 余量))
@@ -844,6 +861,10 @@
     const nits = Math.round(HDRSettings.sliderToNits(pct));
     const peak = clampByRange('hdrPeakNits', settings.hdrPeakNits ?? 1000, 1000);
     const requested = clampByRange('highlightCeiling', settings.highlightCeiling ?? 1.2, 1.2);
+    const headroom = peak / Math.max(nits, 1);
+
+    // 三条分支都要同步行程：否则从 8bit 切到 16float 时滑块还停在旧范围上
+    syncCeilingSliderRange(headroom);
 
     if (settings.hdrSourceMode !== 'off') {
       el.highlightCeilingHint.textContent =
@@ -856,7 +877,6 @@
       return;
     }
 
-    const headroom = peak / Math.max(nits, 1);
     const available = Math.max(1.0, headroom);
     const effective = Math.min(requested, available);
     const whiteNits = Math.round(nits * effective);

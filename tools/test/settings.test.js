@@ -2424,6 +2424,29 @@ test('边界：RANGES 放开到物理上界 25，normalize 不再腰斩且仍夹
     '超物理上界仍要夹紧');
 });
 
+test('体验：高光上限滑块行程按物理余量收窄，推荐值不再贴最左端', () => {
+  const fn = loadPopupFn(popup, 'ceilingSliderMax');
+  assert.ok(fn, 'ceilingSliderMax 应存在且可独立执行');
+
+  // 1000 nits ÷ 220 nits = 4.545 → 行程 1.00~4.55
+  assert.equal(fn(1000 / 220, 25), 4.55);
+  const pos = (1.2 - 1) / (4.55 - 1);
+  assert.ok(pos > 0.05, '1.20 应至少占 5% 行程，实际 ' + (pos * 100).toFixed(1) + '%');
+
+  // 余量不足 2× 时保底 2.0，滑块不至于短到无法操作
+  assert.equal(fn(1.82, 25), 2);
+  // 病态余量（参考白被拉到极低）不越 storage 上界
+  assert.equal(fn(200, 25), 25);
+  // 非法输入退回上界，绝不让 max 变成 NaN —— 那会让整个滑块失效
+  assert.equal(fn(NaN, 25), 25);
+  assert.equal(fn(0, 25), 25);
+  assert.equal(fn(undefined, 25), 25);
+
+  const ceilSrc = popup.match(/ {2}function updateCeilingReadout\(\) \{([\s\S]*?)\n {2}\}/);
+  assert.ok(ceilSrc && /syncCeilingSliderRange\(headroom\)/.test(ceilSrc[1]),
+    'updateCeilingReadout 必须同步滑块行程，否则范围永远停在初始 25');
+});
+
 test('P3-7 行为：HDR 源模式写入 uniform 的 mode 字段', () => {
   const R = loadRenderRuntime();
   const out = new Float32Array(R.UNIFORM_FLOATS);
