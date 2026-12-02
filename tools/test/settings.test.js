@@ -24,14 +24,14 @@ function loadShared() {
 // 抽出 popup.js 里的纯函数在沙箱里真正执行，避免只对文案做字符串匹配。
 function loadPopupFn(src, name) {
   const at = src.indexOf(`function ${name}(`);
-  if (at < 0) return null;
+  if (at < 0) throw new Error(`测试锚点丢失：popup.js 里找不到 ${name}()（改名或挪位都会让这里静默失配）`);
   let depth = 0;
   let end = -1;
   for (let i = src.indexOf('{', at); i < src.length; i++) {
     if (src[i] === '{') depth++;
     else if (src[i] === '}' && --depth === 0) { end = i + 1; break; }
   }
-  if (end < 0) return null;
+  if (end < 0) throw new Error(`测试锚点损坏：${name}() 的函数体括号不配对`);
   const ctx = {
     console,
     // bandHint 走 t()/tf()，沙箱里没有 chrome.i18n；按「缺键回退中文」的真实行为补两个桩
@@ -45,8 +45,24 @@ function loadPopupFn(src, name) {
   return ctx.fn;
 }
 
-const ctx = loadShared();
-const S = ctx.HDRSettings;
+/**
+ * 源码文本锚点：按函数名取声明位置。
+ *
+ * 原生 indexOf 找不到时返回 -1，外层 slice(-1) 会切出末尾一个字符，
+ * 断言于是在空串上「通过」或抛出与真正原因无关的错误 —— 一次改名就能连锁
+ * 20 项失败且看不出根因（1.3.29 抽出 buildDiagRows 时就是这样）。这里改成
+ * 找不到立刻指名道姓地失败。
+ */
+function fnAt(src, name) {
+  const needle = '  function ' + name;
+  const at = src.indexOf(needle);
+  assert.ok(at >= 0, '测试锚点丢失：找不到 ' + name + '()（测试按源码文本定位，改名或挪位都会断）');
+  assert.equal(src[at + needle.length], '(',
+    '锚点 ' + name + ' 后面不是 "("，可能匹配到了同名前缀的另一个函数');
+  return at;
+}
+
+const ctx = loadShared();const S = ctx.HDRSettings;
 const sw = read('src/background/service-worker.js');
 const popup = read('src/popup/popup.js');
 const popupHtml = read('src/popup/popup.html');
@@ -237,7 +253,7 @@ test('保存前状态提示使用 error 样式', () => {
 
 // ---------- 行为级：直接驱动保存状态机 ----------
 function makeSaveContext(response, shouldReject = false) {
-  const start = popup.indexOf('  function setSaveState(state, message) {');
+  const start = fnAt(popup, 'setSaveState');
   const end = popup.indexOf('  async function fetchStatus() {');
   assert.ok(start > 0 && end > start, '保存状态机代码块未找到');
   const block = popup.slice(start, end);
@@ -1898,7 +1914,7 @@ test('P2-6 行为：换源与成功后清空失败/退避状态', () => {
 });
 
 function makeQueueSaveContext() {
-  const start = popup.indexOf('  function setSaveState(state, message) {');
+  const start = fnAt(popup, 'setSaveState');
   const end = popup.indexOf('  async function fetchStatus() {');
   const block = popup.slice(start, end);
   assert.ok(start > 0 && end > start);
@@ -2026,7 +2042,7 @@ test('P2-8 SW 行为：写盘按到达顺序执行', async () => {
 
 function makeFetchStatusContext(sendImpl, queryImpl = async () => [{ id: 1 }]) {
   const start = popup.indexOf('  async function fetchStatus() {');
-  const end = popup.indexOf('  function updateStatus(status) {');
+  const end = fnAt(popup, 'updateStatus');
   assert.ok(start > 0 && end > start);
   const block = popup.slice(start, end);
 
@@ -2249,7 +2265,7 @@ test('P3-4：HTML 静态 value 与 schema 默认值一致', () => {
 });
 
 test('P3-5 行为：tf 插值本地化文案，缺键时退回中文', () => {
-  const start = popup.indexOf('  function tf(key, fallback, vars) {');
+  const start = fnAt(popup, 'tf');
   const end = popup.indexOf('\n  }', start) + 4;
   assert.ok(start > 0 && end > start);
   const ctx = {
@@ -2321,6 +2337,19 @@ test('P3-6：package.json 提供 lint/test/check 三个入口', () => {
   const config = read('eslint.config.mjs');
   assert.match(config, /no-undef/);
   assert.match(config, /no-unused-vars/);
+});
+
+test('P3-8：版本号在 manifest / package / CHANGELOG 三处一致', () => {
+  const man = JSON.parse(read('manifest.json'));
+  const pkg = JSON.parse(read('package.json'));
+  assert.equal(man.version, pkg.version,
+    'manifest.json 与 package.json 的版本必须一致：发版时手改两处，漏一处不会被别的测试发现');
+  const log = read('CHANGELOG.md');
+  const quoted = man.version.replace(/\./g, '\\.');
+  assert.match(log, new RegExp('^## \\[' + quoted + '\\]', 'm'),
+    'CHANGELOG 必须有当前版本的条目（发版时把 [未发布] 段转正）');
+  assert.doesNotMatch(log, /^## \[未发布\]/m,
+    '已发版就不该再有 [未发布] 段：它意味着版本号和内容对不上');
 });
 
 test('P3-7：行为测试占比达到出口标准 50%', () => {
@@ -2664,7 +2693,7 @@ test('SDR 同步行为兼容性：旧配置无 calibration 时按默认值处理
 
 test('保存前校准：同值不派生，改动时派生高光上限；写盘统一走 flushSave', async () => {
   const start = popup.indexOf('  // ★ 原「按此值同步系统亮度」按钮的实质工作合并到这里');
-  const end = popup.indexOf('  function save() {');
+  const end = fnAt(popup, 'save');
   assert.ok(start > 0 && end > start);
   const block = popup.slice(start, end);
 
@@ -3071,7 +3100,7 @@ test('取帧方式：位于预设板块下方，且不在高级设置面板内',
 
 test('取帧方式卡片：复用预设样式，选中态与点击行为正确', async () => {
   const start = popup.indexOf('  // 取帧方式卡片：与预设共用 .preset-item 样式');
-  const end = popup.indexOf('  function applyPreset(key) {');
+  const end = fnAt(popup, 'applyPreset');
   assert.ok(start > 0 && end > start);
   const block = popup.slice(start, end);
 
@@ -3141,8 +3170,8 @@ test('系统 SDR 亮度：只保留一个写盘入口，同步按钮已移除', 
 });
 
 test('推荐输入步骤：空值 / 非数字 / 越界分别给出字段错误', () => {
-  const start = popup.indexOf('  function readRecommendedInputs() {');
-  const end = popup.indexOf('  function showRecommendedErrors');
+  const start = fnAt(popup, 'readRecommendedInputs');
+  const end = fnAt(popup, 'showRecommendedErrors');
   assert.ok(start > 0 && end > start);
   const block = popup.slice(start, end);
 
@@ -3323,7 +3352,7 @@ test('护栏②写盘入口去重：同一语义只有一个入口，按钮不�
   assert.equal(writes.length, 1, 'SDR 百分比只能有一个写入点');
 
   // 2. setupListeners 内每个「写字段 + 立即 save」的入口，字段不得重叠
-  const start = popup.indexOf('  function setupListeners() {');
+  const start = fnAt(popup, 'setupListeners');
   const end = popup.indexOf('  // ===== 保存状态机');
   assert.ok(start > 0 && end > start);
   const setup = popup.slice(start, end);
@@ -3460,8 +3489,8 @@ test('状态诊断行为：readDiagnostics 正确区分用户快照/补齐降级
 
 test('诊断块空态自证：连接状态逐种情况给出原因，而不是一排「—」', () => {
   const src = read('src/popup/popup.js');
-  const s = src.indexOf('  function diagFill(');
-  const e = src.indexOf('  function renderDiagnostics()');
+  const s = fnAt(src, 'diagFill');
+  const e = fnAt(src, 'renderDiagnostics');
   assert.ok(s > 0 && e > s, 'buildDiagRows() 必须存在');
   const block = src.slice(s, e);
 
@@ -3547,8 +3576,8 @@ test('诊断块空态自证：连接状态逐种情况给出原因，而不是�
 
 test('绿边检测行：快照/直拷路径不适用，external 未检出只代表可见区', () => {
   const src = read('src/popup/popup.js');
-  const s = src.indexOf('  function diagFill(');
-  const e = src.indexOf('  function renderDiagnostics()');
+  const s = fnAt(src, 'diagFill');
+  const e = fnAt(src, 'renderDiagnostics');
   const block = src.slice(s, e);
 
   const ctx = {
@@ -3814,8 +3843,8 @@ test('P4-2 行为：设置从 popup 写盘、广播到 content、再由 GET_STAT
 });
 
 test('P4-2 行为：依赖缺失随诊断回到 popup 的连接状态行', () => {
-  const start = popup.indexOf('  function diagFill(');
-  const end = popup.indexOf('  function renderDiagnostics()');
+  const start = fnAt(popup, 'diagFill');
+  const end = fnAt(popup, 'renderDiagnostics');
   assert.ok(start > 0 && end > start);
   const block = popup.slice(start, end);
   const ctx = {
@@ -5926,8 +5955,8 @@ test('应用推荐：亮度缺失时回退而不是整份失败', () => {
 });
 
 test('推荐弹窗：峰值必填，亮度留空按当前设置预览并标注来源', () => {
-  const start = popup.indexOf('  function updateRecommendedPreview() {');
-  const end = popup.indexOf('  function openRecommendedDialog() {');
+  const start = fnAt(popup, 'updateRecommendedPreview');
+  const end = fnAt(popup, 'openRecommendedDialog');
   assert.ok(start > 0 && end > start);
   const block = popup.slice(start, end);
 
@@ -6027,8 +6056,8 @@ test('校验行为：推荐层的拒绝理由必须来自校验器，不能各�
 });
 
 test('校验行为：表单与应用同源，指数记法在两边都算格式错误', () => {
-  const start = popup.indexOf('  function readRecommendedInputs() {');
-  const end = popup.indexOf('  function showRecommendedErrors');
+  const start = fnAt(popup, 'readRecommendedInputs');
+  const end = fnAt(popup, 'showRecommendedErrors');
   assert.ok(start > 0 && end > start);
   const ctx = {
     HDRSettings: S,
