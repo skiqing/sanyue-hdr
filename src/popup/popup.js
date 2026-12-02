@@ -320,8 +320,10 @@
   }
 
   // ★ 这个滑块在哪些配置下真的参与渲染
+  //   1.3.32：判据与分层控件同一处（resolveHdrSource）—— auto + SDR 片源时
+  //   并没有「接管 HDR 源」，用设置判会给出错误的理由（结论碰巧对）。
   function sdrSliderRelevant() {
-    if (settings.hdrSourceMode !== 'off') return true;          // 接管 HDR 源：折算 SDR 白
+    if (resolveHdrSource(lastDiag, settings)) return true;      // 接管 HDR 源：折算 SDR 白
     return settings.canvasMode === 'auto' && hdrDisplayActive(); // 16float 画布：决定高光余量
   }
 
@@ -676,7 +678,7 @@
     updateCalibrationStatus();
     if (!el.sdrHint) return;
 
-    if (settings.hdrSourceMode !== 'off') {
+    if (resolveHdrSource(lastDiag, settings)) {
       el.sdrHint.textContent =
         `接管 HDR 源：${nits} nits 是本扩展的 SDR 白，值越大 HDR 画面越暗`;
     } else if (settings.canvasMode === 'auto' && hdrDisplayActive()) {
@@ -728,7 +730,7 @@
     // 三条分支都要同步行程：否则从 8bit 切到 16float 时滑块还停在旧范围上
     syncCeilingSliderRange(headroom);
 
-    if (settings.hdrSourceMode !== 'off') {
+    if (resolveHdrSource(lastDiag, settings)) {
       el.highlightCeilingHint.textContent =
         `HDR 源接管时不读取此值：解码后按「HDR 源输出峰值」${peak} nits 限幅`;
       return;

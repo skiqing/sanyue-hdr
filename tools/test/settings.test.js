@@ -823,8 +823,12 @@ test('1.3.32：分层控件按实测 hdrMode 解禁，auto + SDR 不得置灰', 
   assert.match(popup, /const hdrSrcActive = resolveHdrSource\(lastDiag, settings\);/);
   // 通带文案也是同一判据：解禁控件却写「不执行分层」比置灰更让人困惑
   assert.match(popup, /el\.dualRadiusBand\.textContent = resolveHdrSource\(lastDiag, settings\)/);
-  assert.ok(!/const hdrSrc = settings\.hdrSourceMode !== 'off'/.test(popup),
-    '分层控件的判据不能再直接读设置');
+  // 「HDR 源是否接管」在整个 popup 里只允许有一个判据。
+  // 六处消费者：置灰、通带文案、deband/sharpen 提示、SDR 滑块相关、SDR 提示、高光上限提示。
+  assert.ok(!/settings\.hdrSourceMode !== 'off'/.test(popup),
+    '不应再有按设置判「HDR 源接管」的分支（auto + SDR 会给出错误文案）');
+  assert.ok((popup.match(/resolveHdrSource\(/g) || []).length >= 6,
+    '六处消费者都要走 resolveHdrSource');
   // 诊断到达后要补一次重判，否则首次打开会一直灰到下次整页重绘。
   // 判空必须用 typeof：测试沙箱里没有 settings 绑定，直接引用会在异步回调里抛。
   assert.match(popup, /typeof settings !== 'undefined' && settings &&/);
@@ -2973,8 +2977,13 @@ test('系统 SDR 滑块：不相关配置下禁用，提示不再提同步按钮
   const slider = { value: 35, disabled: false };
   const item = { classList: { toggle() {} } };
   const hint = { textContent: '' };
+  // 这块代码现在走真实的 resolveHdrSource（1.3.32 收敛判据），沙箱里要把它带进来，
+  // 否则 ReferenceError 会伪装成「滑块逻辑坏了」。
+  const resolveHdrSource = loadPopupFn(popup, 'resolveHdrSource');
   const ctx = {
     HDRSettings: S,
+    lastDiag: null,
+    resolveHdrSource,
     settings: { sdrSliderPercent: 35, hdrPeakNits: 1000, hdrSourceMode: 'off', canvasMode: 'auto' },
     el: { sdrSlider: slider, sdrItem: item, sdrHint: hint,
           sdrSliderValue: { textContent: '' }, sdrNits: { textContent: '' } },
