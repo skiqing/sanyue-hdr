@@ -383,21 +383,21 @@
       "description": "System SDR brightness sync (1.2.32)",
       "message": "系统参考白"
    },
-   "capturePathGreenBandHint": {
-      "description": "Green-band hint (1.2.33)",
-      "message": "顶部出现绿色横条时：把这里改成「2D 快照（最兼容）」即可；本项不会被“应用推荐设置”覆盖"
+   "capturePathHint": {
+      "description": "Capture-path symptom hint (1.3.31: 逐帧闪烁也走这里)",
+      "message": "出现逐帧亮点闪烁（高对比边缘最明显），或顶部有绿色横条时：把这里改成「2D 快照（最兼容）」；本项不会被“应用推荐设置”覆盖"
    },
    "recommendedKeepSnapshot": {
-      "description": "Green-band hint (1.2.33)",
-      "message": "当前取帧是「2D 快照」，应用推荐后会保留；这是顶部绿边的兼容设置。"
+      "description": "Capture-path symptom hint (1.3.31)",
+      "message": "当前取帧是「2D 快照」，应用推荐后会保留；这是逐帧闪烁与顶部绿边的兼容设置。"
    },
    "recommendedAutoGreenBand": {
-      "description": "Green-band hint (1.2.33)",
-      "message": "推荐会把取帧设为「自动」；B 站等 AV1/HEVC 源若出现顶部绿边，请手动改回「2D 快照」。"
+      "description": "Capture-path symptom hint (1.3.31)",
+      "message": "推荐会把取帧设为「自动」；若出现逐帧亮点闪烁或顶部绿边（AV1/HEVC 源常见），请手动改回「2D 快照」。"
    },
-   "applyRecommendedGreenBandHint": {
-      "description": "Green-band hint (1.2.33)",
-      "message": "若出现顶部绿边：取帧改 2D 快照"
+    "applyRecommendedGreenBandHint": {
+      "description": "Capture-path symptom hint (1.3.31)",
+      "message": "若出现逐帧闪烁或顶部绿边：取帧改 2D 快照"
    },
    "capturePathTitle": {
       "description": "Capture path cards (1.2.36)",
@@ -417,7 +417,7 @@
    },
    "captureSnapshotDesc": {
       "description": "Capture path cards (1.2.36)",
-      "message": "每帧做一次全画面拷贝，规避顶部绿边；应用推荐不会覆盖"
+      "message": "每帧做一次全画面拷贝，规避逐帧闪烁与顶部绿边；应用推荐不会覆盖"
    },
    "captureCopyName": {
       "description": "Capture path cards (1.2.36)",

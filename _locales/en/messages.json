@@ -383,21 +383,21 @@
       "description": "System SDR brightness sync (1.2.32)",
       "message": "reference white"
    },
-   "capturePathGreenBandHint": {
-      "description": "Green-band hint (1.2.33)",
-      "message": "If a green band appears at the top, switch this to 2D snapshot (most compatible); Apply recommendation will not overwrite it"
+   "capturePathHint": {
+      "description": "Capture-path symptom hint (1.3.31: sparkling also routes here)",
+      "message": "If bright speckles flicker frame to frame (worst on high-contrast edges), or a green band appears at the top: switch this to 2D snapshot (most compatible); Apply recommendation will not overwrite it"
    },
    "recommendedKeepSnapshot": {
-      "description": "Green-band hint (1.2.33)",
-      "message": "Capture is set to 2D snapshot and will be kept after applying; this is the workaround for top green bands."
+      "description": "Capture-path symptom hint (1.3.31)",
+      "message": "Capture is set to 2D snapshot and will be kept after applying; this is the workaround for frame-to-frame speckle and top green bands."
    },
    "recommendedAutoGreenBand": {
-      "description": "Green-band hint (1.2.33)",
-      "message": "The recommendation sets capture to Auto; if a top green band appears on AV1/HEVC sources such as Bilibili, switch back to 2D snapshot."
+      "description": "Capture-path symptom hint (1.3.31)",
+      "message": "The recommendation sets capture to Auto; if bright speckles flicker or a top green band appears (common on AV1/HEVC sources), switch back to 2D snapshot."
    },
    "applyRecommendedGreenBandHint": {
       "description": "Green-band hint (1.2.33)",
-      "message": "If a top green band appears: set capture to 2D snapshot"
+      "message": "If speckle flickers or a top green band appears: set capture to 2D snapshot"
    },
    "capturePathTitle": {
       "description": "Capture path cards (1.2.36)",
@@ -417,7 +417,7 @@
    },
    "captureSnapshotDesc": {
       "description": "Capture path cards (1.2.36)",
-      "message": "One full-frame copy per frame avoids top green bands; Apply recommendation will not overwrite it"
+      "message": "One full-frame copy per frame avoids frame-to-frame speckle and top green bands; Apply recommendation will not overwrite it"
    },
    "captureCopyName": {
       "description": "Capture path cards (1.2.36)",

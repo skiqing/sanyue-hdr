@@ -3096,7 +3096,7 @@ test('推荐输入步骤：弹层、取消与校验入口存在', () => {
   assert.match(popupHtml, /id="recommended-cancel"/);
   assert.match(popupHtml, /id="recommended-error"/);
   assert.match(popupHtml, /id="recommended-capture-note"/);
-  assert.match(popupHtml, /data-i18n="capturePathGreenBandHint"/);
+  assert.match(popupHtml, /data-i18n="capturePathHint"/);
   assert.match(popup, /recommendedKeepSnapshot/);
   assert.match(popup, /recommendedAutoGreenBand/);
   assert.match(popup, /function readRecommendedInputs\(\)/);

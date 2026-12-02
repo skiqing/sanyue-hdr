@@ -404,7 +404,7 @@
         });
       }
       if (result.next.capturePath === 'auto') {
-        text += ' · ' + t('applyRecommendedGreenBandHint', '若出现顶部绿边：取帧改 2D 快照');
+        text += ' · ' + t('applyRecommendedGreenBandHint', '若出现逐帧闪烁或顶部绿边：取帧改 2D 快照');
       }
       el.applyRecommendedStatus.textContent = text;
     }
@@ -590,9 +590,9 @@
     if (el.recommendedCaptureNote) {
       el.recommendedCaptureNote.textContent = settings.capturePath === 'snapshot'
         ? t('recommendedKeepSnapshot',
-          '当前取帧是「2D 快照」，应用推荐后会保留；这是顶部绿边的兼容设置。')
+          '当前取帧是「2D 快照」，应用推荐后会保留；这是逐帧闪烁与顶部绿边的兼容设置。')
         : t('recommendedAutoGreenBand',
-          '推荐会把取帧设为「自动」；B 站等 AV1/HEVC 源若出现顶部绿边，请手动改回「2D 快照」。');
+          '推荐会把取帧设为「自动」；若出现逐帧亮点闪烁或顶部绿边（AV1/HEVC 源常见），请手动改回「2D 快照」。');
     }
     el.recommendedModal.hidden = false;
     document.body.classList.add('modal-open');
