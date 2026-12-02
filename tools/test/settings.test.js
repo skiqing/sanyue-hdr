@@ -555,6 +555,19 @@ test('P3-1 / P3-2：fragment 与 uniform/LUT 单一来源', () => {
   assert.ok(tm.includes('DUAL_BRIGHT.targetWhite'));
 });
 
+test('P3 清理后注释不得再声称 LUT 失败会退回 legacy 曲线', () => {
+  // legacy 曲线已删；真实行为是 useLUT=0 跳过映射。注释说反会让下次维护按错口径改。
+  for (const rel of [
+    'src/content/utils.js', 'src/content/renderers.js',
+    'src/content/tone-lut.js', 'tools/check-shader-parity.js',
+  ]) {
+    assert.doesNotMatch(read(rel), /退回 legacy 曲线|自动退回 legacy 曲线|回退 legacy 曲线|单层 legacy 曲线/,
+      rel + ' 仍在描述已删除的回滚通路');
+  }
+  assert.match(read('src/content/utils.js'), /跳过 BT\.2446a 映射/);
+  assert.match(read('src/content/renderers.js'), /置 useLUT=0，跳过色调映射避免黑屏/);
+});
+
 test('P3-4：content script 已拆分且 manifest 按序加载', () => {
   const names = [
     'core.js', 'shaders.js', 'utils.js', 'tone-lut.js',
@@ -819,6 +832,15 @@ test('1.3.32：分层控件按实测 hdrMode 解禁，auto + SDR 不得置灰', 
   assert.equal(resolve({}, AUTO), true);
   assert.equal(resolve({ video: {} }, AUTO), true);
   assert.equal(resolve(null, OFF), false);
+  // 显式模式优先：弹窗里改了处理方式但 lastDiag 还是旧值时，不能被旧 hdrMode 拉回去
+  const SDR_FORCE = { hdrSourceMode: 'sdr' };
+  const PQ_FORCE = { hdrSourceMode: 'pq' };
+  assert.equal(resolve({ video: { hdrMode: 1 } }, SDR_FORCE), false,
+    '强制 SDR 不能被旧诊断拉回 HDR 口径');
+  assert.equal(resolve({ video: { hdrMode: 0 } }, PQ_FORCE), true,
+    '强制 PQ 不需要等诊断就能判为接管');
+  assert.equal(resolve({ video: { hdrMode: 1 } }, OFF), false,
+    '跳过 HDR 源时旧诊断也必须让路');
 
   // 两个消费者都必须走同一判据，不能各自再读一次设置
   assert.match(popup, /const hdrSrc = resolveHdrSource\(lastDiag, settings\);/);
@@ -834,7 +856,18 @@ test('1.3.32：分层控件按实测 hdrMode 解禁，auto + SDR 不得置灰', 
   // 诊断到达后要补一次重判，否则首次打开会一直灰到下次整页重绘。
   // 判空必须用 typeof：测试沙箱里没有 settings 绑定，直接引用会在异步回调里抛。
   assert.match(popup, /typeof settings !== 'undefined' && settings &&/);
-  assert.match(popup, /typeof updateDualState === 'function'\) updateDualState\(\);/);
+  assert.match(popup, /typeof updateDualState === 'function'\) \{\s*\n\s*updateDualState\(\);/);
+  // M-诊断迟到：同一处还要刷新 SDR 滑块/高光上限/白点读数，不能只重判分层
+  assert.match(popup, /updateDualState\(\);\s*\n\s*if \(typeof updateSdrReadout === 'function'\) updateSdrReadout\(\);\s*\n\s*if \(typeof updateActualWhitePoint === 'function'\) updateActualWhitePoint\(\);/);
+  assert.match(popup, /if \(typeof updateSdrReadout === 'function'\) updateSdrReadout\(\);\s*\n\s*if \(typeof updateActualWhitePoint === 'function'\) updateActualWhitePoint\(\);\s*\n\s*\}\s*\n\s*return status;/,
+    '主路径（未超时）同样要刷新依赖 lastDiag 的读数');
+  // 用户刚改处理方式时，分层控件必须立刻重判，不能等下一次诊断或整页重绘
+  const modeChange = popup.slice(
+    popup.indexOf("el.hdrSourceMode.addEventListener('change'"),
+    popup.indexOf("el.cropTopPx.addEventListener('input'")
+  );
+  assert.match(modeChange, /updateDualState\(\);/,
+    'hdrSourceMode 切换后要立即刷新分层控件的禁用状态');
 });
 
 test('1.3.32 行为：自动源 + 实测 SDR 时，分层的层数/半径/细节真的可操作', () => {
@@ -2079,9 +2112,25 @@ test('P2-8 源码：SW 侧写盘与广播整体排队，读取等队列排空', 
   assert.ok(sw.includes('let _settingsChain = Promise.resolve()'));
   assert.ok(sw.includes('function enqueueSettingsUpdate(settings)'));
   assert.ok(/await enqueueSettingsUpdate\(settings\);/.test(sw));
-  assert.ok(/await _settingsChain;\s*\n\s*return \{ settings: await getSettings\(\) \}/.test(sw));
+  // 1.3.32：读（含迁移写回）也必须入队，不能只在读之前 await 一次队列
+  assert.ok(/function getSettingsQueued\(\)/.test(sw));
+  assert.ok(/return \{ settings: await getSettingsQueued\(\) \}/.test(sw));
+  assert.doesNotMatch(sw, /await _settingsChain;\s*\n\s*return \{ settings: await getSettings\(\) \}/);
   assert.ok(popup.includes('  function save() {'));
   assert.ok(popup.includes('_saveChain.then(() => saveNow())'));
+});
+
+test('工具守卫：check-dual-output 远场采样覆盖 3*BR，无样本时判 FAIL', () => {
+  const s = read('tools/check-dual-output.js');
+  assert.match(s, /const reach = 3 \* BR \+ 4;/);
+  assert.match(s, /BW \/ 2 - reach/);
+  assert.match(s, /farSamples === 0 \|\| side > 0\.012/);
+  assert.doesNotMatch(s, /x <= BW \/ 2 \+ 28;/);
+});
+
+test('工具守卫：probe-knobs 失败文本必须让进程非零退出', () => {
+  const s = read('tools/probe-knobs.js');
+  assert.match(s, /process\.exitCode = \/探测失败\|GPU 初始化失败\|pipeline 创建失败\/\.test\(value\) \? 1 : 0/);
 });
 
 test('P2-8 SW 行为：写盘按到达顺序执行', async () => {
@@ -2124,6 +2173,55 @@ test('P2-8 SW 行为：写盘按到达顺序执行', async () => {
   await Promise.all([p1, p2]);
   assert.equal(maxInFlight, 1, 'SW 侧也不得并发写盘');
   assert.deepEqual(writes, [1, 2]);
+});
+
+test('1.3.32 行为：升级期 GET_SETTINGS 的迁移写回不覆盖并发 SET_SETTINGS', async () => {
+  const store = { hdr_vision_global: { _version: 1, enabled: true, outputGain: 0.5 } };
+  let releaseGet = null;
+  let firstGet = true;
+  const chromeStub = {
+    storage: {
+      local: {
+        get: async () => {
+          if (firstGet) {
+            firstGet = false;
+            await new Promise((r) => { releaseGet = r; });
+          }
+          return { hdr_vision_global: store.hdr_vision_global };
+        },
+        set: async (obj) => Object.assign(store, obj),
+      },
+      onChanged: { addListener: () => {} },
+    },
+    tabs: {
+      query: async () => [{ id: 1, url: 'https://example.com/' }],
+      sendMessage: async () => {},
+      onActivated: { addListener: () => {} },
+      onUpdated: { addListener: () => {} },
+    },
+    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
+    runtime: { onMessage: { addListener: () => {} } },
+  };
+  const c = {
+    chrome: chromeStub, console, Promise, setTimeout, clearTimeout,
+    HDRSettings: S, importScripts: () => {},
+  };
+  c.globalThis = c;
+  vm.createContext(c);
+  vm.runInContext(sw, c);
+
+  const getP = c.handleMessage({ type: 'GET_SETTINGS' });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(releaseGet, 'GET 应已进入 storage.local.get');
+  const next = S.normalizeSettings({});
+  next.outputGain = 1.5;
+  const setP = c.handleMessage({ type: 'SET_SETTINGS', data: { settings: next } });
+  releaseGet();
+  await Promise.all([getP, setP]);
+
+  assert.equal(store.hdr_vision_global.outputGain, 1.5, '迁移写回不得覆盖并发保存');
+  const after = await c.handleMessage({ type: 'GET_SETTINGS' });
+  assert.equal(after.settings.outputGain, 1.5, '后续读取必须拿到用户保存的值');
 });
 
 function makeFetchStatusContext(sendImpl, queryImpl = async () => [{ id: 1 }]) {
@@ -3613,6 +3711,8 @@ test('诊断块空态自证：连接状态逐种情况给出原因，而不是�
     t: (k, f) => f,
     tf: (k, f, vars) => f.replace(/\{(\w+)\}/g, (m, x) => (vars && vars[x] !== undefined ? vars[x] : m)),
   };
+  // buildDiagRows 与控件共用 resolveHdrSource；沙箱只抽了诊断块，要把它带进来。
+  ctx.resolveHdrSource = loadPopupFn(popup, 'resolveHdrSource');
   ctx.globalThis = ctx;
   vm.createContext(ctx);
   vm.runInContext(block + '\nthis.fn = buildDiagRows;', ctx);
@@ -3707,6 +3807,8 @@ test('生效环节必须用实测 hdrMode，而不是 hdrSourceMode 设置', () 
     t: (k, f) => f,
     tf: (k, f, vars) => f.replace(/\{(\w+)\}/g, (m, x) => (vars && vars[x] !== undefined ? vars[x] : m)),
   };
+  // buildDiagRows 与控件共用 resolveHdrSource；沙箱只抽了诊断块，要把它带进来。
+  ctx.resolveHdrSource = loadPopupFn(popup, 'resolveHdrSource');
   ctx.globalThis = ctx;
   vm.createContext(ctx);
   vm.runInContext(block + '\nthis.fn = buildDiagRows;', ctx);
@@ -3734,6 +3836,21 @@ test('生效环节必须用实测 hdrMode，而不是 hdrSourceMode 设置', () 
   assert.match(r.diagChain.value, /分层合成未执行/);
   assert.match(r.diagLayers.value, /未执行（HDR 源接管）/, '两行必须同一口径，不能一边说未执行一边说 2 层');
 
+  // 显式「强制 SDR」不能被刚改设置前的 hdrMode=1 拉回 HDR 口径
+  ctx.settings.hdrSourceMode = 'sdr';
+  r = map();
+  assert.match(r.diagChain.value, /逆色调映射/);
+  assert.ok(!/分层合成未执行/.test(r.diagChain.value));
+  assert.match(r.diagLayers.value, /2 层 · base\/detail/);
+  // 显式 PQ 反过来不需要诊断：hdrMode=0 也要按接管显示
+  ctx.settings.hdrSourceMode = 'pq';
+  ctx.lastDiag.video.hdrMode = 0;
+  r = map();
+  assert.match(r.diagChain.value, /解码（PQ\/HLG）/);
+  assert.match(r.diagLayers.value, /未执行（HDR 源接管）/);
+  ctx.settings.hdrSourceMode = 'auto';
+  ctx.lastDiag.video.hdrMode = 1;
+
   // 渲染异常要能进「管线错误」行，且失败次数单独计数
   ctx.lastDiag.renderError = 'copyExternalImageToTexture: 尺寸不匹配';
   ctx.lastDiag.video.skips = { fail: 241, backoff: 219 };
@@ -3759,6 +3876,8 @@ test('绿边检测行：快照/直拷路径不适用，external 未检出只代�
     t: (k, f) => f,
     tf: (k, f, vars) => f.replace(/\{(\w+)\}/g, (m, x) => (vars && vars[x] !== undefined ? vars[x] : m)),
   };
+  // buildDiagRows 与控件共用 resolveHdrSource；沙箱只抽了诊断块，要把它带进来。
+  ctx.resolveHdrSource = loadPopupFn(popup, 'resolveHdrSource');
   ctx.globalThis = ctx;
   vm.createContext(ctx);
   vm.runInContext(block + '\nthis.fn = buildDiagRows;', ctx);
@@ -4031,6 +4150,8 @@ test('P4-2 行为：依赖缺失随诊断回到 popup 的连接状态行', () =>
     t: (k, f) => f,
     tf: (k, f, vars) => f.replace(/\{(\w+)\}/g, (m, x) => (vars && vars[x] !== undefined ? vars[x] : m)),
   };
+  // buildDiagRows 与控件共用 resolveHdrSource；沙箱只抽了诊断块，要把它带进来。
+  ctx.resolveHdrSource = loadPopupFn(popup, 'resolveHdrSource');
   ctx.globalThis = ctx;
   vm.createContext(ctx);
   vm.runInContext(block + '\nthis.fn = buildDiagRows;', ctx);
@@ -4558,6 +4679,78 @@ test('1.2.55 行为：六条提前返回各自计数，且 _skip 返回 false', 
   assert.match(src, /if \(!this\._noteRenderFailure\(\)\) return this\._skip\('error'\);/);
   assert.doesNotMatch(src, /if \(this\.failed \|\| this\.destroyed\) return false;/,
     '失败/销毁路径必须计数');
+});
+
+test('诊断行为：renderError 在成功出帧与换源后清零，不再永久残留', () => {
+  const R = loadRenderRuntime();
+  const render = R.VideoRenderer.prototype._renderFrame;
+  const okDevice = {
+    createCommandEncoder: () => ({
+      beginRenderPass: () => ({ setPipeline() {}, setBindGroup() {}, draw() {}, end() {} }),
+      finish: () => ({}),
+    }),
+    queue: { submit() {} },
+  };
+  const base = {
+    device: okDevice,
+    context: { getCurrentTexture: () => ({ createView: () => ({}) }) },
+    pipeline: {},
+    canvas: { width: 640, height: 360 },
+    video: {
+      currentSrc: 'https://a/1.mp4', src: '', readyState: 4,
+      videoWidth: 1920, videoHeight: 1080, style: {},
+    },
+    useExternalTexture: false,
+    _hasRenderedOnce: true,
+    _syncSourceState: () => true,
+    _createCopyBindGroup: () => ({}),
+    _skips: { fail: 0, error: 0 },
+  };
+
+  // 已经有一帧成功：旧错误必须在 return true 之前清掉
+  let f = makeVideoRendererStub(R, base);
+  f.renderError = '上一次的瞬时错误';
+  assert.equal(render.call(f), true, '成功路径必须返回 true');
+  assert.equal(f.renderError, '', '成功出帧后不能继续显示旧错误');
+  assert.equal(f._skips.fail, 0);
+
+  // catch 写入 → 恢复设备后再成功，文本必须清掉；失败次数照常累计
+  f = makeVideoRendererStub(R, Object.assign({}, base, {
+    device: { createCommandEncoder() { throw new Error('提交失败'); } },
+    _skips: { fail: 0, error: 0 },
+  }));
+  assert.equal(render.call(f), false);
+  assert.match(f.renderError, /提交失败/);
+  assert.equal(f._skips.fail, 1, '失败计数不能因为清理文本而丢失');
+  f.device = okDevice;
+  assert.equal(render.call(f), true);
+  assert.equal(f.renderError, '');
+
+  // 换源：旧片源的错误不属于新片源
+  f = makeVideoRendererStub(R, Object.assign({}, base, { _skips: { fail: 0, error: 0 } }));
+  f.renderError = 'old source error';
+  f._onSourceChanged();
+  assert.equal(f.renderError, '');
+});
+
+test('1.3.32 行为：HDR 源切到「跳过」时已存在的 renderer 必须销毁', () => {
+  const R = loadRenderRuntime();
+  // probeSource 靠 VideoFrame 判定 HDR；给沙箱一个 PQ 帧
+  R.ctx.VideoFrame = class {
+    constructor() {
+      this.colorSpace = { transfer: 'pq', primaries: 'bt2020' };
+      this.format = '';
+      this.visibleRect = { width: 1920, height: 1080, top: 0 };
+    }
+    close() {}
+  };
+  const auto = S.normalizeSettings({});
+  auto.hdrSourceMode = 'auto';
+  const f = makeVideoRendererStub(R, { settings: auto, sourceIsHDR: true, hdrMode: 1 });
+  const off = S.normalizeSettings({});
+  off.hdrSourceMode = 'off';
+  f.updateSettings(off);
+  assert.equal(f.destroyed, true, '跳过 HDR 源时不能继续用 SDR 路径渲染该视频');
 });
 
 test('1.2.55 行为：回调 30/s、实画 15/s 时，两个率与掉队速率自洽', () => {
@@ -5148,6 +5341,17 @@ test('1.2.64 契约：探针走共享离屏通路、有重试与不裁兜底，�
   assert.equal(R.U.uvOffsetX, 22);
   assert.equal(R.U.uvOffsetY, 23);
   assert.equal(R.U.outputGain, 32);
+  // 1.3.32 回归：探针侧的 UF_* 也必须跟着字段表走。原来写死 24/25/26/27/36，
+  // 删掉四个 legacy 字段后全部错位，而上面的 U.* 断言抓不到它。
+  for (const [alias, field] of [
+    ['UF_EXPOSURE', 'exposureMultiplier'], ['UF_SATURATION', 'saturation'],
+    ['UF_SKIP_SATURATION', 'skipSaturation'], ['UF_UV_SCALE_X', 'uvScaleX'],
+    ['UF_UV_SCALE_Y', 'uvScaleY'], ['UF_UV_OFFSET_X', 'uvOffsetX'],
+    ['UF_UV_OFFSET_Y', 'uvOffsetY'], ['UF_OUTPUT_GAIN', 'outputGain'],
+  ]) {
+    assert.match(renderers, new RegExp('const ' + alias + ' = U\\.' + field + ';'));
+    assert.doesNotMatch(renderers, new RegExp('const ' + alias + ' = \\d+;'));
+  }
   // 失败要重试，最终失败也必须保持「不裁」
   assert.match(renderers, /_padProbeRetries <= 3/);
   assert.match(renderers, /this\._padUV = null;/);
@@ -5202,6 +5406,8 @@ test('诊断面板：有补齐但探针没跑时，不能显示成「否」', ()
     t: (k, f) => f,
     tf: (k, f, vars) => f.replace(/\{(\w+)\}/g, (m, x) => (vars && vars[x] !== undefined ? vars[x] : m)),
   };
+  // buildDiagRows 与控件共用 resolveHdrSource；沙箱只抽了诊断块，要把它带进来。
+  ctx.resolveHdrSource = loadPopupFn(popup, 'resolveHdrSource');
   ctx.globalThis = ctx;
   vm.createContext(ctx);
   vm.runInContext(block + '\nthis.fn = buildDiagRows;', ctx);
@@ -5252,7 +5458,12 @@ test('缺陷审查修复：枚举白名单、诊断不谎报实测、按需启�
   assert.match(popup, /if \(timedOut\) updateStatus\(status\);/);
 
   const controller = read('src/content/controller.js');
-  assert.match(controller, /if \(!navigator\.gpu \|\| this\._deviceLost\) return STATUS\.NO_WEBGPU;/);
+  // M-状态误报：有 WebGPU 时 pipelineError 必须优先于 _deviceLost，
+  // 否则 rebuild 失败（两者同时置位）会被误报成「无 WebGPU」。
+  assert.match(controller, /if \(!navigator\.gpu\) return STATUS\.NO_WEBGPU;/);
+  assert.match(controller, /if \(this\._pipelineError\) return STATUS\.SHADER_ERROR;\s*\n\s*if \(this\._deviceLost\) return STATUS\.NO_WEBGPU;/);
+  assert.match(controller, /this\._pipelineError = 'rebuild：'/,
+    'rebuild 失败必须写入 _pipelineError，不能只置 _deviceLost');
 
   const renderers = read('src/content/renderers.js');
   // 换源先作废旧测量；路径切换必须重算采样窗；读回异常必须 unmap
@@ -5620,7 +5831,7 @@ test('回归 1.3.16 行为：单次绘制闸去重，四处热路径优化结构
 
   const sw = read('src/background/service-worker.js');
   assert.match(sw, /updateBadgeForActiveTab\(settings\);/, 'P4: 写盘后直接用已知 settings 刷 badge');
-  assert.match(sw, /const settings = knownSettings \|\| await getSettings\(\);/);
+  assert.match(sw, /const settings = knownSettings \|\| await getSettingsQueued\(\);/);
   assert.match(sw, /if \(Date\.now\(\) - _lastBadgeSettingsAt < 1000\) return;/);
 
   const utils = read('src/content/utils.js');
@@ -5921,14 +6132,17 @@ test('1.3.23 行为：压缩退化场景必须确定性，否则开/关对比毫
 });
 
 test('1.3.23 行为：噪声判据只在真正放大时报警', () => {
-  // 判据是 rr > 2 才进 warn 列表。用同一套阈值逻辑验证边界，避免把 1.9 倍也说成安全。
-  const judge = (v) => v != null && v > 2;
-  assert.equal(judge(1.99), false, '1.99 倍不报警');
-  assert.equal(judge(2.01), true, '2.01 倍必须报警');
-  assert.equal(judge(null), false, '无基准时不误报');
-
+  // 1.3.32：改用 baseline.js 导出的真实判据与真实预算。原先测试自己写了
+  // `v => v > 2`，把 baseline 的预算改成 100 也照样绿灯。
+  const { NOISE_SCENES, exceedsNoiseBudget } = require(path.join(ROOT, 'tools/baseline.js'));
+  const flat = NOISE_SCENES.find((s) => s.id === 'noise-flat');
+  assert.ok(flat && flat.budget, '缺少 noise-flat 的真实预算');
+  assert.equal(exceedsNoiseBudget(flat.budget.rms - 0.01, 0, flat.budget), false, '预算内不报警');
+  assert.equal(exceedsNoiseBudget(flat.budget.rms + 0.01, 0, flat.budget), true, '超 RMS 预算必须报警');
+  assert.equal(exceedsNoiseBudget(0, 0, flat.budget), false, '无放大不报警');
+  assert.equal(exceedsNoiseBudget(null, null, flat.budget), false, '无基准时不误报');
   // 实测数据点：r=12 的 3 层在平坦区是 5.38 倍，必须落在报警侧
-  assert.equal(judge(5.38), true);
+  assert.equal(exceedsNoiseBudget(5.38, 0, flat.budget), true);
 });
 
 test('1.3.24 行为：base 保底权重按环样本极差门控，硬边不混、低对比纹理全混', () => {
@@ -6379,4 +6593,195 @@ test('P3-12 行为：文案里的 ** 强调标记必须成对', () => {
     }
   }
   assert.deepEqual(bad, []);
+});
+
+// ---------- M 系列：全量代码审查的中优先级 8 项 ----------
+
+/** 按「签名 → 花括号配对」抽类方法，controller.js 的方法不是 function 声明，fnAt 不适用。 */
+function extractMethod(src, signature) {
+  const at = src.indexOf(signature);
+  assert.ok(at >= 0, '测试锚点丢失：' + signature);
+  let d = 0, end = -1;
+  for (let i = src.indexOf('{', at); i < src.length; i++) {
+    if (src[i] === '{') d++;
+    else if (src[i] === '}' && --d === 0) { end = i + 1; break; }
+  }
+  assert.ok(end > at, '花括号配对失败：' + signature);
+  return src.slice(at, end);
+}
+
+test('M-1：ImageRenderer 的 fetch 竞态不得吞掉新渲染请求', () => {
+  const renderers = read('src/content/renderers.js');
+  // 请求被 isFetching 挡住时必须记待渲染标记，而不是静默丢弃
+  assert.match(renderers, /if \(this\.isFetching\) \{\s*\n\s*this\._pendingRender = true;\s*\n\s*return;\s*\n\s*\}/);
+  // fetch 结束后补渲染；补渲染要在 failed/destroyed 时跳过，异步 rejection 要吞掉
+  assert.match(renderers, /if \(this\._pendingRender\) \{\s*\n\s*this\._pendingRender = false;\s*\n\s*if \(!this\.failed && !this\.destroyed\) \{/);
+  assert.match(renderers, /Promise\.resolve\(this\._render\(\)\)\.catch\(\(\) => \{\}\);/);
+  // 构造函数初始化标记
+  assert.match(renderers, /this\._pendingRender = false;\s*\n\s*this\.tier = null;/);
+});
+
+test('M-2 行为：诊断到达（主路径与晚到）都要刷新依赖 lastDiag 的读数', async () => {
+  // 主路径：响应先于超时返回
+  const main = makeFetchStatusContext(async () => ({ status: 'active', diag: { video: { hdrMode: 0 } } }));
+  const calls = { sdr: 0, wp: 0, dual: 0 };
+  main.ctx.settings = { hdrSourceMode: 'auto' };
+  main.ctx.updateDualState = () => { calls.dual++; };
+  main.ctx.updateSdrReadout = () => { calls.sdr++; };
+  main.ctx.updateActualWhitePoint = () => { calls.wp++; };
+  assert.equal(await main.ctx.api.fetchStatus(), 'active');
+  assert.ok(calls.sdr >= 1 && calls.wp >= 1 && calls.dual >= 1,
+    '主路径必须刷新 SDR/白点/分层: ' + JSON.stringify(calls));
+
+  // 晚到：超时先发生，响应在 timedOut=true 之后才到
+  let release = null;
+  const late = makeFetchStatusContext(() => new Promise((res) => {
+    release = () => res({ status: 'active', diag: { video: { hdrMode: 0 } } });
+  }));
+  const lateCalls = { sdr: 0, wp: 0, dual: 0 };
+  late.ctx.settings = { hdrSourceMode: 'auto' };
+  late.ctx.updateDualState = () => { lateCalls.dual++; };
+  late.ctx.updateSdrReadout = () => { lateCalls.sdr++; };
+  late.ctx.updateActualWhitePoint = () => { lateCalls.wp++; };
+  const p = late.ctx.api.fetchStatus();
+  await new Promise((r) => setTimeout(r, 60));  // STATUS_TIMEOUT_MS=30，让超时先赢
+  release();
+  assert.equal(await p, 'no_receiver');
+  assert.deepEqual(late.statuses, ['no_receiver', 'active'], '晚到成功要纠正主状态');
+  assert.ok(lateCalls.sdr >= 1 && lateCalls.wp >= 1 && lateCalls.dual >= 1,
+    '晚到诊断同样必须刷新读数: ' + JSON.stringify(lateCalls));
+});
+
+test('M-3 行为：GET_SETTINGS 迟到响应不得覆盖往返期间到达的新设置', async () => {
+  const content = read('src/content/controller.js');
+  const block = [
+    extractMethod(content, '  async loadSettings()'),
+    extractMethod(content, '  onSettingsUpdated('),
+  ].join('\n');
+
+  let release = null;
+  const ctx = {
+    console,
+    Promise,
+    MESSAGE_TYPES: { GET_SETTINGS: 'GET_SETTINGS' },
+    chrome: {
+      runtime: {
+        sendMessage: () => new Promise((res) => { release = () => res({ settings: { tag: 'stale' } }); }),
+      },
+    },
+  };
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  // 方法简写（async loadSettings() {...}）不是合法顶层语句，必须包进 class
+  // 再从 prototype 上取回普通函数；调用时绑定到测试对象即可。
+  vm.runInContext(
+    'class T {\n' + block + '\n}\n' +
+    'this.loadSettings = T.prototype.loadSettings;\n' +
+    'this.onSettingsUpdated = T.prototype.onSettingsUpdated;',
+    ctx
+  );
+
+  const c = {
+    _settingsGeneration: 0,
+    _settingsQueue: Promise.resolve(),
+    settings: null,
+    videoManager: null,
+    imageManager: null,
+    _doUpdateSettings(s) { this.settings = s; },  // 测试桩：真实实现会走 GPU 路径
+  };
+  c.loadSettings = ctx.loadSettings;
+  c.onSettingsUpdated = ctx.onSettingsUpdated;
+
+  const p = c.loadSettings();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(release, '应已发出 GET_SETTINGS 并挂起');
+  c.onSettingsUpdated({ tag: 'fresh' });          // 往返期间的 SETTINGS_UPDATED 广播
+  release();
+  await p;
+  assert.equal(c.settings.tag, 'fresh', '迟到的旧响应不得覆盖新设置');
+  assert.equal(c._settingsGeneration, 1, '广播应使代次 +1');
+
+  // 对照：无并发时正常路径仍要把响应落到 this.settings 并通知 manager
+  const ctx2 = {
+    console,
+    Promise,
+    MESSAGE_TYPES: { GET_SETTINGS: 'GET_SETTINGS' },
+    chrome: { runtime: { sendMessage: async () => ({ settings: { tag: 'direct' } }) } },
+  };
+  ctx2.globalThis = ctx2;
+  vm.createContext(ctx2);
+  vm.runInContext(
+    'class T2 {\n' + block + '\n}\n' +
+    'this.loadSettings = T2.prototype.loadSettings;',
+    ctx2
+  );
+  const applied = [];
+  const c2 = {
+    _settingsGeneration: 0,
+    _settingsQueue: Promise.resolve(),
+    settings: null,
+    videoManager: { updateSettings: (s) => applied.push('video:' + s.tag) },
+    imageManager: { updateSettings: (s) => applied.push('image:' + s.tag) },
+  };
+  c2.loadSettings = ctx2.loadSettings;
+  await c2.loadSettings();
+  assert.equal(c2.settings.tag, 'direct');
+  assert.deepEqual(applied, ['video:direct', 'image:direct']);
+});
+
+test('M-4：SW 必须在 settings-schema 之前加载 tone-math', () => {
+  const a = sw.indexOf("importScripts('../shared/tone-math.js')");
+  const b = sw.indexOf("importScripts('../shared/settings-schema.js')");
+  assert.ok(a >= 0, 'SW 缺少 tone-math 的 importScripts，legacy 折算会走硬编码兜底');
+  assert.ok(b > a, 'tone-math 必须先于 settings-schema（后者依赖 HdrToneMath）');
+});
+
+test('M-5 行为：rebuild 失败必须报 shader_error，不得谎报 no_webgpu', () => {
+  const h = loadControllerHarness(async (adapter) => adapter);
+  const c = new h.Ctrl();
+  c.settings = { enabled: true };
+  c._deviceLost = true;
+  c._pipelineError = null;
+  assert.equal(c.getStatus(), 'NO_WEBGPU', '纯 device lost（无 pipeline 错误）仍是无 WebGPU');
+  c._pipelineError = 'rebuild：createShaderModule failed';
+  assert.equal(c.getStatus(), 'SHADER_ERROR', '有 pipeline 错误时必须如实上报真实原因');
+});
+
+test('M-6 行为：baseline --threshold 非法必须非零退出；长度/噪声守卫存在', () => {
+  const { spawnSync } = require('child_process');
+  const r = spawnSync(process.execPath,
+    [path.join(ROOT, 'tools/baseline.js'), '--threshold', 'abc'],
+    { encoding: 'utf8' });
+  assert.notEqual(r.status, 0, 'NaN 阈值会让所有比较恒 false，必须拦下');
+  assert.match(String(r.stderr) + String(r.stdout), /threshold 需要一个 > 0 的有限数/);
+
+  const baseline = read('tools/baseline.js');
+  assert.match(baseline, /SIZE-MISMATCH/, 'raw16 长度不等必须显式报错，不能让 NaN 假绿');
+  assert.match(baseline, /if \(!Number\.isFinite\(args\.threshold\) \|\| args\.threshold <= 0\)/);
+  assert.match(baseline, /process\.exitCode = 1;\s*\n\s*\} else \{\s*\n\s*console\.log\('全部档位的 ÷off 都在预算内/,
+    '噪声超预算必须设退出码，否则「越界即回归」只是注释');
+});
+
+test('M-7：GPU 工具链不得再用固定端口，且必须清理进程树与临时目录', () => {
+  const harness = read('tools/lib/gpu-harness.js');
+  assert.match(harness, /function freePort\(\)/);
+  assert.match(harness, /opts\.port === undefined \? await freePort\(\) : opts\.port/);
+  assert.doesNotMatch(harness, /94\d\d/, '不得再写死 9417~9421 调试端口');
+  assert.match(harness, /taskkill/, 'Windows 必须用 taskkill 杀整棵进程树');
+  assert.match(harness, /fs\.rmSync\(tmp, \{ recursive: true, force: true \}\)/,
+    '临时目录（页面 + profile）必须清理');
+  // 四个调用方不得再传固定端口
+  for (const f of ['tools/baseline.js', 'tools/check-shader-parity.js',
+    'tools/check-dual-output.js', 'tools/probe-knobs.js']) {
+    const s = read(f);
+    assert.doesNotMatch(s, /port:\s*PORT/, f + ' 不得传固定端口');
+    assert.doesNotMatch(s, /const PORT = 94\d+;/, f + ' 不得再定义固定端口');
+  }
+});
+
+test('M-8：parity 判据必须按 half ULP，不得回退到 8bit 码值容差', () => {
+  const parity = read('tools/check-shader-parity.js');
+  assert.match(parity, /Math\.floor\(Math\.log2\(ref\)\) - 10/, 'half 的 1 ULP 口径');
+  assert.match(parity, /maxUlp <= 1/, '判定上限 1 ULP');
+  assert.doesNotMatch(parity, /1 \/ 255/, '固定 1/255 容差会在暗部放过近百个 ULP');
 });

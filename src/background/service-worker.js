@@ -1,4 +1,8 @@
 // Phase 0 / P0-2：默认值、预设、版本号、迁移逻辑只在 settings-schema.js 定义一份。
+// M-SW tone-math：settings-schema 的 legacy 字段折算（resolveTargets）依赖
+// HdrToneMath。SW 不加载它时走硬编码兜底，同一份旧配置在 SW 与弹窗/渲染端
+// 算出不同的目标中调，迁移结果与设计口径不一致。
+importScripts('../shared/tone-math.js');
 importScripts('../shared/settings-schema.js');
 const {
   CURRENT_SETTINGS_VERSION,
@@ -43,6 +47,15 @@ async function saveSettings(settings) {
 // 读取也要等队列排空，避免读到旧值后广播出去。
 let _settingsChain = Promise.resolve();
 
+// 1.3.32：getSettings() 在版本不匹配时会写回迁移结果。这个读改写必须和
+// SET_SETTINGS 互斥，否则升级后并发保存会被旧配置的迁移结果整体覆盖。
+// 把整个读操作作为队列里的一个 job，返回它的结果，同时让后续写等待它。
+function getSettingsQueued() {
+  const job = _settingsChain.then(() => getSettings());
+  _settingsChain = job.catch(() => {});
+  return job;
+}
+
 // 1.3.16 / P4：SET_SETTINGS 写盘后已经持有 settings，直接用它刷 badge。
 // 同一次写入还会触发 storage.onChanged，1 秒窗口内跳过，避免第二次
 // tabs.query + getSettings。外部改 storage 仍由 onChanged 正常处理。
@@ -75,9 +88,8 @@ async function handleMessage(message, sender) {
   const { type, data } = message;
   switch (type) {
     case MESSAGE_TYPES.GET_SETTINGS:
-      // P2-8：读之前等写队列排空，避免读到写入前的旧配置
-      await _settingsChain;
-      return { settings: await getSettings() };
+      // P2-8 / 1.3.32：读（含必要的迁移写回）整体入队，与并发写互斥
+      return { settings: await getSettingsQueued() };
     case MESSAGE_TYPES.SET_SETTINGS: {
       const { settings } = data || {};
       if (!settings) return { error: 'Settings are required' };
@@ -137,7 +149,7 @@ async function updateBadgeForActiveTab(knownSettings) {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id) return;
-    const settings = knownSettings || await getSettings();
+    const settings = knownSettings || await getSettingsQueued();
     if (settings.enabled) {
       await chrome.action.setBadgeText({ text: '', tabId: tab.id });
     } else {

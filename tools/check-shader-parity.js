@@ -4,9 +4,9 @@
  *
  * 两者在同一个测试页里使用：
  *   - 同一张 1x1 输入纹理（多个颜色）
- *   - 同一份 uniform（8bit 画布、单层 legacy 曲线、双层关闭）
+ *   - 同一份 uniform（8bit 画布、LUT 单层映射、双层关闭）
  *   - 同一目标格式 rgba16float
- * 读回像素后逐半精度值比对，最大差应当为 0（或至多 1 个 half ULP）。
+ * 读回像素后逐半精度值比对，差异按 half ULP 口径判定（>1 ULP 即 FAIL）。
  *
  * 用法：node tools/check-shader-parity.js
  * 退出码：0 = 一致，1 = 不一致 / 环境不支持
@@ -21,7 +21,6 @@ const { runInChrome } = require('./lib/gpu-harness');
 
 const ROOT = path.resolve(__dirname, '..');
 const SRC = path.join(ROOT, 'src', 'content', 'shaders.js');
-const PORT = 9417;
 
 function extractShaders() {
   const src = fs.readFileSync(SRC, 'utf8');
@@ -129,19 +128,26 @@ window.__run = async function () {
     }
 
     const colors = [[255, 255, 255], [204, 128, 51], [64, 64, 64], [0, 0, 0]];
-    let maxDiff = 0;
+    let maxUlp = 0;
     for (const c of colors) {
       const a = await render(pipes.copy, c);
       const b = await render(pipes.image, c);
-      const d = Math.max(...a.map((v, i) => Math.abs(v - b[i])));
-      maxDiff = Math.max(maxDiff, d);
+      // M-容差：逐通道换算成 half ULP 再比。旧的固定 1/255 是 8bit 码值口径，
+      // 在 1.0 附近≈1 个 ULP 还说得过去，但在 0.1 附近能放过近百个 ULP 的
+      // 差异，parity 就失去意义了。half 的 1 ULP = 2^(floor(log2|v|) - 10)。
+      const ulp = Math.max(...a.map((v, i) => {
+        const ref = Math.max(Math.abs(v), Math.abs(b[i]));
+        const oneUlp = ref === 0 ? 2 ** -24 : 2 ** (Math.floor(Math.log2(ref)) - 10);
+        return Math.abs(v - b[i]) / oneUlp;
+      }));
+      maxUlp = Math.max(maxUlp, ulp);
       log.push('  输入 ' + c.join(',') +
         '  copy=[' + a.map(x => x.toFixed(4)).join(',') + ']' +
         '  image=[' + b.map(x => x.toFixed(4)).join(',') + ']' +
-        '  最大差 ' + d.toExponential(2));
+        '  最大差 ' + ulp.toFixed(2) + ' ULP');
     }
-    log.push('最大逐点差: ' + maxDiff.toExponential(3));
-    log.push(maxDiff <= 1 / 255 ? '一致（PASS）' : '不一致（FAIL）');
+    log.push('最大逐点差: ' + maxUlp.toFixed(2) + ' half ULP');
+    log.push(maxUlp <= 1 ? '一致（PASS）' : '不一致（FAIL）');
     return log.join('\\n');
   } catch (e) {
     return '验证失败: ' + (e && e.stack ? e.stack : String(e));
@@ -153,7 +159,6 @@ window.__run = async function () {
 async function main() {
   const shaders = extractShaders();
   const text = await runInChrome(buildPage(shaders), 'window.__run()', {
-    port: PORT,
     warmupMs: 2000,
     timeoutMs: 120000,
   });

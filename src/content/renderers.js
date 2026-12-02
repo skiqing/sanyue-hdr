@@ -29,15 +29,17 @@ const EXTERNAL_RETRY_MAX_MS = 600000;
 //   绿线留着、画面整体上移 8 行。顺序改回：像素实测 → 16 对齐推算 → 不裁。
 const PAD_PROBE_COLS = 32;
 const PAD_PROBE_ROWS = 32;
-// uniform 数组下标（顺序由 shaders.js 的 UNIFORM_FIELDS 决定，测试钉住）
-const UF_EXPOSURE = 0;
-const UF_SATURATION = 1;
-const UF_SKIP_SATURATION = 3;
-const UF_UV_SCALE_X = 24;
-const UF_UV_SCALE_Y = 25;
-const UF_UV_OFFSET_X = 26;
-const UF_UV_OFFSET_Y = 27;
-const UF_OUTPUT_GAIN = 36;
+// uniform 数组下标：直接取 shaders.js 的 U.*，不再写死数字。
+// 1.3.32 删掉四个 legacy 字段后，24..27 / 36 被其它字段占用；探针曾因此把
+// UV 窗口写进 sharpen/outputIsHDR，整帧缩成 32×32 读，绿边检测上下双裁。
+const UF_EXPOSURE = U.exposureMultiplier;
+const UF_SATURATION = U.saturation;
+const UF_SKIP_SATURATION = U.skipSaturation;
+const UF_UV_SCALE_X = U.uvScaleX;
+const UF_UV_SCALE_Y = U.uvScaleY;
+const UF_UV_OFFSET_X = U.uvOffsetX;
+const UF_UV_OFFSET_Y = U.uvOffsetY;
+const UF_OUTPUT_GAIN = U.outputGain;
 
 // ★ 1.2.54：落后速率的测量窗口。
 //   太短时整数帧的抖动会被读成掉队（±1 帧 / 2s = ±0.5 帧/秒）；
@@ -166,7 +168,7 @@ class VideoRenderer {
     // ★ 面板口径：fail = 渲染抛异常的次数。原来这类失败只在 catch 里 warn 一次，
     //   跳帧原因里一条不留，面板只剩「退避 N」——原因被完全吞掉。
     this._skips = { dead: 0, backoff: 0, nodev: 0, nosize: 0, notready: 0, source: 0, error: 0, fail: 0 };
-    this.renderError = null;
+    this.renderError = '';
     this._winDrawn0 = 0;
     this._winPresented0 = 0;
     // ★ 1.2.54：落后速率。绝对差（presented - drawn）里含启动阶段漏画的固定
@@ -800,6 +802,14 @@ class VideoRenderer {
       ? 0
       : resolveHDRMode(settings, this.probe);
 
+    // 1.3.32：用户把 HDR 源处理改成「跳过」时，已经存在的渲染器必须交回管理器。
+    // 只把 hdrMode 置 0 会让扩展继续用 SDR 路径处理 HDR 帧 —— 与用户选择相反。
+    // destroy() 会经 onDestroyed 让 manager 移除条目并恢复原视频。
+    if (this.sourceIsHDR && this.hdrMode === 0 && shouldSkipHDRSource(settings)) {
+      this.destroy();
+      return;
+    }
+
     // P2-1：hdrMode 决定 copy 路径用 rgba16float 还是 rgba8unorm 承接。
     // 从「跳过」切到「接管 PQ」时若不解除格式锁，10bit 信号会被继续塞进
     // rgba8unorm → PQ 量化成 8bit，暗部出现明显色带。纹理本身会按新格式
@@ -854,7 +864,7 @@ class VideoRenderer {
     x.inputBT2020 = this.probe?.bt2020 === true;
     x.sourceTexelWidth = srcW > 0 ? 1 / srcW : 0;
     x.sourceTexelHeight = srcH > 0 ? 1 / srcH : 0;
-    // 指纹不变时 update 是空操作；上传失败时自动退回 legacy 曲线
+    // 指纹不变时 update 是空操作；上传失败时置 useLUT=0，跳过色调映射避免黑屏
     x.lutReady = this.shared?.toneLut
       ? this.shared.toneLut.update(this.settings.bt2446a) : false;
     return x;
@@ -1984,6 +1994,9 @@ class VideoRenderer {
     this._failureSince = 0;
     this._backoffUntil = 0;
     this._backoffCount = 0;
+    // 诊断口径：失败文本只描述「当前」的错误。成功画出一帧或换源后必须清掉，
+    // 否则一次瞬时异常会永久挂在面板上，看起来像一直在报错。
+    this.renderError = '';
   }
 
   // ★ 1.2.55：跳帧计数。返回 false 的每条路径都要留痕，否则「少画了 N 帧」
@@ -2228,6 +2241,9 @@ class ImageRenderer {
     this.failed = false;
     this.destroyed = false;
     this.isFetching = false;
+    // M-图片竞态：isFetching 期间到来的渲染请求（换 src / resize）会被挡掉，
+    // 记一个待渲染标记，fetch 结束后补一次渲染，否则新图会一直停在隐藏态。
+    this._pendingRender = false;
     this.tier = null;
     this.lastRenderedSrc = null;
     this._drawUniformData = null;
@@ -2546,7 +2562,10 @@ class ImageRenderer {
   async _render() {
     if (this.failed || this.destroyed) return;
     if (!this.device || !this.pipeline || !this.canvas || !this.context) return;
-    if (this.isFetching) return;
+    if (this.isFetching) {
+      this._pendingRender = true;
+      return;
+    }
 
     const image = this.image;
     if (!image.naturalWidth || !image.naturalHeight) return;
@@ -2649,6 +2668,16 @@ class ImageRenderer {
       this._fail();
     } finally {
       this.isFetching = false;
+      // M-图片竞态：fetch 期间到来的渲染请求（换图 / resize / 设置变更）刚才被
+      // isFetching 挡掉。三个丢弃分支（元素更换 / src 变化 / 目标尺寸变化）以及
+      // 请求被挡两种情况都统一在这里补渲染；补渲染自身是异步的，若期间又有新
+      // 请求会再次置位 _pendingRender，不会丢。
+      if (this._pendingRender) {
+        this._pendingRender = false;
+        if (!this.failed && !this.destroyed) {
+          Promise.resolve(this._render()).catch(() => {});
+        }
+      }
     }
   }
 

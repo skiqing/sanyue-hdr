@@ -14,7 +14,6 @@
 const { extractShader, runInChrome } = require('./lib/gpu-harness');
 const { GPU_PAGE_HELPERS } = require('./lib/gpu-page');
 
-const PORT = 9419;
 
 function buildPage(spec) {
   return `<!DOCTYPE html><html><body><pre id="out">pending</pre><script type="module">
@@ -212,8 +211,10 @@ window.__run = async function () {
 async function main() {
   const spec = extractShader();
   const html = buildPage(spec);
-  const value = await runInChrome(html, 'window.__run()', { port: PORT, warmupMs: 2000 });
+  const value = await runInChrome(html, 'window.__run()', { warmupMs: 2000 });
   console.log(value);
+  // 页面把异常包成文本返回；不设退出码会让 check 链在 GPU 完全不可用时仍然全绿。
+  process.exitCode = /探测失败|GPU 初始化失败|pipeline 创建失败/.test(value) ? 1 : 0;
 }
 
 main().catch((e) => { console.error(e.message); process.exit(1); });

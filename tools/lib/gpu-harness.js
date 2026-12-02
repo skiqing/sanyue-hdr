@@ -16,6 +16,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const vm = require('vm');
+const net = require('net');
 const { spawn } = require('child_process');
 
 const ROOT = path.resolve(__dirname, '..', '..');
@@ -64,6 +65,19 @@ function extractShader() {
   return ctx.out;
 }
 
+// M-端口：每次取空闲端口。固定端口被上次异常退出残留的 Chrome 占住时，
+// 新进程会连到错误实例上，结果不可复现甚至假绿（check-wgsl 已先改，这里对齐）。
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const port = server.address().port;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
 /**
  * 在无头 Chrome 里执行 pageHtml 中的 expression。
  * @param {string} pageHtml  完整 HTML（含 <script>）
@@ -72,7 +86,7 @@ function extractShader() {
  * @returns {Promise<any>} expression 的返回值（returnByValue）
  */
 async function runInChrome(pageHtml, expression, opts = {}) {
-  const port = opts.port || 9420;
+  const port = opts.port === undefined ? await freePort() : opts.port;
   const warmupMs = opts.warmupMs === undefined ? 2000 : opts.warmupMs;
   const timeoutMs = opts.timeoutMs || 120000;
 
@@ -133,9 +147,20 @@ async function runInChrome(pageHtml, expression, opts = {}) {
     return r.result.result.value;
   } finally {
     try { ws && ws.close(); } catch { /* ignore */ }
-    try { chrome.kill(); } catch { /* ignore */ }
-    setTimeout(() => { try { chrome.kill('SIGKILL'); } catch { /* ignore */ } }, 1500).unref();
+    // M-清理：Windows 上 chrome.kill() 只杀父进程，渲染子进程会残留并占住
+    // 调试端口，下一次运行可能连到错误实例。用 taskkill 杀整棵进程树。
+    try {
+      if (process.platform === 'win32' && chrome.pid) {
+        spawn('taskkill', ['/PID', String(chrome.pid), '/T', '/F'], { stdio: 'ignore' });
+      } else {
+        chrome.kill();
+        setTimeout(() => { try { chrome.kill('SIGKILL'); } catch { /* ignore */ } }, 1500).unref();
+      }
+    } catch { /* ignore */ }
+    await sleep(200);
+    // M-清理：临时目录（page.html + profile）必须删除，否则每次运行泄漏磁盘。
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
   }
 }
 
-module.exports = { ROOT, findChrome, extractShader, runInChrome, sleep };
+module.exports = { ROOT, findChrome, extractShader, runInChrome, freePort, sleep };

@@ -31,7 +31,6 @@ const { encodePNG } = require('./lib/png');
 const { GPU_PAGE_HELPERS } = require('./lib/gpu-page');
 
 const OUT_ROOT = path.join(__dirname, 'baseline');
-const PORT = 9421;
 const Q = 4096;
 
 // ---------------- 场景 / 档位（node 侧定义，源码注入页面执行） ----------------
@@ -94,6 +93,14 @@ const BASE = {
   hdrSourceMode: 0, inputTransfer: 0, inputBT2020: 0,
   refWhiteNits: 220, displayPeakNits: 1000, frameSeed: 0,
 };
+
+// 噪声预算判据：ratio 用 off 作分母（历史 ÷d0 的数字偏高，不可混）。
+// 每个场景有自己的 {rms, grad} 预算，不能用全局 >2 代替 —— 那会让这条护栏形同虚设。
+function exceedsNoiseBudget(rmsRatio, gradRatio, budget) {
+  const b = budget || { rms: 2, grad: 2 };
+  return (rmsRatio != null && rmsRatio > b.rms) ||
+         (gradRatio != null && gradRatio > b.grad);
+}
 
 // 四个档位覆盖 B 组改动的全部作用面：
 //   sdr-2l / sdr-4l       SDR 源主路径，1.3.21 的探针与 M1/M2 全在这
@@ -474,7 +481,7 @@ function shaderHash(spec) {
 }
 
 async function renderPage(spec) {
-  const res = await runInChrome(pageSource(spec), 'window.__render()', { port: PORT, warmupMs: 2000, timeoutMs: 180000 });
+  const res = await runInChrome(pageSource(spec), 'window.__render()', { warmupMs: 2000, timeoutMs: 180000 });
   if (!res) throw new Error('页面没有返回值');
   if (res.error) throw new Error('渲染失败: ' + res.error);
   return res;
@@ -974,11 +981,13 @@ async function runNoise(shaderSpec, args, pkg) {
         const v = M['r' + r + '-' + id][sc.id];
         const rr = off.rms > 1e-9 ? v.rms / off.rms : null;
         const rg = off.maxGrad > 1e-9 ? v.maxGrad / off.maxGrad : null;
-        if (rr != null && rr > bud.rms) {
-          warn.push(sc.id + ' r=' + r + ' ' + label + ' RMS ×' + rr.toFixed(2) + '（预算 ' + bud.rms.toFixed(2) + '）');
-        }
-        if (rg != null && rg > bud.grad) {
-          warn.push(sc.id + ' r=' + r + ' ' + label + ' 梯度 ×' + rg.toFixed(2) + '（预算 ' + bud.grad.toFixed(2) + '）');
+        if (exceedsNoiseBudget(rr, rg, bud)) {
+          if (rr != null && rr > bud.rms) {
+            warn.push(sc.id + ' r=' + r + ' ' + label + ' RMS ×' + rr.toFixed(2) + '（预算 ' + bud.rms.toFixed(2) + '）');
+          }
+          if (rg != null && rg > bud.grad) {
+            warn.push(sc.id + ' r=' + r + ' ' + label + ' 梯度 ×' + rg.toFixed(2) + '（预算 ' + bud.grad.toFixed(2) + '）');
+          }
         }
         console.log(''.padEnd(16) + label.padEnd(8) + v.rms.toFixed(5).padEnd(11) +
           mark(rr, bud.rms).padEnd(9) + v.maxGrad.toFixed(5).padEnd(11) +
@@ -1014,6 +1023,8 @@ async function runNoise(shaderSpec, args, pkg) {
     console.log('  预算 = 1.3.29 实测的两档半径较高值 + 8~12%，越界即回归；');
     console.log('  主动优化后随基线重抓一起下调，上限只降不升。');
     console.log('  这些档位在压缩源上会把噪声/块边界一起放大，用户会看到「颗粒跳动」或「块状网格」。');
+    // M-漏检：注释里写着「越界即回归」，但只打警告不设退出码，CI 永远绿。
+    process.exitCode = 1;
   } else {
     console.log('全部档位的 ÷off 都在预算内（1.3.30 起改以此为准，历史数字是 ÷d0，读数偏高）。');
   }
@@ -1037,6 +1048,11 @@ function updatePointer(tag, capturedAt) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  // M-漏检：--threshold abc 解析成 NaN，所有「d > NaN」比较恒 false，
+  // check 会输出「全部在阈值内」的假绿。这里必须拦下。
+  if (!Number.isFinite(args.threshold) || args.threshold <= 0) {
+    throw new Error('--threshold 需要一个 > 0 的有限数，得到: ' + args.threshold);
+  }
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   const shaderSpec = extractShader();
 
@@ -1133,6 +1149,13 @@ async function main() {
     const buf = fs.readFileSync(rawPath);
     const base = new Uint16Array(buf.buffer, buf.byteOffset, buf.byteLength / 2);
     const cur = toRaw16(decodeF32(f.data));
+    // M-漏检：长度不等时 base[i] 为 undefined，d=NaN，所有比较恒 false，
+    // 超出部分被静默忽略 —— 必须显式报错，不能让 NaN 假绿。
+    if (base.length !== cur.length) {
+      rows.push([f.name, 'SIZE-MISMATCH', '-', base.length + '≠' + cur.length]);
+      failed++;
+      continue;
+    }
     let maxD = 0, maxIdx = -1, over = 0;
     for (let i = 0; i < cur.length; i++) {
       const d = Math.abs(cur[i] - base[i]) / Q;
@@ -1177,4 +1200,9 @@ async function main() {
   console.log('结论: 全部在阈值内 —— 改动没有产生可见偏移。');
 }
 
-main().catch((e) => { console.error(e.message); process.exit(1); });
+// require 时只导出纯判据，不启动 Chrome（测试要直接验证真实预算函数）。
+if (require.main === module) {
+  main().catch((e) => { console.error(e.message); process.exit(1); });
+}
+
+module.exports = { NOISE_SCENES, exceedsNoiseBudget };

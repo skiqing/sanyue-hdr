@@ -14,6 +14,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
+const fs = require('fs');
 
 const ROOT = path.resolve(__dirname, '../..');
 const verify = require(path.join(ROOT, 'tools/verify-baseline.js'));
@@ -40,4 +41,13 @@ test('行为：不指定 --tags 时跟随磁盘实存目录，不内置任何默
   // 仓库里至少要能凑出两个可用基线，否则默认路径必然抛「可用基线不足两个」
   const tags = verify.existingTags();
   assert.ok(tags.length >= 2, '现存基线: ' + (tags.join(', ') || '无'));
+});
+
+test('行为：gate 失败会收集到 getFailedGates，供 check 链设置退出码', () => {
+  assert.equal(typeof verify.getFailedGates, 'function');
+  const src = fs.readFileSync(path.join(ROOT, 'tools/verify-baseline.js'), 'utf8');
+  assert.match(src, /FAILED_GATES\.push\(/);
+  assert.match(src, /if \(failedGates\.length\) \{[\s\S]*process\.exitCode = 1/);
+  // finding 级判据仍不阻断，只收集 level !== 'finding' 的失败
+  assert.match(src, /vd\.filter\(\(v\) => v\.level !== 'finding'\)/);
 });

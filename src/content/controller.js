@@ -92,6 +92,9 @@ class HDRController {
     this.isInitialized = false;
     this.initPromise = null;
     this._settingsQueue = Promise.resolve();
+    // M-迟到覆盖：设置代次，SETTINGS_UPDATED 每次到达 +1；loadSettings 据此
+    // 丢弃往返期间变旧的响应。
+    this._settingsGeneration = 0;
     // P0-1：device lost 恢复状态，防止并发恢复与重复注册 lost 回调
     this._deviceLost = false;
     this._recovering = false;
@@ -533,16 +536,31 @@ class HDRController {
       }
     } catch (e) {
       console.warn('[HDR Vision] Renderer rebuild failed:', e);
+      // M-状态误报：只置 _deviceLost 会让 getStatus 返回 NO_WEBGPU，把
+      // 「shader/pipeline 创建失败」（device 明明可用）误报成「无 WebGPU」，
+      // 且 _pipelineError 分支永远到不了。把真实原因写进 _pipelineError，
+      // 让 getStatus 优先报 shader_error。
+      this._pipelineError = 'rebuild：' + (e && e.message ? e.message : String(e));
       this._deviceLost = true;
     }
   }
 
   async loadSettings() {
     try {
+      // M-迟到覆盖：记录进入时的设置代次。GET_SETTINGS 往返期间若收到
+      // SETTINGS_UPDATED（MV3 service worker 冷启动时往返可能很慢，而 popup
+      // 保存设置的广播会先到），响应里的值就是旧的，不能再覆盖 this.settings。
+      const gen = this._settingsGeneration;
       const response = await chrome.runtime.sendMessage({
         type: MESSAGE_TYPES.GET_SETTINGS,
       });
       if (response?.settings) {
+        if (this._settingsGeneration !== gen) {
+          // 期间已有更新到达（可能还在 _settingsQueue 里排队）。不覆盖；
+          // 等队列排空，保证 _init 继续时 this.settings 已是最新值。
+          await this._settingsQueue;
+          return;
+        }
         this.settings = response.settings;
         this.videoManager?.updateSettings(this.settings);
         this.imageManager?.updateSettings(this.settings);
@@ -572,6 +590,9 @@ class HDRController {
 
   onSettingsUpdated(settings) {
     // ★ 串行化处理，避免快速连续 toggle 导致并发调用 setEnabled
+    // M-迟到覆盖：同步递增代次（在消息到达处，不等队列），loadSettings 的
+    // 响应回来时据此判断期间是否已有新设置，避免旧响应覆盖新值。
+    this._settingsGeneration++;
     this._settingsQueue = this._settingsQueue.then(() => {
       try {
         this._doUpdateSettings(settings);
@@ -678,9 +699,12 @@ class HDRController {
     if (this.settings && this.settings.enabled === false) return STATUS.INACTIVE;
     // P0-1：device 已丢失且未恢复成功时，不再谎报 ACTIVE。
     // 无视频页面走 P4-2 按需启动，device 根本没申请过，这不是「不支持 WebGPU」。
-    if (!navigator.gpu || this._deviceLost) return STATUS.NO_WEBGPU;
-    // P1-6：shader / pipeline 失败优先于「未激活」，让用户看到真实原因
+    if (!navigator.gpu) return STATUS.NO_WEBGPU;
+    // P1-6：shader / pipeline 失败优先于「未激活」，让用户看到真实原因。
+    // M-状态误报：也要优先于 _deviceLost —— rebuild 失败同时置了两者，
+    // 真实原因是 pipeline 错误，不是「无 WebGPU」（真无 WebGPU 在上面已拦截）。
     if (this._pipelineError) return STATUS.SHADER_ERROR;
+    if (this._deviceLost) return STATUS.NO_WEBGPU;
 
     const vm = this.videoManager;
     const im = this.imageManager;

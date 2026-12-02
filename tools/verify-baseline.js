@@ -25,6 +25,11 @@ const Q = 4096;
 const W = 48;
 const H = 48;
 
+// gate 级判据失败必须影响退出码 —— 只把报告标红会让 check 链假绿。
+// finding 级判据仍是提示，不阻断（见 verdicts() 的 level 约定）。
+let FAILED_GATES = [];
+function getFailedGates() { return FAILED_GATES.slice(); }
+
 // 版本配色：起点灰、中间蓝、终点绿
 const COLORS = ['#8b949e', '#58a6ff', '#3fb950', '#f0883e', '#d2a8ff'];
 
@@ -558,6 +563,11 @@ function buildGroup(group, tags) {
   const vd = verdicts(group, m, tags, { dMax, dFrom, dTo });
   const gates = vd.filter((v) => v.level !== 'finding');
   const allOk = gates.every((v) => v.ok);
+  if (!allOk) {
+    for (const v of gates.filter((x) => !x.ok)) {
+      FAILED_GATES.push(group.id + ' / ' + (v.name || v.title || v.id || 'gate'));
+    }
+  }
 
   const imgs = {};
   for (const t of tags) imgs[t] = scaleImage(readRaw(t, name), group.scale);
@@ -667,6 +677,7 @@ function buildMatrix(tags) {
 }
 
 function buildReport(tags) {
+  FAILED_GATES = [];
   const mans = tags.map(readManifest);
   // 只保留归因区间两端都还在的组；被精简掉的历史对照组列出来，而不是静默消失。
   const usable = GROUPS.filter((g) => (g.diff || []).every((t) => tags.includes(t)));
@@ -832,7 +843,12 @@ function main() {
   const html = buildReport(tags);
   const out = args.out || path.join(OUT_ROOT, 'report-' + tags[tags.length - 1] + '.html');
   fs.writeFileSync(out, html, 'utf8');
+  const failedGates = getFailedGates();
   console.log('报告: ' + path.relative(process.cwd(), out) + '（' + (html.length / 1024).toFixed(0) + ' KB）');
+  if (failedGates.length) {
+    console.error('gate 未通过 ' + failedGates.length + ' 项：' + failedGates.join('；'));
+    process.exitCode = 1;
+  }
 }
 
 // 预期内的失败（基线不足、参数缺失）只印一行原因，不甩栈；栈留给真正的意外。
@@ -846,4 +862,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { pickUsableTags, parseArgs, existingTags, buildReport, GROUPS, OUT_ROOT };
+module.exports = { pickUsableTags, parseArgs, existingTags, buildReport, getFailedGates, GROUPS, OUT_ROOT };

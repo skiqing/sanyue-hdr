@@ -816,13 +816,18 @@
   // ★ 层数滑块是唯一入口：1 层时半径/细节没有作用对象，置灰避免「拧了没反应」
   //   1.3.29：HDR 源接管时同样没作用 —— 那条路径只做解码 + 去色带/CAS + 软肩，
   //   不执行分层合成（见 shaders.js 的早退块）。不置灰的话，用户会一直拧一个死滑块。
-  //   1.3.32：判据从「设置」改成「实测」。hdrSourceMode='auto' 恒不等于 'off'，
-  //   但 auto 可能把片源判成 SDR（hdrMode 0）—— 那时分层照常执行。原来按设置判，
-  //   会把一个真正可用的控件置灰，还与诊断面板写的「2 层 · base/detail」互相矛盾。
+  //   1.3.32：auto 按实测 hdrMode 判（auto + SDR 片源时分层照常执行，不能置灰）；
+  //   显式 off/sdr/pq/hlg 直接按设置判，避免旧诊断在弹窗内覆盖刚改的处理方式。
   function resolveHdrSource(diag, cfg) {
-    const v = diag && diag.video;
-    if (v && typeof v.hdrMode === 'number') return v.hdrMode > 0;
-    return ((cfg && cfg.hdrSourceMode) || 'off') !== 'off';
+    const mode = (cfg && cfg.hdrSourceMode) || 'auto';
+    // 显式设置优先：弹窗里改了处理方式后 lastDiag 不会立刻刷新（只在弹窗
+    // 初始化时拉一次），让旧 hdrMode 压过新设置会让面板停留在上一档口径。
+    // 这与渲染端的 resolveHDRMode() 一致：off/sdr 强制 0，pq/hlg 强制非 0。
+    if (mode === 'off' || mode === 'sdr') return false;
+    if (mode === 'pq' || mode === 'hlg') return true;
+    const h = diag && diag.video && diag.video.hdrMode;
+    // auto 才按实测判；没有诊断时沿用原来的保守口径（先按接管处理）。
+    return typeof h === 'number' ? h > 0 : true;
   }
 
   function updateDualState() {
@@ -1353,6 +1358,8 @@
       settings.hdrSourceMode = el.hdrSourceMode.value;
       // 只刷新受影响的读数：整页 render 会把下拉框按设置回写，容易掩盖即时选择
       updateSdrReadout();
+      // 显式模式改变后，分层控件的置灰状态要立刻跟着变；不能等下一次诊断或整页重绘。
+      updateDualState();
       save();
     });
 
@@ -1655,15 +1662,11 @@
     //   会误导用户去调一个没作用的滑块。这里按真实路径列出，越往后越难看出来。
     //   cfg 兜底：buildDiagRows 在测试沙箱里被单独调用，闭包外的 settings 不存在。
     const cfg = typeof settings === 'undefined' ? null : settings;
-    // ★ 面板口径：用**实测** hdrMode 判断实际走哪条，不再用设置。
+    // ★ 面板口径：与控件置灰共用同一个判据（auto 看实测 hdrMode，显式模式看设置）。
     //   hdrSourceMode='auto' 恒不等于 'off'，但 auto 可能把片源判成 SDR（hdrMode 0）——
     //   那时跑的是逆色调映射、分层合成照常执行。用设置判断会让这一行与下面的
-    //   「HDR 路径」「分层合成」互相否定（实测：auto + SDR 片源时面板同时写着
-    //   「解码（PQ/HLG）· 分层合成未执行」和「2 层 · base/detail」）。
-    //   v 缺失（还没查询过）才退回设置，保证空态不误报。
-    const hdrActive = v && typeof v.hdrMode === 'number'
-      ? v.hdrMode > 0
-      : ((cfg && cfg.hdrSourceMode) || 'auto') !== 'off';
+    //   「HDR 路径」「分层合成」互相否定。
+    const hdrActive = resolveHdrSource(diag, cfg);
     const chain = [hdrActive ? '解码（PQ/HLG）' : '逆色调映射'];
     if (cfg && cfg.deband?.enabled) chain.push('去色带');
     if (cfg && cfg.sharpen?.enabled) chain.push('锐化');
@@ -1898,7 +1901,7 @@
       const got = v.layersActive || want;
       // ★ 面板口径：HDR 源接管时着色器在解码后直接 return，分层整段不执行 ——
       //   这一行必须与「生效环节」同一口径，否则用户会去调一个没作用的滑块。
-      const layerSkipped = v && typeof v.hdrMode === 'number' && v.hdrMode > 0 && got > 1;
+      const layerSkipped = hdrActive && got > 1;
       if (layerSkipped) {
         layersText = diagFill(tr('diagLayersSkipped', '{n} 层 · 未执行（HDR 源接管）'), { n: got });
       } else if (got > 2) {
@@ -2045,8 +2048,15 @@
           // 否则会一直灰到下次整页重绘 —— 看起来像「改了没生效」。
           // typeof 判空而不是直接读：测试沙箱里没有 settings 这个绑定，
           // 直接引用会在异步回调里抛 ReferenceError，且报错信息与真正原因无关。
+          // M-诊断迟到：SDR 滑块可用性、高光上限提示、白点落点同样依赖
+          // lastDiag（实测 hdrMode）。首次打开时它们按保守口径渲染，这里
+          // 不刷新就会一直停在「接管 HDR 源」的错误说明上。
           if (typeof settings !== 'undefined' && settings &&
-              typeof updateDualState === 'function') updateDualState();
+              typeof updateDualState === 'function') {
+            updateDualState();
+            if (typeof updateSdrReadout === 'function') updateSdrReadout();
+            if (typeof updateActualWhitePoint === 'function') updateActualWhitePoint();
+          }
         },
         () => {},
       );
@@ -2067,6 +2077,12 @@
       }
       updateStatus(status);
       if (typeof renderDiagnostics === 'function') renderDiagnostics();
+      // M-诊断迟到：主路径同样要刷新依赖 lastDiag 的读数（首次 render 时
+      // lastDiag 还是 null，读数按保守口径画过一遍了）。
+      if (typeof settings !== 'undefined' && settings) {
+        if (typeof updateSdrReadout === 'function') updateSdrReadout();
+        if (typeof updateActualWhitePoint === 'function') updateActualWhitePoint();
+      }
       return status;
     } catch {
       // 收不到回应：多数是扩展刚重载，页面里的内容脚本已成孤儿（context invalidated）

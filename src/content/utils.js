@@ -315,7 +315,8 @@ function computeUniformData(
     ? clampUnit('debandThreshold', settings.deband.threshold ?? 0.012, 0.012)
     : 0.0;
   out[U.debandEnabled] = settings.deband.enabled ? 1.0 : 0.0;
-  // useLUT：共享库缺失、LUT 上传失败或用户关闭时，一律退回 legacy 曲线，避免采样空纹理黑屏
+  // useLUT：共享库缺失或 LUT 上传失败时置 0，跳过 BT.2446a 映射（不做色调映射），
+  // 宁可画面偏亮偏灰，也不要采样未初始化的纹理变成整屏黑。
   out[U.useLUT] = (extra?.lutReady === false ||
     typeof HdrToneMath === 'undefined') ? 0.0 : 1.0;
   out[U._pad3] = 0.0;  // _pad3（原 ditherStrength）
@@ -392,4 +393,4 @@ function computeUniformData(
 }
 // ============ 1D 色调 LUT（阶段 2）============
 // r16float 纹理，6 行：0/1 单层 SDR/HDR，2/3 8bit 双层，4/5 16float 双层。
-// 指纹不变时不写 GPU；上传失败时返回 false，调用方退回 legacy 曲线避免黑屏。
+// 指纹不变时不写 GPU；上传失败时返回 false，调用方置 useLUT=0 跳过映射避免黑屏。

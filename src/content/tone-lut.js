@@ -56,7 +56,7 @@ class ToneLutManager {
       this._lastM = m;
       return true;
     } catch (e) {
-      console.warn('[HDR Vision] LUT 上传失败，回退 legacy 曲线:', e);
+      console.warn('[HDR Vision] LUT 上传失败，本次跳过色调映射:', e);
       this.fingerprint = null;
       this._lastBt = null;
       this._lastW = NaN;

@@ -25,7 +25,6 @@ const { runInChrome } = require('./lib/gpu-harness');
 
 const ROOT = path.resolve(__dirname, '..');
 const SRC = path.join(ROOT, 'src', 'content', 'shaders.js');
-const PORT = 9418;
 
 // 1.3.21：E 段（真实尺度）的双边环半径可覆盖。
 //   默认 4 是历史口径：512x288 画布上 r=4 的 T/r 与 1080p 上 r=12 等价，
@@ -473,13 +472,21 @@ window.__run = async function () {
       for (const n of [2, 3, 4]) {
         const o = await renderBig(n);
         let side = 0;
+        let farSamples = 0;
         const cells = [];
-        for (let x = BW / 2 - 28; x <= BW / 2 + 28; x++) {
+        // 扫描范围必须覆盖远场判据 3*BR；原先写死 ±28，在 --radius 12 时
+        // 3*BR=36 永不满足，整道虚影检查被静默跳过。
+        const reach = 3 * BR + 4;
+        for (let x = BW / 2 - reach; x <= BW / 2 + reach; x++) {
           const d = o[rowOff + x] - inL(x);
-          if (Math.abs(x - BW / 2) >= 3 * BR) side = Math.max(side, Math.abs(d));
+          if (Math.abs(x - BW / 2) >= 3 * BR) {
+            farSamples++;
+            side = Math.max(side, Math.abs(d));
+          }
           if ((x - BW / 2) % 4 === 0) cells.push(d.toFixed(3));
         }
-        const bad = side > 0.012;
+        // 没有任何远场采样点时不能默认通过 —— 那正是上一版假绿的形态。
+        const bad = farSamples === 0 || side > 0.012;
         if (bad) ghostOk = false;
         log.push('  [线] ' + n + ' 层 远场起伏=' + side.toFixed(4) +
           (bad ? ' (FAIL)' : '') + '  Δ: ' + cells.join(' '));
@@ -602,7 +609,6 @@ window.__run = async function () {
 async function main() {
   const spec = extract();
   const text = await runInChrome(buildPage(spec, RADIUS), 'window.__run()', {
-    port: PORT,
     warmupMs: 2000,
     timeoutMs: 180000,
   });
