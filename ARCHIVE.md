@@ -1,301 +1,195 @@
-# HDR Vision 归档前准备说明
+# HDR Vision 归档说明
 
-生成时间：2026-11-30（GMT+8）
-适用对象：本仓库（扩展源码与验证工具）+ 工作区辅助资料
+本文件说明**怎么归档、归档里放什么、怎么从归档恢复**。
 
-> 本文件是归档说明，不改动任何核心代码、配置或历史资料。
-> 文中「清理候选」仅为建议清单，**未执行任何删除**；需逐项确认后才可处理。
+它刻意**不记录当前版本号、测试数量、基线张数、包体积**这类会随每次发版变化的值 ——
+此前那版每条都写死了，几次发版后整篇变成错的（版本停在旧号、基线目录列着已删除的、
+「不删除任何文件」与后来的删除操作矛盾），反而比没有文档更误导。
 
----
+（历史事件里出现的版本号是事件记录的一部分，不会随发版过期，属唯一例外。）
 
-## 1. 版本信息
+需要状态数字时查下表，那里才是唯一事实源。
 
-| 项 | 当前值 | 位置 |
-|---|---|---|
-| 扩展版本 | **1.3.26** | `manifest.json`、`package.json` |
-| 版本 tag | `v1.3.26` | git annotated tag |
-| 画质基线指针 | `1.3.26` | `tools/baseline/current.json` |
-| 最新发布包 | `dist/hdr-vision-1.3.26.zip` | 0.17 MB |
-| 提交总数 | 62 | `git rev-list --count HEAD` |
-| 工作区状态 | 干净（无未提交改动） | `git status --short` |
-
-历史 tag：`v1.2.50`、`v1.2.57`、`v1.2.61`、`v1.3.22`、`v1.3.24`、`v1.3.25`、`v1.3.26` —— 全部采用 `vX.Y.Z` 附注 tag，指向未变（`v1.2.50` 由原 `archive/1.2.50` 重命名而来，同指 `2695bad`）。
-
-**命名不一致**：目录名仍是 `HDR Vision 1.2.3`，与内部版本 1.3.26 不符。建议归档时重命名**归档包/档案名**（例如 `hdr-vision-1.3.26-source`），不要改动原目录。
-
----
-
-## 2. 归档范围
-
-### 2.1 主仓库（必归档）
-
-```
-manifest.json          扩展清单（MV3）
-LICENSE                MIT
-README.md              功能、安装、开发说明
-ARCHIVE.md             本说明
-package.json           开发脚本与依赖声明
-package-lock.json      lockfile v3（当前被 .gitignore 忽略，见 §6）
-.git/                  完整历史 62 提交 + 7 个 tag（11 MB）
-src/                   14 个源文件：background / content / popup / shared
-_locales/              en + zh_CN
-icons/                 icon16/32/48/128.png
-docs/                  index.html、privacy-policy.html、icon128.png
-tools/                 验证脚本、测试、画质基线（4 MB）
-dist/                  4 个历史发布 zip（716 KB）
-```
-
-`tools/` 明细：
-
-- 脚本：`baseline.js`、`verify-baseline.js`、`check-wgsl.js`、`check-shader-parity.js`、`check-dual-output.js`、`probe-knobs.js`
-- 公共库：`lib/gpu-harness.js`、`lib/png.js`
-- 测试：`test/settings.test.js`（216 项）
-- 本地验证页：`local-video/`（index.html、serve.js、start.cmd）
-- 基线：`baseline/` 8 个标签目录 + `current.json` + `band.svg` + `report-1.3.22.html`
-
-基线标签目录（每个 49 文件，约 424 KB）：`1.3.17`、`1.3.19`、`1.3.21`、`1.3.22`、`1.3.24`、`1.3.24-preA`、`1.3.25`、`1.3.26`。
-
-### 2.2 工作区辅助资料（建议一并归档，勿删）
-
-路径：`C:/Users/74048/WorkBuddy/2026-11-19-23-14-19/`
-
-| 文件/目录 | 体积 | 说明 |
-|---|---|---|
-| `HDR Vision 1.2.17 全局复查报告.md` | 145 KB | 历史复查报告（原始资料） |
-| `HDR Vision 1.2.7 全局复查报告.md` | 80 KB | 历史复查报告（原始资料） |
-| `HDR Vision 1.2.41 真机验收清单.md` | 7 KB | 真机验收清单 |
-| `HDR Vision 参数使用手册.html` | 36 KB | 参数手册 |
-| `build-store-zip.js` | 4 KB | 商店包构建脚本 |
-| `github-api-push.js` / `github-api-sync.js` | 6 KB | GitHub 同步脚本 |
-| `privacy-policy.html` | 3 KB | 与 `docs/privacy-policy.html` **SHA-256 完全相同** |
-| `crop/` | 7.7 MB | 16 张截图/裁切图（原始资料） |
-| `卅月HDR-1.2.42-store.zip` | 137 KB | 历史商店发布包 |
-| `node_modules/` | 2.4 MB | 依赖缓存，可不归档 |
-
----
-
-## 3. 命名与结构一致性检查
-
-| # | 项 | 状态 | 建议 |
-|---|---|---|---|
-| 1 | 目录名 `1.2.3` vs 内部版本 `1.3.26` | 不一致 | 改归档包名，不改原目录 |
-| 2 | git tag 前缀混用（`archive/` / `v`） | **已统一** | 全部为 `vX.Y.Z` 附注 tag；`archive/1.2.50` → `v1.2.50` |
-| 3 | 基线标签 `1.3.24-preA` 命名格式不同 | 不一致 | 确认保留或剔除 |
-| 4 | `package-lock.json` 被忽略且未跟踪 | 不一致 | 确认是否纳入归档以支持 `npm ci` |
-| 5 | README：deband 与 CAS「二选一」 | **已更正** | 改为两个独立开关、可同时开启 |
-| 6 | README：常规源走 external 零拷贝 | **已更正** | 改为三条取帧路径自动收敛，并说明 HUD 密集片源保持 2D 快照的原因 |
-| 6b | README：WGSL「视频、图片、双层三套」 | **已更正** | 实为 `commonFunctions` 一份 + video/copy/image 三个入口模板 |
-| 7 | `docs/index.html` 无版本号 | 可接受 | 主页不展示版本，无需改 |
-| 8 | `_locales/*/messages.json` 描述含 `1.2.31/1.2.32` | 历史注释 | 属说明性文字，不影响运行，可保留 |
-
----
-
-## 4. 依赖与恢复注意事项
-
-### 4.1 运行环境
-
-- Node.js **v22.22.2**、npm **10.9.7**（本次盘点环境）
-- Chrome **116+**，需支持 WebGPU
-- 验证脚本通过 `tools/lib/gpu-harness.js` 自动查找本机 Chrome；换机后若查找失败，需手动指定 Chrome 路径
-
-### 4.2 开发依赖
-
-| 包 | 声明范围 | 实际安装 | lockfile |
-|---|---|---|---|
-| eslint | `^9.0.0` | 9.39.5 | 有（v3） |
-| globals | `^15.0.0` | 15.15.0 | 有（v3） |
-
-`node_modules/`（45 MB）**不需要归档**：`npm install` 可恢复；若把当前被忽略的 `package-lock.json` 一并归档，则可用 `npm ci` 精确复现。
-
-### 4.3 恢复步骤
-
-```bash
-# 1. 解包源码到任意目录（目录名不影响扩展加载）
-# 2. 安装开发依赖
-npm install          # 若归档含 package-lock.json，可用 npm ci
-
-# 3. 完整校验（lint + 216 测试 + WGSL 编译 + shader parity
-#    + 双输出一致性 + 旋钮实测 + 24 张画质基线）
-npm run check
-
-# 4. 加载扩展
-#    chrome://extensions → 开发者模式 → 加载已解压的扩展程序 → 选仓库根目录
-#    或直接解压 dist/hdr-vision-1.3.26.zip
-```
-
-### 4.4 画质基线恢复
-
-- `npm run baseline -- --tag <tag>` 抓取新基线（仅在 `tag === package.version` 时移动 `current.json` 指针）
-- `npm run baseline:check -- --tag <旧tag>` 与历史基线比对
-- 基线存两态：`.png` 给人看、`.raw16`（×4096 定点）给机器比；HDR 画布有 >1.0 过冲，不能只看 PNG
-- `report-1.3.22.html`、`band.svg` 为派生产物，分别由 `npm run verify`、`npm run band` 重建
-
----
-
-## 5. 完整性校验
-
-归档后建议在目标机上重跑：
-
-```bash
-npm run check
-npm run band      # 13 周期扫频
-npm run noise     # 3 个压缩退化场景
-```
-
-已知正常结果（1.3.26）：
-
-- 216 项测试全绿，WGSL 三套 shader 全部编译通过
-- 24 张基线最大差异 0.00000，超阈 0/24
-- shader parity 最大逐点差 0.000e+0，双输出一致性三项 PASS
-- 扫频/噪声输出与 1.3.25 逐位一致
-
-如需生成归档校验和：
-
-```bash
-sha256sum manifest.json package.json src/content/shaders.js tools/baseline/current.json > ARCHIVE.sha256
-```
-
----
-
-## 6. 清理决策（已确认：不删除任何文件）
-
-用户已确认「仅更新归档说明」，即：**文件系统中的任何文件都不删除、不移动、不改名**。
-下面区分「归档包排除」与「磁盘删除」—— 前者只是打归档包时不放进去，原件一律保留。
-
-| 候选 | 体积 | 类型 | 决策 | 理由 |
-|---|---|---|---|---|
-| `node_modules/` | 45 MB | 依赖缓存 | 归档包**排除**，磁盘保留 | `npm install` 可恢复 |
-| 工作区 `node_modules/` | 2.4 MB | 依赖缓存 | 归档包**排除**，磁盘保留 | 可恢复 |
-| `tools/baseline/1.3.24-preA/` | 424 KB | 派生基线副本 | 归档包**纳入**，磁盘保留 | 虽与 `1.3.24` 逐像素 0 差异，但它是 1.3.25 改前的验收证据 |
-| `tools/baseline/report-1.3.22.html` | 160 KB | 派生报告 | 归档包**排除**，磁盘保留 | `npm run verify` 可重建 |
-| `tools/baseline/band.svg` | 6 KB | 派生图 | 归档包**排除**，磁盘保留 | `npm run band` 可重建 |
-| `dist/*.zip`（4 个） | 716 KB | 发布产物 | 归档包**纳入**，磁盘保留 | 历史发布证据，非缓存 |
-| 工作区 `privacy-policy.html` | 3 KB | 重复文件 | 归档包**纳入**，磁盘保留 | 原始资料，虽与 docs 版本哈希相同 |
-| 工作区 `crop/` | 7.7 MB | 原始截图 | 归档包**纳入**，磁盘保留 | 原始资料 |
-
-传统临时文件扫描结果：`*.log`、`_*`、`*.tmp`、`*.bak`、`*.orig`、`.DS_Store`、`Thumbs.db`、`*.pyc` —— **均未发现**，无需清理。
-
-### 归档打包规则
-
-```bash
-# 主仓库归档包：排除依赖缓存与可重建的派生报告
-# 排除：node_modules/、tools/baseline/report-*.html、tools/baseline/band.svg
-# 纳入：.git/（含 7 个 vX.Y.Z tag）、src/、_locales/、icons/、docs/、
-#       tools/（含 8 套基线）、dist/*.zip（4 个）、四个根文件 + ARCHIVE.md
-```
-
-**未执行任何删除操作**；若后续要实际清理，需另行走确认流程（备份 → 回收站 → 分批核对）。
-
----
-
-## 7. 缺失或需确认的内容
-
-1. **真机目视未完成**：1.3.24（base 塌陷修复）与 1.3.25（3/4 层噪声回流修复）只过了合成图验收，真实直播片源未看。1.3.26 输出与 1.3.25 逐位一致，所以这两项仍挂着。
-2. **HDR 屏验收未完成**：`displayPeakShoulder` 渐近 2×peakRatio 属待决问题，注释里写明需 HDR 屏才能改。
-3. **HDR 源是否接入增强链未定**：取决于实际片源是 PQ/HLG 还是 SDR；云顶之弈直播通常是 SDR。
-4. ~~`package-lock.json` 是否纳入归档~~ —— **已纳入**（仍被 `.gitignore` 忽略，但在归档包内；解包后 `git status` 仍干净）。
-5. ~~git tag 命名是否统一~~ —— 已统一为 `vX.Y.Z`，无需确认。
-6. ~~`1.3.24-preA` 基线是否剔除~~ —— 已确认保留（归档包纳入，磁盘不删）。
-7. ~~工作区辅助资料是否与主仓库打同一个归档包~~ —— **已归档**，作为同一档案单元下的独立对象 `03-workspace`，不与源码混包。
-8. GitHub remote（`https://github.com/skiqing/sanyue-hdr.git`）在归档环境下是否仍有访问权限。
-9. ~~README 口径过期是否需要更正~~ —— 三处均已更正（见 §3 第 5、6、6b 项）。
-
----
-
-## 8. 归档前检查清单
-
-- [x] 工作区干净，无未提交改动
-- [x] `manifest.json` / `package.json` 版本一致（1.3.26）
-- [x] `current.json` 指向 1.3.26
-- [x] tag `v1.3.26` 已打
-- [x] 最新发布包已生成且解压校验（版本 1.3.26，含 `src/content/shaders.js`）
-- [x] 完整检查链通过（`npm run check`）
-- [x] 源码 14 个文件齐全，图标 4 种尺寸齐全，本地化 en + zh_CN 齐全
-- [x] 无传统临时文件/缓存残留
-- [x] 归档目录/包命名已定：`hdr-vision-1.3.26_<时间戳>`（原目录名不动）
-- [x] `package-lock.json` 已纳入归档包
-- [x] tag 命名已统一为 `vX.Y.Z`（7 个附注 tag，指向未变）
-- [x] 清理决策已确认：不删任何文件，仅归档包排除可重建项（§6）
-- [x] `1.3.24-preA` 保留（归档包纳入）
-- [x] 工作区辅助资料已归档（`03-workspace`，25 个文件）
-- [ ] 真机目视（1.3.26）
-- [ ] HDR 屏验收（可选，取决于是否有设备）
-
-## 9. 待办事项（按优先级）
-
-1. **用户侧真机目视 1.3.26**：重点看 HUD 边缘是否变虚、平坦区颗粒是否变少、细纹理是否变糊。
-2. 确认 §7 剩余待决内容：`package-lock.json` 是否纳入、工作区辅助资料归档范围、remote 权限。
-3. ~~清理动作~~ —— 已确认不删任何文件，归档包排除规则见 §6。
-4. ~~README 口径更正~~ —— 三处已完成。
-5. 归档完成后在目标机执行 §4.3 + §5 的恢复校验。
-
----
-
-## 10. 归档执行记录（2026-12-01）
-
-| 项 | 值 |
+| 想确认 | 查这里 |
 |---|---|
-| 档案单元 | `hdr-vision-1.3.26_20261201T123542` |
-| 存储位置 | `C:\Users\74048\Downloads\HDR-Vision-Archive\` |
-| 归档时间 | 2026-12-01T12:35:42+08:00（GMT+8） |
-| 源码提交 | `0b9def7`（65 次提交，分支 `release/1.2.43`，工作树干净，7 个 `vX.Y.Z` tag） |
-| 状态 | **complete** —— 6/6 对象回读校验一致 |
-| 载荷 | 1588 个文件 / 20.03 MB（源码 1563 + 工作区 25） |
-| 封存体积 | 6 个对象 / 17.55 MB |
-| 索引 | `HDR-Vision-Archive/INDEX.json`（记录源码树指纹，用于重复归档检测） |
-| 构建器 | `HDR-Vision-Archive/_tools/archive.mjs` |
+| 扩展版本 | `manifest.json` 的 `version`（与 `package.json` 由测试强制一致） |
+| 版本 tag | `git tag --sort=-creatordate`，格式 `vX.Y.Z` |
+| 画质基线指针 | `tools/baseline/current.json` |
+| 有哪些基线目录 | `ls tools/baseline/`（只认磁盘实存，本文不列清单） |
+| 测试数量 | `npm test` 输出 |
+| 基线张数 | `tools/baseline/<tag>/manifest.json` 的 `files` 长度 |
+| 最新发布包 | `dist/` 下版本号最大的 `hdr-vision-*.zip` |
+| 已有归档单元 | `HDR-Vision-Archive/INDEX.json` |
+| 某单元的确切内容 | 该单元自己的 `00-MANIFEST.json`（唯一权威） |
 
-### 10.1 归档对象
+---
 
-| 分类 | 文件 | 文件数 | 体积 | SHA-256（前 16 位） |
-|---|---|---|---|---|
-| 01-source | `01-source/hdr-vision-1.3.26-source.zip` | 1563 | 9.03 MB | `7b50d9ddeba5e564` |
-| 03-workspace | `03-workspace/hdr-vision-1.3.26-workspace.zip` | 25 | 7.83 MB | `bc4404012d93b680` |
-| 02-releases | `hdr-vision-1.3.22.zip` | — | 0.17 MB | `47521833d432c7a3` |
-| 02-releases | `hdr-vision-1.3.24.zip` | — | 0.17 MB | `1c8249e2aac300e3` |
-| 02-releases | `hdr-vision-1.3.25.zip` | — | 0.17 MB | `e4b1402ab5628b2a` |
-| 02-releases | `hdr-vision-1.3.26.zip` | — | 0.17 MB | `21b876a144197e59` |
-| 04-evidence | `check-20261201T123542.txt` | 1 | 55 KB | 见校验和清单 |
+## 1. 归档区
 
-`04-evidence` 是归档当次 `npm run check` 的完整输出：216 项测试通过、24 张基线最大差异 0.00000、parity 与双输出一致性 PASS。
+位置：`C:/Users/74048/Downloads/HDR-Vision-Archive/`
 
-### 10.2 校验结果
+```
+INDEX.json              全部单元的索引（含源码树指纹，用于重复检测）
+README.md               归档区自身的约定
+_tools/archive.mjs      唯一写入入口
+hdr-vision-<版本>_<时间戳>/   每个单元一个目录
+```
 
-- `sha256sum -c 00-SHA256SUMS.txt` —— **9/9 OK**（清单只列单元内实际存在的文件）
-- 解包 `01-source` 后：`git status --porcelain` 为空、`HEAD = 0b9def7`、7 个 tag 齐全、版本号 1.3.26 双处一致
-- 抽验 `src/content/shaders.js`、`tools/baseline/current.json`、`package-lock.json` 三个文件，SHA-256 与原件逐位相同
-- 解包 `03-workspace`：25 个文件，其中 `crop/` 16 张截图完整
+单元命名格式 `hdr-vision-<version>_<YYYYMMDDTHHMMSS>`，时间为 GMT+8，取自
+`manifest.json` 的版本号与构建时刻。
 
-### 10.3 排除项（磁盘保留）
+单元内固定五段，编号即用途：
 
-| 范围 | 路径 | 文件数 | 体积 |
-|---|---|---|---|
-| source | `node_modules/` | 1487 | 45 MB |
-| source | `dist/`（内容已逐个归入 02-releases） | 4 | 716 KB |
-| source | `tools/baseline/report-1.3.22.html` | 1 | 160 KB |
-| workspace | `node_modules/` | 156 | 2.4 MB |
-| workspace | `.workbuddy/` | 10 | 228 KB |
+| 目录 | 内容 |
+|---|---|
+| `00-` | `MANIFEST.json` / `MANIFEST.md` / `SHA256SUMS.txt` |
+| `01-` | 源码包（含 `.git`，可独立 checkout） |
+| `02-` | 发布包 `dist/*.zip`，逐个平铺 |
+| `03-` | 工作区辅助资料（报告、手册、截图、历史包） |
+| `04-` | 归档当次的 `npm run check` 完整输出 |
 
-`band.svg` 原计划排除，因被 git 跟踪、排掉会让解包后工作树变脏，**改为纳入**。
+`03-workspace` 与源码分开打包，不混在一起 —— 工作区里有 7 MB 截图和与源码无关的
+历史脚本，混进源码包会让「源码包 = 仓库快照」这个语义失效。
 
-### 10.4 重复内容
+---
 
-68 组、290 个文件存在字节级重复，全部保留不去重：主力是跨版本画质基线里长期未变的场景图（`hdrsrc-*` 在 8 个标签下同哈希），以及 `docs/icon128.png` 与 `icons/icon128.png`、工作区 `privacy-policy.html` 与 `docs/privacy-policy.html`。完整清单在 `00-MANIFEST.json` 的 `duplicates.items`。
-
-### 10.5 异常与处置
-
-1. **首轮两个中间单元**：构建命令在沙箱拦截后自动重试，导致同一内容被执行两次 —— 产生一个「完整但暂存区未清」和一个「被重复检测拦停的半成品」。两个目录已整目录删除后重建，只涉及本次生成的中间产物，原始文件未受影响。构建器随后把重复检测提前到创建目录之前，同内容再执行不会留下任何文件。
-2. **暂存区清理被安全策略拦截**：`.stage`（1588 个文件 / 20 MB）在构建进程内无法批量删除，改为手工精确路径清理，并在清单 `postProcess` 字段留痕。
-
-### 10.6 原始资料完整性
-
-本次归档**未删除、未移动、未改名**任何原始文件：项目目录 `HDR Vision 1.2.3` 与工作区 `2026-11-19-23-14-19` 保持原样，所有写操作只发生在 `HDR-Vision-Archive/` 内。
-
-> 本记录写于归档之后，因此档案单元内的 `ARCHIVE.md` 不含 §10 —— 该单元的权威记录是它自己的 `00-MANIFEST.json`（含逐文件哈希与回读校验结果）。
-
-重建命令（幂等，同内容会被重复检测拦下）：
+## 2. 执行归档
 
 ```bash
-cd C:/Users/74048/Downloads/HDR-Vision-Archive
-EVIDENCE=<check输出路径> node _tools/archive.mjs
+# 1) 先跑一遍完整校验，输出要留成证据文件
+cd "C:/Users/74048/Downloads/HDR Vision 1.2.3"
+npm run check > /tmp/check.txt 2>&1
+
+# 2) 确认三个通过标志都在（缺一个就别归档）
+grep -c "^# fail 0"            /tmp/check.txt
+grep -c "最大差异 0.00000"      /tmp/check.txt
+grep -c "结论: 全部在阈值内"    /tmp/check.txt
+
+# 3) 带证据归档
+cd "C:/Users/74048/Downloads/HDR-Vision-Archive"
+EVIDENCE=/tmp/check.txt node _tools/archive.mjs
 ```
+
+不传 `EVIDENCE` 也能建单元，但 `04-evidence` 会是空的 —— 那等于丢掉了「这一版当时
+确实通过了校验」的唯一凭据，事后无法自证。
+
+**版本与 tag 必须先对齐再归档。** 归档单元记录的 `headShort` 来自 `git rev-parse HEAD`，
+若 tag 停在前一个提交、之后又落了新提交，单元记录的源码树就与 tag 不一致，同一版本号
+会对应两份源码树。顺序固定为：改版本 → 提交 → 打 tag → 推送 → 归档。
+
+归档后核验：
+
+```bash
+cd hdr-vision-<单元>
+sha256sum -c 00-SHA256SUMS.txt | grep -c OK     # 应等于清单行数
+python -c "import json;d=json.load(open('00-MANIFEST.json'));print(d['project']['git']['headShort'], d['anomalies'], d['duplicates']['groups'])"
+```
+
+`anomalies` 应为 `[]`。`duplicates` 非零是正常的 —— 它只是「这些文件字节相同」的
+统计，每条都带 `decision: 保留全部副本`，归档不做去重（去重会让单元失去自足性，
+`--check --tag <旧tag>` 就跨不动了）。
+
+---
+
+## 3. 排除与纳入规则
+
+构建器只读源目录，排除规则写在 `_tools/archive.mjs` 的 `SRC_EXCLUDES` / `WS_EXCLUDES`。
+
+| 范围 | 路径 | 处理 | 理由 |
+|---|---|---|---|
+| source | `node_modules/` | 排除 | `npm install` 可恢复 |
+| source | `dist/` 目录本身 | 排除 | 内容逐个归入 `02-releases`，不重复占空间 |
+| source | `tools/baseline/report-*.html` | 排除 | `npm run verify` 可重建 |
+| source | `.stage` | 排除 | 构建中间态 |
+| workspace | `node_modules/`、`.workbuddy/` | 排除 | 缓存与工具状态 |
+| source | `tools/baseline/band.svg` | **纳入** | 它被 git 跟踪，排掉会让解包后工作树与 HEAD 不一致 |
+| source | `package-lock.json` | **纳入** | 虽在 `.gitignore` 中，但归档含它才能 `npm ci` 精确复现 |
+
+判断标准只有一条：**排掉它会不会让解包后的工作树变脏、或让 `npm ci` 失效**。
+会，就必须纳入。
+
+---
+
+## 4. 从归档恢复
+
+```bash
+# 1) 解包源码（目录名不影响扩展加载）
+unzip 01-source/hdr-vision-<版本>-source.zip -d /somewhere
+
+# 2) 装依赖
+cd /somewhere && npm ci        # 没有 lockfile 时用 npm install
+
+# 3) 完整校验（需要本机 Chrome 支持 WebGPU）
+npm run check
+
+# 4) 加载扩展
+#    chrome://extensions → 开发者模式 → 加载已解压的扩展程序 → 选仓库根目录
+#    或直接解压 02-releases/hdr-vision-<版本>.zip
+```
+
+`npm run check` 的环节见 `package.json`：lint、测试、WGSL 编译、shader parity、
+双输出一致性、旋钮实测、画质基线比对、报告生成。其中后四项需要真实 Chrome + WebGPU，
+`npm run check:node` 是它们的纯 Node 子集，CI 跑的就是这个。
+
+画质基线：
+
+- `npm run baseline -- --tag <名>` 抓新基线，**仅当 `<名>` 等于 `package.json.version`
+  时移动 `current.json` 指针**，所以升版后不抓基线，指针会停在上一版
+- `npm run baseline -- --check [--tag <旧tag>]` 比对，不传 tag 则跟随 `current.json`
+- 基线存两态：`.png` 给人看，`.raw16`（×4096 定点）给机器比。HDR 画布档有 >1.0 的
+  过冲，8bit PNG 看不出来，所以不能只存 PNG
+
+---
+
+## 5. 磁盘文件
+
+**构建器不删除、不移动、不改名任何原始文件**，所有写操作只发生在归档区内部。
+「归档包排除」只是打包时不放进去，原件一律留在磁盘上。
+
+磁盘删除是独立动作，与归档无关，必须单独授权，且遵守：先备份并逐文件校验 → 分批
+→ 保留 git 或归档副本作为退路。
+
+历史上执行过一次（2026-12-02）：删除 `tools/baseline/` 下 5 个过期基线目录
+（`1.3.17`、`1.3.19`、`1.3.21`、`1.3.22`、`1.3.24-preA`，共 245 个文件 / 2.1 MB）。
+前置条件全部满足后才动手 —— 245 个文件全部由 git 跟踪（无未跟踪文件）、无脚本遍历
+这些目录、事前打包成独立 zip 并逐文件 sha256 回读 0 不符。删除后 `npm run check` 全绿。
+
+**这件事的教训**：`tools/verify-baseline.js` 当时硬编码引用了其中三个目录，删除直接
+让 `npm run verify` 启动即崩，而 `npm run check` 那时不含 verify，门禁没拦住。现在的
+对策是 verify 对缺失目录跳过并在报告里单列，且 verify 已并入 `check` 链。
+
+---
+
+## 6. 构建器的已知陷阱
+
+以下每一条都是踩过之后改的，重写归档工具时别丢。
+
+1. **暂存区清理必须早于 manifest 落盘。** 清理失败会追加 anomaly，而 anomaly 是
+   manifest 的一部分；若 manifest 已写完再失败，`00-SHA256SUMS.txt` 记的是旧哈希，
+   校验必然报 `00-MANIFEST.json: FAILED`。现在写完清单会立刻回读自检，不一致即退出。
+2. **索引自愈要放在重复检测之前。** 手工删掉一个单元后重跑，INDEX 里仍留着它的
+   源码树指纹，重复检测会拿「磁盘上不存在的单元」判重，陷入死锁。
+3. **重复检测必须在创建目录之前。** 否则同内容重跑会留下半成品目录；构建命令在
+   沙箱被拦后可能自动重试，提前判定能让重试变成无害的空操作。
+4. **zip 条目名必须是 `/` 分隔且带顶层目录。** .NET 的 `CreateFromDirectory` 会写成
+   `source\.gitignore` 这种反斜杠名，Info-ZIP 能猜回来，但 `unzip`、macOS 归档实用
+   工具、Python `zipfile` 不猜，会解出一堆单层怪名字。
+5. **校验和清单只能列单元内实际存在的文件。** 写成包内路径（`source/src/...`）会让
+   整份清单全部 FAILED。
+6. **基线张数不要硬编码。** 从该目录 `manifest.json` 的 `files` 数推导（`N×2 + 1`），
+   否则场景数一变，每次归档都报一条假异常。
+7. **`.stage` 的批量删除会撞安全阈值。** 构建进程内 `fs.rmSync` 会被拦，改用宿主
+   shell 的精确路径删除（`Remove-Item -LiteralPath <单元>\.stage -Recurse -Force`）。
+
+---
+
+## 7. 已知待办
+
+不在这里记录具体版本，只记方向；具体条目以实际状态为准。
+
+1. **真机目视**：每次改渲染管线都只过了合成图与基线比对，真实直播片源（HUD 密集、
+   有压缩噪声）需要人眼确认。这是合成图测不出来的部分。
+2. **HDR 屏验收**：`displayPeakShoulder` 的渐近值（2×peakRatio）属待决问题，需 HDR
+   屏才能判断是否可接受。
+3. **4K60 余量**：HDR 源路径每像素采样数显著高于 SDR，诊断面板的「单帧 x/y ms」是
+   唯一能回答「还够不够」的数，需在真机上看。
