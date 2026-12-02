@@ -1,0 +1,33 @@
+name: check
+
+# 只跑「纯 Node」的门禁：lint + 全部测试 + 版本/打包清单断言。
+#
+# 刻意不跑 check-wgsl / baseline / probe-knobs —— 它们要真实的 Chrome + WebGPU，
+# GitHub 托管 runner 上既没有 GPU 也不稳定，跑起来只会变成假红灯。
+# 那几项仍靠本地 `npm run check` 把关，CI 负责拦住「忘了改版本号」「清单漏文件」
+# 「lint 挂了」这类不需要 GPU 就能发现的问题。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: 安装依赖（用 lockfile，保证与本地一致）
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: 测试（含版本一致性、商店包清单、源码锚点）
+        run: npm test
