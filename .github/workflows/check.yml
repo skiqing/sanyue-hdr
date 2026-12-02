@@ -1,11 +1,16 @@
 name: check
 
-# 只跑「纯 Node」的门禁：lint + 全部测试 + 版本/打包清单断言。
+# 只跑「纯 Node」的门禁，入口固定为 `npm run check:node`。
 #
-# 刻意不跑 check-wgsl / baseline / probe-knobs —— 它们要真实的 Chrome + WebGPU，
-# GitHub 托管 runner 上既没有 GPU 也不稳定，跑起来只会变成假红灯。
-# 那几项仍靠本地 `npm run check` 把关，CI 负责拦住「忘了改版本号」「清单漏文件」
-# 「lint 挂了」这类不需要 GPU 就能发现的问题。
+# 为什么不在这里逐条写 lint / test：本地 `npm run check` 是 8 个环节的链，
+# 早期 CI 手写了其中两步，结果比本地少一半 —— 往 check 链里加环节时 CI 不会
+# 跟着加，两边定义就漂移了。1.3.30 那次 `npm run verify` 启动即崩却一路绿灯，
+# 正是这个结构造成的：check 不含 verify，CI 也不含。
+# 现在两边共用 check:node 这一份定义，改一处即同时生效。
+#
+# 刻意不含 check-wgsl / check-shader-parity / check-dual-output / probe-knobs /
+# baseline —— 它们要真实 Chrome + WebGPU，托管 runner 上只会变成假红灯。
+# 那些仍靠本地 `npm run check` 把关。
 
 on:
   push:
@@ -26,8 +31,5 @@ jobs:
       - name: 安装依赖（用 lockfile，保证与本地一致）
         run: npm ci
 
-      - name: Lint
-        run: npm run lint
-
-      - name: 测试（含版本一致性、商店包清单、源码锚点）
-        run: npm test
+      - name: 纯 Node 门禁（lint + 测试 + 报告生成）
+        run: npm run check:node

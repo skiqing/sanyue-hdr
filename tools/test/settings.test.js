@@ -2328,11 +2328,18 @@ test('P4-2 行为：合法取值为 undefined 的符号不得被判为依赖缺�
   assert.deepEqual([...ctx.fn()], ['VideoRenderer']);
 });
 
-test('P3-6：package.json 提供 lint/test/check 三个入口', () => {
+test('P3-6：package.json 的 lint/test/check 入口，check 经 check:node 覆盖前两者', () => {
   const pkg = JSON.parse(read('package.json'));
   assert.equal(pkg.scripts.lint, 'eslint src tools');
   assert.match(pkg.scripts.test, /node --test/);
-  assert.match(pkg.scripts.check, /npm run lint/);
+  // check 链必须真的跑到 lint 与 test，允许直连或经 check:node 转一次。
+  // 但 check:node 必须自己含这两条，否则「间接」只是个空壳。
+  assert.match(pkg.scripts['check:node'], /npm run lint/);
+  assert.match(pkg.scripts['check:node'], /npm test|npm run test/);
+  assert.match(pkg.scripts.check, /npm run check:node/);
+  // 纯 Node 子集不得混入需要 Chrome 的环节，否则 CI 会假红灯。
+  // 注意 `verify-baseline.js` 是纯 Node 的，不属于这条排除范围。
+  assert.doesNotMatch(pkg.scripts['check:node'], /check-wgsl|probe-knobs|tools\/baseline\.js/);
   assert.ok(pkg.devDependencies.eslint);
   const config = read('eslint.config.mjs');
   assert.match(config, /no-undef/);
@@ -2352,12 +2359,25 @@ test('P3-8：版本号在 manifest / package / CHANGELOG 三处一致', () => {
     '已发版就不该再有 [未发布] 段：它意味着版本号和内容对不上');
 });
 
-test('P3-7：行为测试占比达到出口标准 50%', () => {
-  const source = read('tools/test/settings.test.js');
-  const total = [...source.matchAll(/^test\(/gm)].length;
-  const behavioral = [...source.matchAll(/^test\('[^']*行为/gm)].length;
-  assert.ok(behavioral / total >= 0.5,
-    '行为测试 ' + behavioral + '/' + total + ' = ' + (100 * behavioral / total).toFixed(1) + '%');
+test('P3-13：行为测试占比达到出口标准 50%（统计整个测试套件）', () => {
+  // 原先只数 settings.test.js，pack.test.js 与 verify.test.js 里的用例完全在
+  // 监管之外 —— 而「出口标准」说的是整个套件，范围必须与 `npm test` 一致。
+  const dir = path.join(ROOT, 'tools/test');
+  let total = 0;
+  let behavioral = 0;
+  for (const f of fs.readdirSync(dir).filter((x) => x.endsWith('.test.js')).sort()) {
+    const s = fs.readFileSync(path.join(dir, f), 'utf8');
+    total += [...s.matchAll(/^test\('/gm)].length;
+    behavioral += [...s.matchAll(/^test\('[^']*行为/gm)].length;
+  }
+  // 两道都是下限，不存在「改个名字就过」的通道：
+  // - 绝对数：把标题里的「行为」二字删掉会立刻掉下去
+  // - 比例：加一堆静态断言测试会把它稀释掉
+  // 余量约 10 条：新增非行为测试时增量很小，红了应补真行为测试，不要改标题。
+  assert.ok(behavioral >= 120, '行为测试绝对数 ' + behavioral + ' < 120');
+  const ratio = behavioral / total;
+  assert.ok(ratio >= 0.5,
+    '行为测试 ' + behavioral + '/' + total + ' = ' + (100 * ratio).toFixed(1) + '%');
 });
 
 test('P3-7 行为：v7 旧配置的取帧方式经完整迁移链抬到 auto 且幂等', () => {
