@@ -713,7 +713,7 @@ test('P4-1：编译未完成时 manager 不建渲染器，就绪后重扫', () =
 });
 
 test('P4-1 行为：shared 只编译首选路径，另一条按需补建', async () => {
-  const a = content.indexOf('function pyramidLayoutEntries()');
+  const a = content.indexOf('class SharedVideoResources');
   const b = content.indexOf('// ============ 共享图片资源 ============');
   assert.ok(a > 0 && b > a);
   const block = content.slice(a, b);
@@ -5329,7 +5329,8 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
   assert.ok(!/_encodePyramid|_ensurePyramidResources|_pyramidReady/.test(renderers));
   const sharedRes = read('src/content/shared-resources.js');
   assert.ok(!/getPyramidPipeline|getPyramidLayout/.test(sharedRes));
-  assert.match(sharedRes, /pyramidDummyEntries\(\)/, '槽位 5/6/7 保留为 dummy，布局稳定');
+  // 1.3.32：占位槽 5/6/7 与 dummy 纹理一起删除（金字塔 1.3.6 就没了，没人读它们）
+  assert.ok(!/pyramid/i.test(sharedRes), 'shared 不应再残留金字塔占位');
   // 诊断必须能看出「配置层数」与「生效层数」
   assert.match(renderers, /layersActive:/);
   const html = read('src/popup/popup.html');
@@ -5601,10 +5602,10 @@ test('回归 1.3.16 行为：单次绘制闸去重，四处热路径优化结构
   assert.equal(o._framesDrawn, 1, '事件重绘不能污染 rVFC 诊断计数');
 
   const shared = read('src/content/shared-resources.js');
-  assert.match(shared, /this\._pyramidDummyEntries = \[/, 'P1: 占位 entries 必须在构造时缓存');
-  assert.match(shared, /pyramidDummyEntries\(\) \{\s*return this\._pyramidDummyEntries;\s*\}/);
-  assert.doesNotMatch(shared, /pyramidDummyEntries\(\) \{[\s\S]{0,120}?createView\(\)/,
-    'P1: 热路径不得再新建 view');
+  // 1.3.32：占位 entries 已删；热路径不应该再有 createView() 这类逐次分配
+  assert.ok(!/pyramid/i.test(shared), '占位槽 5/6/7 已删除');
+  assert.doesNotMatch(shared, /createBindGroup\(\{[\s\S]{0,200}?createView\(\)/,
+    '热路径不得再新建 view');
 
   const renderers = read('src/content/renderers.js');
   assert.match(renderers, /_drawOnce\(record = false\) \{/, 'P3: 必须有单次绘制闸');
@@ -6040,9 +6041,10 @@ test('1.3.27：每帧临时对象复用，且 destroy 释放自建的全部 GPU 
   const shared = read('src/content/shared-resources.js');
   const destroyFn = shared.slice(shared.indexOf('  destroy() {'),
     shared.indexOf('class SharedImageResources'));
-  assert.match(destroyFn, /pyramidDummy\?\.destroy\(\)/,
-    'pyramidDummy 由本类创建，destroy 里漏了它就会在 device 重建时留下孤儿纹理');
-  assert.match(destroyFn, /this\.pyramidDummy = null;/);
+  assert.match(destroyFn, /this\._probeTexture\?\.destroy\(\)/,
+    '探测纹理由本类创建，destroy 里漏了就会在 device 重建时留下孤儿纹理');
+  assert.match(destroyFn, /this\._probeReadback\?\.destroy\(\)/);
+  assert.match(destroyFn, /this\.toneLut\?\.destroy\(\)/);
 });
 
 // ---------- 推荐输入：亮度回退与余量档位 ----------

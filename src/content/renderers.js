@@ -587,7 +587,6 @@ class VideoRenderer {
           { binding: 2, resource: { buffer: this._probeUniform } },
           { binding: 3, resource: shared.toneLut.view },
           { binding: 4, resource: shared.toneLut.sampler },
-          ...shared.pyramidDummyEntries(),
         ],
       });
     } else {
@@ -600,7 +599,6 @@ class VideoRenderer {
           { binding: 2, resource: { buffer: this._probeUniform } },
           { binding: 3, resource: shared.toneLut.view },
           { binding: 4, resource: shared.toneLut.sampler },
-          ...shared.pyramidDummyEntries(),
         ],
       });
     }
@@ -999,7 +997,6 @@ class VideoRenderer {
             { binding: 2, resource: { buffer: this._probeUniform } },
             { binding: 3, resource: shared.toneLut.view },
             { binding: 4, resource: shared.toneLut.sampler },
-          ...shared.pyramidDummyEntries(),
           ],
         });
       } else {
@@ -1012,7 +1009,6 @@ class VideoRenderer {
             { binding: 2, resource: { buffer: this._probeUniform } },
             { binding: 3, resource: shared.toneLut.view },
             { binding: 4, resource: shared.toneLut.sampler },
-          ...shared.pyramidDummyEntries(),
           ],
         });
       }
@@ -1293,7 +1289,6 @@ class VideoRenderer {
         { binding: 2, resource: { buffer: this.uniformBuffer } },
         { binding: 3, resource: this.shared.toneLut.view },
         { binding: 4, resource: this.shared.toneLut.sampler },
-        ...this.shared.pyramidDummyEntries(),
       ],
     });
   }
@@ -1585,7 +1580,6 @@ class VideoRenderer {
               { binding: 2, resource: { buffer: this.uniformBuffer } },
               { binding: 3, resource: this.shared.toneLut.view },
               { binding: 4, resource: this.shared.toneLut.sampler },
-              ...this.shared.pyramidDummyEntries(),
             ],
           });
           this._copyBindGroupTexture = this.videoTexture;
@@ -2690,7 +2684,6 @@ class ImageRenderer {
             { binding: 2, resource: { buffer: this.uniformBuffer } },
             { binding: 3, resource: this.shared.toneLut.view },
             { binding: 4, resource: this.shared.toneLut.sampler },
-            ...this.shared.pyramidDummyEntries(),
           ],
         });
         this._drawBindGroupTexture = this.texture;

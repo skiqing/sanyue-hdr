@@ -1,26 +1,6 @@
 'use strict';
 // HDR Vision — shared-resources.js（从 content-script.js 拆出，Phase 3 / P3-4）
 
-// 1.3.6：槽位 5/6/7 是**保留位**。金字塔 pass 已移除（半分辨率重建跨边混色，
-// 正是 3/4 层虚影的来源），但布局继续留着这三个 entry：
-// 图片 shader 本来就不读，视频 shader 现在也不读，四条管线共用同一套布局，
-// bind group 不必随 shader 变体重建。绑定恒为 1×1 dummy + 同一采样器。
-function pyramidLayoutEntries() {
-  return [
-    { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-    { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-    { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
-  ];
-}
-
-function createDummyPyramidTexture(device) {
-  return device.createTexture({
-    size: [1, 1, 1],
-    format: 'rgba16float',
-    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT,
-  });
-}
-
 class SharedVideoResources {
   // preferredPath：按当前取帧方式只预编译真正会用到的管线（'external' | 'copy'）。
   // 另一条路径首次被请求时才补建（NijiLucid / 设置切换才会走到）。
@@ -39,16 +19,9 @@ class SharedVideoResources {
       minFilter: 'linear',
     });
     // 1.3.6：槽位 5/6/7 已是纯占位（金字塔 pass 移除），保留是为了布局稳定。
-    this.pyramidSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
-    this.pyramidDummy = createDummyPyramidTexture(device);
-    // 1.3.16 / P1：槽位 5/6/7 自 1.3.6 起就是纯占位，view 与 entries 都是不可变对象。
-    // 原先每次 createBindGroup 都新建一次，缓存后热路径零分配。
-    const dummyView = this.pyramidDummy.createView();
-    this._pyramidDummyEntries = [
-      { binding: 5, resource: dummyView },
-      { binding: 6, resource: dummyView },
-      { binding: 7, resource: this.pyramidSampler },
-    ];
+    // 1.3.32：槽位 5/6/7 与 1×1 dummy 纹理一并删除。金字塔 pass 在 1.3.6 就移除了，
+    //   这三个 entry 一直没人读；四条管线现在都只用 0..4，布局天然一致，
+    //   不再需要「保留位换布局稳定」这个理由。
     this.toneLut = new ToneLutManager(device, LUT_SIZE);
 
     // ★ external 路径：binding 0 = externalTexture
@@ -59,7 +32,6 @@ class SharedVideoResources {
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
-        ...pyramidLayoutEntries(),
       ],
     });
     this.pipelineLayoutExternal = device.createPipelineLayout({
@@ -74,7 +46,6 @@ class SharedVideoResources {
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
-        ...pyramidLayoutEntries(),
       ],
     });
     this.pipelineLayoutCopy = device.createPipelineLayout({
@@ -196,13 +167,6 @@ class SharedVideoResources {
     }
   }
 
-  // 1.3.6：金字塔 pass 已移除（半分辨率重建会在硬边处混色，3/4 层的虚影来源）。
-  // 绑定槽 5/6/7 保留为 dummy：布局对所有 shader 变体保持稳定，图片 shader
-  // 本来就不读它们，视频 shader 现在也不读 —— 换 shader 不需要重建 bind group。
-  pyramidDummyEntries() {
-    return this._pyramidDummyEntries;
-  }
-
   // ★ 校准探测：输出到离屏 rgba16float（与显示画布无关，始终可用）
   getProbePipeline(useExternal) {
     const key = useExternal ? '_probePipelineExt' : '_probePipelineCopy';
@@ -305,11 +269,6 @@ class SharedVideoResources {
     try { this.toneLut?.destroy(); } catch {}
     try { this._probeTexture?.destroy(); } catch {}
     try { this._probeReadback?.destroy(); } catch {}
-    // 1.3.27：pyramidDummy 是这个类自己建的纹理，之前漏了释放。
-    //   只有 1×1，字节数可忽略，但 device 重建时每轮都会留下一个孤儿 GPU 对象；
-    //   destroy 的契约是「释放自己创建的全部 GPU 资源」，缺一个就是缺一个。
-    try { this.pyramidDummy?.destroy(); } catch {}
-    this.pyramidDummy = null;
     this._probeTexture = null;
     this._probeReadback = null;
     this._probePipelineExt = null;
@@ -335,9 +294,8 @@ class SharedImageResources {
       magFilter: 'linear',
       minFilter: 'linear',
     });
-    this.pyramidDummy = createDummyPyramidTexture(device);
-    this.pyramidSampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
     this.toneLut = new ToneLutManager(device, LUT_SIZE);
+
     this.bindGroupLayout = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
@@ -345,7 +303,6 @@ class SharedImageResources {
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
-        ...pyramidLayoutEntries(),
       ],
     });
     this.pipelineLayout = device.createPipelineLayout({
