@@ -1667,14 +1667,22 @@
     //   那时跑的是逆色调映射、分层合成照常执行。用设置判断会让这一行与下面的
     //   「HDR 路径」「分层合成」互相否定。
     const hdrActive = resolveHdrSource(diag, cfg);
-    const chain = [hdrActive ? '解码（PQ/HLG）' : '逆色调映射'];
-    if (cfg && cfg.deband?.enabled) chain.push('去色带');
-    if (cfg && cfg.sharpen?.enabled) chain.push('锐化');
-    if (!hdrActive && cfg && (cfg.dualLayer?.layers || 1) > 1) {
-      chain.push('分层合成 ' + cfg.dualLayer.layers + ' 层');
+    // L-空态推断：没有视频诊断时「生效环节」无从谈起 —— 原先按默认 auto
+    // 推断出「解码（PQ/HLG）· 分层合成未执行」，与上一行「本页无有效视频」
+    // /「未响应」自相矛盾。没有 v 就明说没有正在增强的画面，不猜渲染路径。
+    if (!v) {
+      add('diagChain', tr('diagChain', '生效环节'),
+        tr('diagChainNoVideo', '无 —— 本页没有正在增强的视频'));
+    } else {
+      const chain = [hdrActive ? '解码（PQ/HLG）' : '逆色调映射'];
+      if (cfg && cfg.deband?.enabled) chain.push('去色带');
+      if (cfg && cfg.sharpen?.enabled) chain.push('锐化');
+      if (!hdrActive && cfg && (cfg.dualLayer?.layers || 1) > 1) {
+        chain.push('分层合成 ' + cfg.dualLayer.layers + ' 层');
+      }
+      chain.push(hdrActive ? '峰值软肩' : '画布软膝');
+      add('diagChain', tr('diagChain', '生效环节'), chain.join(' → ') + (hdrActive ? '（分层合成未执行）' : ''));
     }
-    chain.push(hdrActive ? '峰值软肩' : '画布软膝');
-    add('diagChain', tr('diagChain', '生效环节'), chain.join(' → ') + (hdrActive ? '（分层合成未执行）' : ''));
 
     // ② 取帧路径（多视频页面标明是第几个，避免截图指向别的渲染器）
     let pathText = '';

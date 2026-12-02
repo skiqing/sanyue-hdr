@@ -1391,6 +1391,8 @@ test('P1-5 行为：DRM 视频不建渲染器，并计入 drmProtectedCount', ()
     drmProtectedCount: 0,
     crossOriginCount: 0,
     failedCodecCount: 0,
+    _countedDRM: new WeakSet(),
+    _countedCrossOrigin: new WeakSet(),
     _loggedDRM: false,
     settings: { hdrSourceMode: 'auto' },
     shared: {},
@@ -1412,6 +1414,29 @@ test('P1-5 行为：DRM 视频不建渲染器，并计入 drmProtectedCount', ()
   assert.equal(R.isDRMProtected({ mediaKeys: {} }), true);
   assert.equal(R.isDRMProtected({ mediaKeys: null }), false);
   assert.equal(R.isDRMProtected(null), false);
+
+  // L-计数去重：DRM 视频没有 renderer，_deactivate 是空操作也不 unobserve，
+  // 滚出再滚入会再走一遍 _activate —— 同一元素不得重复累加。
+  R.VideoManager.prototype._activate.call(mgr, video);
+  R.VideoManager.prototype._activate.call(mgr, video);
+  assert.equal(mgr.drmProtectedCount, 1, '滚动重入不得把计数累加虚高');
+
+  // 跨域同理：同一个元素重复 _activate 只计一次。
+  // 桩必须替换 ctx 全局绑定（导出对象 R.isVideoPixelReadable 只是引用拷贝）。
+  const co = {
+    mediaKeys: null, videoWidth: 640, videoHeight: 360, readyState: 4,
+    currentSrc: 'https://other.example/b.mp4',
+  };
+  const realReadable = R.ctx.isVideoPixelReadable;
+  R.ctx.isVideoPixelReadable = () => false;
+  try {
+    R.VideoManager.prototype._activate.call(mgr, co);
+    R.VideoManager.prototype._activate.call(mgr, co);
+    assert.equal(mgr.crossOriginCount, 1, '跨域计数同样只按元素计一次');
+    assert.equal(mgr.drmProtectedCount, 1, '跨域元素不得被误计为 DRM');
+  } finally {
+    R.ctx.isVideoPixelReadable = realReadable;
+  }
 });
 
 test('P1-5 行为：状态优先上报 drm_protected，而不是谎报未激活', () => {
@@ -6784,4 +6809,91 @@ test('M-8：parity 判据必须按 half ULP，不得回退到 8bit 码值容差'
   assert.match(parity, /Math\.floor\(Math\.log2\(ref\)\) - 10/, 'half 的 1 ULP 口径');
   assert.match(parity, /maxUlp <= 1/, '判定上限 1 ULP');
   assert.doesNotMatch(parity, /1 \/ 255/, '固定 1/255 容差会在暗部放过近百个 ULP');
+});
+
+// ---------- L 系列：全量审查的低优先级 5 项 ----------
+
+test('L-1：canFuse 必须带缩采样门槛，ratio≥1.5 退回 9-tap base', () => {
+  const shader = read('src/content/shaders.js');
+  // 缩采样时 rawColor 是多点平均，baseFromRing12 拿它当中心与
+  // computeLocalBase 的单点中心不再逐位等价 —— 「融合 = 原路径」被打破
+  assert.match(shader, /let canFuse = FUSED_BASE_ENABLED && uniforms\.debandEnabled > 0\.5 &&\s*\n\s*hasRing12 > 0\.5 && abs\(uniforms\.dualLayerRadius - 12\.0\) < 0\.01 &&\s*\n\s*sampleRatio < 1\.5;/);
+});
+
+test('L-3 行为：presetByMode 非法键退回默认，合法键与迁移映射保留', () => {
+  // 非法值不得透传（脏配置会让预设列表整体无高亮）。默认是 DEFAULT_SETTINGS
+  // 里的 { power: 'standard', bt2446a: 'highDynamic' }（GLOBAL_RECOMMENDED 才是 vivid）。
+  assert.equal(S.normalizeSettings({ presetByMode: { power: 'foo' } }).presetByMode.power, 'standard');
+  assert.equal(S.normalizeSettings({ presetByMode: { bt2446a: 'nope' } }).presetByMode.bt2446a, 'highDynamic');
+  // 合法键照常通过。逐字段比较：S 在 vm 沙箱里，对象跨 realm 不能 deepEqual
+  const ok = S.normalizeSettings({ presetByMode: { power: 'softNatural', bt2446a: 'cinema' } }).presetByMode;
+  assert.equal(ok.power, 'softNatural');
+  assert.equal(ok.bt2446a, 'cinema');
+  // 历史迁移映射保留：'standard' 是 power 侧的键误放进 bt2446a 槽 → clarity；
+  // 'twoLayer' 已在 v14 删除 → highDynamic
+  assert.equal(S.normalizeSettings({ presetByMode: { bt2446a: 'standard' } }).presetByMode.bt2446a, 'clarity');
+  assert.equal(S.normalizeSettings({ presetByMode: { bt2446a: 'twoLayer' } }).presetByMode.bt2446a, 'highDynamic');
+  // 非字符串（数字/对象）也不得透传
+  assert.equal(S.normalizeSettings({ presetByMode: { power: 3 } }).presetByMode.power, 'standard');
+});
+
+test('L-4：perf 基线按 UNIFORM_FIELDS.length 写，不得硬编码 48', () => {
+  const perf = read('tools/perf.js');
+  assert.match(perf, /UNIFORM_FIELDS\.length \+ ' 字段纯写入（基线）'/);
+  assert.match(perf, /for \(let k = 0; k < UNIFORM_FIELDS\.length; k\+\+\) out\[k\] = k \* 0\.5;/);
+  assert.doesNotMatch(perf, /k < 48/, 'P3 删字段后 48 的越界写入被 Float32Array 静默丢弃');
+});
+
+test('L-5 行为：无视频诊断时「生效环节」不得按默认 auto 推断渲染路径', () => {
+  const src = read('src/popup/popup.js');
+  const s = fnAt(src, 'diagFill');
+  const e = fnAt(src, 'renderDiagnostics');
+  const block = src.slice(s, e);
+  const ctx = {
+    EXT_VERSION: '1.3.32',
+    lastConn: { state: 'ok', version: '1.3.32' },
+    lastDiag: null,
+    lastSave: { state: 'idle', text: '' },
+    settings: { hdrSourceMode: 'auto', deband: { enabled: false }, sharpen: { enabled: false } },
+    t: (k, f) => f,
+    tf: (k, f, vars) => f.replace(/\{(\w+)\}/g, (m, x) => (vars && vars[x] !== undefined ? vars[x] : m)),
+  };
+  ctx.resolveHdrSource = loadPopupFn(popup, 'resolveHdrSource');
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(block + '\nthis.fn = buildDiagRows;', ctx);
+  const rows = () => {
+    const map = {};
+    for (const r of ctx.fn()) map[r.id] = r;
+    return map;
+  };
+
+  // 无诊断（连接正常但本页无视频）：不得推断出「解码（PQ/HLG）」，
+  // 与「本页无有效视频」自相矛盾
+  let r = rows();
+  assert.match(r.diagChain.value, /没有正在增强的视频/);
+  assert.ok(!/解码（PQ\/HLG）/.test(r.diagChain.value), '无视频时不得推断渲染路径');
+  assert.ok(!/分层合成未执行/.test(r.diagChain.value));
+
+  // 连接超时同样不推断
+  ctx.lastConn = { state: 'timeout', version: '' };
+  r = rows();
+  assert.match(r.diagChain.value, /没有正在增强的视频/);
+
+  // 有视频诊断时仍输出真实环节链（不回归）
+  ctx.lastDiag = {
+    pipelineError: '',
+    video: { path: 'snapshot', reason: 'user', hdrMode: 0, layers: 2, layersActive: 2, canvas: 'rgba16float' },
+  };
+  r = rows();
+  assert.match(r.diagChain.value, /逆色调映射/);
+  assert.ok(!/没有正在增强的视频/.test(r.diagChain.value));
+});
+
+test('L-5b：diagChainNoVideo 键在双语文案中成对存在', () => {
+  const zh = JSON.parse(read('_locales/zh_CN/messages.json'));
+  const en = JSON.parse(read('_locales/en/messages.json'));
+  assert.ok(zh.diagChainNoVideo && zh.diagChainNoVideo.message, 'zh 缺 diagChainNoVideo');
+  assert.ok(en.diagChainNoVideo && en.diagChainNoVideo.message, 'en 缺 diagChainNoVideo');
+  assert.notEqual(zh.diagChainNoVideo.message, en.diagChainNoVideo.message, 'en/zh 不应是同一份文案');
 });

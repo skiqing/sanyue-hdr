@@ -25,6 +25,12 @@ class VideoManager {
     this.failedCodecCount = 0;
     this.crossOriginCount = 0;
     this.drmProtectedCount = 0;
+    // L-计数去重：DRM/跨域视频没有 renderer，_deactivate 对它们是空操作也不
+    // unobserve，每次滚入视口都会再走一遍 _activate。不按元素去重的话，
+    // 反复滚动一次页面，诊断计数就虚高一次（状态枚举只看 >0 不受影响，
+    // 但「N 个跨域视频」的数字会与真实视频数不符）。
+    this._countedDRM = new WeakSet();
+    this._countedCrossOrigin = new WeakSet();
     this._loggedCodecFail = false;
     this._loggedCrossOrigin = false;
     this._loggedDRM = false;
@@ -253,7 +259,11 @@ class VideoManager {
 
     // ★ P1-5：EME 受保护媒体读帧只能拿到黑帧（且不抛错），接管等于整块黑屏。
     if (isDRMProtected(video)) {
-      this.drmProtectedCount = (this.drmProtectedCount || 0) + 1;
+      // L-计数去重：同一元素只计一次，滚动重入不重复累加
+      if (!this._countedDRM.has(video)) {
+        this._countedDRM.add(video);
+        this.drmProtectedCount = (this.drmProtectedCount || 0) + 1;
+      }
       this.observed.add(video);
       if (!this._loggedDRM) {
         console.info('[HDR Vision] 该视频受 DRM 保护（EME），浏览器不允许读帧，已跳过增强');
@@ -264,7 +274,11 @@ class VideoManager {
 
     // ★ 跨域视频读不到像素，直接跳过（不建画布、不报错）
     if (!isVideoPixelReadable(video)) {
-      this.crossOriginCount = (this.crossOriginCount || 0) + 1;
+      // L-计数去重：同一元素只计一次，滚动重入不重复累加
+      if (!this._countedCrossOrigin.has(video)) {
+        this._countedCrossOrigin.add(video);
+        this.crossOriginCount = (this.crossOriginCount || 0) + 1;
+      }
       this.observed.add(video);
       if (!this._loggedCrossOrigin) {
         console.info('[HDR Vision] 该视频受跨域限制，浏览器禁止读取画面像素，已跳过增强');
@@ -304,8 +318,12 @@ class VideoManager {
       renderer.onDestroyed = () => {
         // P1-5：renderer 自毁（GPU 错误/跨域/连续失败）后立刻从管理器移除
         if (this.renderers.get(video) === renderer) this.renderers.delete(video);
-        // 播放中途才检测到 EME（encrypted 事件）时，状态也要能报 drm_protected
-        if (renderer.drmProtected) this.drmProtectedCount = (this.drmProtectedCount || 0) + 1;
+        // 播放中途才检测到 EME（encrypted 事件）时，状态也要能报 drm_protected。
+        // L-计数去重：记入集合，避免同一元素之后重建 renderer 时再计一次。
+        if (renderer.drmProtected && !this._countedDRM.has(video)) {
+          this._countedDRM.add(video);
+          this.drmProtectedCount = (this.drmProtectedCount || 0) + 1;
+        }
         try { this.intersectionObserver?.unobserve(video); } catch {}
         // P2-11：归还后重新统计，等预算的视频可以在下一轮扫描进来
         this._recountTextureBytes();

@@ -11,7 +11,8 @@
  *   - computeUniformData：每帧一次，画质管线的固定 CPU 成本
  *   - clampAt 全表：上面那份的主要构成（夹紧 17 个字段）
  *   - resolveToneTargets：目标白/中调反解（参数不变时命中缓存）
- *   - 数组写满 48 个 uniform 字段：纯存储基线，用来分辨「逻辑」与「赋值」
+ *   - 数组写满全部 uniform 字段（UNIFORM_FIELDS.length）：纯存储基线，
+ *     用来分辨「逻辑」与「赋值」
  *
  * 不测 GPU：WebGPU 的 timestamp-query 在多数桌面驱动上不可用，
  * 墙钟渲染计时受频率/温度影响，波动 >10%，不足以支撑 A/B 结论。
@@ -112,8 +113,11 @@ const EXPRESSION = `(() => {
     }],
     ['resolveToneTargets（命中）', 200000, () =>
       resolveToneTargets(settings.bt2446a, false)],
-    ['48 字段纯写入（基线）', 200000, () => {
-      for (let k = 0; k < 48; k++) out[k] = k * 0.5;
+    // L-字段数：按 UNIFORM_FIELDS.length 写。原先硬编码 48，P3 删 4 个字段后
+    // 只有 44，超出部分的写入被 Float32Array 静默丢弃，「基线」名不副实，
+    // 「逻辑占比」也略有偏差。
+    [UNIFORM_FIELDS.length + ' 字段纯写入（基线）', 200000, () => {
+      for (let k = 0; k < UNIFORM_FIELDS.length; k++) out[k] = k * 0.5;
     }],
   ];
 

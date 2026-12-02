@@ -874,13 +874,23 @@
           clampField('sdrSliderPercent', raw.sdrSliderPercent, merged.sdrSliderPercent));
       }
       if (raw.presetByMode) {
-        if (typeof raw.presetByMode.power === 'string') merged.presetByMode.power = raw.presetByMode.power;
+        // L-白名单：preset 键必须是预设表成员。脏值（手工编辑/导入）原样透传时，
+        // activePresetKey() 指向不存在的预设，整个预设列表无高亮，且脏值会
+        // 长期留在配置里。非法值直接丢弃，保留默认。
+        if (typeof raw.presetByMode.power === 'string' &&
+            POWER_PRESETS[raw.presetByMode.power]) {
+          merged.presetByMode.power = raw.presetByMode.power;
+        }
         if (typeof raw.presetByMode.bt2446a === 'string') {
           // 'twoLayer' 已在 v14 删除；配置快照/导入可能仍带旧值，这里兜底，
           // 避免 activePresetKey() 指向不存在的预设、导致整个列表无高亮。
-          merged.presetByMode.bt2446a = raw.presetByMode.bt2446a === 'standard'
-            ? 'clarity'
-            : (raw.presetByMode.bt2446a === 'twoLayer' ? 'highDynamic' : raw.presetByMode.bt2446a);
+          // 'standard' 是 power 侧的键，历史快照误放进 bt2446a 槽，映射到 clarity。
+          const bKey = raw.presetByMode.bt2446a === 'twoLayer' ? 'highDynamic'
+            : (raw.presetByMode.bt2446a === 'standard' ? 'clarity'
+              : raw.presetByMode.bt2446a);
+          if (BT2446A_PRESETS[bKey]) {
+            merged.presetByMode.bt2446a = bKey;
+          }
         }
       }
       // P2-4：以前是 Object.assign，导入快照里的 exposure:1e9 / maxBoost:99

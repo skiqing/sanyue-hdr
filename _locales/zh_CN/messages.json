@@ -231,6 +231,10 @@
       "description": "Localized UI text (Stage 4 / P3-5)",
       "message": "生效环节"
    },
+   "diagChainNoVideo": {
+      "description": "Localized UI text (Stage 4 / P3-5)",
+      "message": "无 —— 本页没有正在增强的视频"
+   },
    "needs16floatCanvas": {
       "description": "Localized UI text (Stage 4 / P3-5)",
       "message": "（需 16float 画布）"
@@ -395,7 +399,7 @@
       "description": "Capture-path symptom hint (1.3.31)",
       "message": "推荐会把取帧设为「自动」；若出现逐帧亮点闪烁或顶部绿边（AV1/HEVC 源常见），请手动改回「2D 快照」。"
    },
-    "applyRecommendedGreenBandHint": {
+   "applyRecommendedGreenBandHint": {
       "description": "Capture-path symptom hint (1.3.31)",
       "message": "若出现逐帧闪烁或顶部绿边：取帧改 2D 快照"
    },

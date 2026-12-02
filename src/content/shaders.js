@@ -1080,8 +1080,13 @@ if (uniforms.dualLayerEnabled > 0.5 && uniforms.dualLayerMode > 0.5) {
   // P0-2：只有半径恰好 12 时 deband 的 r12 环才与原 9-tap 采样坐标一致；
   // 两个条件都是 uniform，整 draw 一致，不会造成 WGSL 非均匀控制流。
   // 1.3.2：base 尺度固定 1r，2/3/4 层共用 —— 层数不参与色调映射，只往末端叠带通。
+  // L-融合缩采样：ratio≥1.5 时 rawColor 是多点平均（缩采样盒滤波），而
+  // computeLocalBase 的中心是单点采样 —— baseFromRing12 拿平均后的 rawColor 当
+  // 中心，与未融合路径不再逐位等价，「融合 = 原路径」的前提被打破。此时
+  // 必须退回 computeLocalBase。ratio 是逐 draw 常量，不会引入非均匀控制流。
   let canFuse = FUSED_BASE_ENABLED && uniforms.debandEnabled > 0.5 &&
-                hasRing12 > 0.5 && abs(uniforms.dualLayerRadius - 12.0) < 0.01;
+                hasRing12 > 0.5 && abs(uniforms.dualLayerRadius - 12.0) < 0.01 &&
+                sampleRatio < 1.5;
   var baseSpread = 9.0;
   if (canFuse) {
     let s = baseFromRing12(ring12Samples, rawColor);

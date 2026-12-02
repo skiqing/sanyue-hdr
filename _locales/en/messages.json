@@ -231,6 +231,10 @@
       "description": "Localized UI text (Stage 4 / P3-5)",
       "message": "Active stages"
    },
+   "diagChainNoVideo": {
+      "description": "Localized UI text (Stage 4 / P3-5)",
+      "message": "None — no video is being enhanced on this page"
+   },
    "needs16floatCanvas": {
       "description": "Localized UI text (Stage 4 / P3-5)",
       "message": " (needs 16float canvas)"
