@@ -17,15 +17,15 @@
 'use strict';
 
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const vm = require('vm');
-const { spawn, execFileSync } = require('child_process');
+
+const { GPU_PAGE_HELPERS } = require('./lib/gpu-page');
+const { runInChrome } = require('./lib/gpu-harness');
 
 const ROOT = path.resolve(__dirname, '..');
 const SRC = path.join(ROOT, 'src', 'content', 'shaders.js');
 const PORT = 9418;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // 1.3.21：E 段（真实尺度）的双边环半径可覆盖。
 //   默认 4 是历史口径：512x288 画布上 r=4 的 T/r 与 1080p 上 r=12 等价，
@@ -41,21 +41,6 @@ const RADIUS = (() => {
   }
   return Number.isFinite(v) ? v : 4;
 })();
-
-function findChrome() {
-  const candidates = [
-    process.env.CHROME_PATH,
-    'C:/Program Files/Google/Chrome/Application/chrome.exe',
-    'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
-    path.join(process.env.LOCALAPPDATA || '', 'Google/Chrome/Application/chrome.exe'),
-    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-    'C:/Program Files/Microsoft/Edge/Application/msedge.exe',
-  ].filter(Boolean);
-  for (const p of candidates) {
-    try { if (fs.statSync(p).isFile()) return p; } catch { /* continue */ }
-  }
-  throw new Error('找不到 Chrome/Edge，可用 CHROME_PATH 指定');
-}
 
 function extract() {
   const src = fs.readFileSync(SRC, 'utf8');
@@ -88,61 +73,33 @@ const LUT = new Uint16Array(${JSON.stringify(Array.from(spec.lut))});
 const U = Object.fromEntries(FIELDS.map((n, i) => [n, i]));
 const W = 32, H = 32;
 
+${GPU_PAGE_HELPERS}
+
 window.__run = async function () {
   const log = [];
   log.push('E 段半径: ' + RADIUS + 'px' + (RADIUS === 4 ? '（默认口径，T/r 等价 1080p+r12）' : '（--radius 覆盖）'));
   try {
     if (!navigator.gpu) throw new Error('navigator.gpu 不存在');
-    const adapter = await navigator.gpu.requestAdapter();
-    if (!adapter) throw new Error('requestAdapter 返回 null');
-    const device = await adapter.requestDevice();
+    const device = await gpuBoot();
     device.addEventListener('uncapturederror', (e) => { log.push('GPU error: ' + e.error.message); });
 
-    const bgl = device.createBindGroupLayout({ entries: [
-      { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-      { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-      { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-      { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-      { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-      // 1.3.1：视频 shader 的 L1/L2 金字塔槽位；本工具用 srcTex 作 dummy
-      { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-      { binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-      { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-    ] });
+    const bgl = makeSdrLayout(device);
     const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
 
     device.pushErrorScope('validation');
-    const mod = device.createShaderModule({ code: shader, label: 'copy' });
-    const pipe = device.createRenderPipeline({
-      layout,
-      vertex: { module: mod, entryPoint: 'vertexMain' },
-      fragment: { module: mod, entryPoint: 'fragmentMain', targets: [{ format: 'rgba16float' }] },
-      primitive: { topology: 'triangle-list' },
-    });
+    const pipe = makeSdrPipeline(device, layout, shader, 'copy', 'rgba16float');
     const err = await device.popErrorScope();
     if (err) throw new Error('pipeline 创建失败: ' + err.message);
 
     // P0-2：关闭融合开关的对照管线，用于逐像素验证采样复用没有改变输出
-    const modB = device.createShaderModule({ code: shaderNoFuse, label: 'copy-no-fuse' });
-    const pipeB = device.createRenderPipeline({
-      layout,
-      vertex: { module: modB, entryPoint: 'vertexMain' },
-      fragment: { module: modB, entryPoint: 'fragmentMain', targets: [{ format: 'rgba16float' }] },
-      primitive: { topology: 'triangle-list' },
-    });
+    const pipeB = makeSdrPipeline(device, layout, shaderNoFuse, 'copy-no-fuse', 'rgba16float');
 
     const srcTex = device.createTexture({
       size: [W, H, 1], format: 'rgba8unorm',
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
-    const lutTex = device.createTexture({
-      size: [256, 6, 1], format: 'r16float',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
-    device.queue.writeTexture({ texture: lutTex }, LUT,
-      { bytesPerRow: 256 * 2, rowsPerImage: 6 }, { width: 256, height: 6 });
-
-    const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+    const lutTex = makeLut(device, LUT);
+    const sampler = makeSampler(device);
     const ub = device.createBuffer({ size: 48 * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const u = new Float32Array(48);
     u[U.exposureMultiplier] = 1;
@@ -184,9 +141,6 @@ window.__run = async function () {
       { binding: 2, resource: { buffer: ub } },
       { binding: 3, resource: lutTex.createView() },
       { binding: 4, resource: sampler },
-      { binding: 5, resource: srcTex.createView() },
-      { binding: 6, resource: srcTex.createView() },
-      { binding: 7, resource: sampler },
     ] });
 
     const bgReal = device.createBindGroup({ layout: bgl, entries: [
@@ -195,9 +149,6 @@ window.__run = async function () {
       { binding: 2, resource: { buffer: ub } },
       { binding: 3, resource: lutTex.createView() },
       { binding: 4, resource: sampler },
-      { binding: 5, resource: srcTex.createView() },
-      { binding: 6, resource: srcTex.createView() },
-      { binding: 7, resource: sampler },
     ] });
     async function buildPyramid(values) {
       for (let i = 0; i < W * H; i++) {
@@ -213,13 +164,6 @@ window.__run = async function () {
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
     });
     const readBuf = device.createBuffer({ size: 256 * H, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-
-    function half(h) {
-      const s = (h & 0x8000) ? -1 : 1, e = (h >> 10) & 0x1f, m = h & 0x3ff;
-      if (e === 0) return s * Math.pow(2, -14) * (m / 1024);
-      if (e === 31) return m ? NaN : s * Infinity;
-      return s * Math.pow(2, e - 15) * (1 + m / 1024);
-    }
 
     const pixels = new Uint8Array(W * H * 4);
     async function render(dualOn, values, useNoFuse, bindGroup = bg) {
@@ -405,9 +349,6 @@ window.__run = async function () {
       { binding: 2, resource: { buffer: ub } },
       { binding: 3, resource: lutTex.createView() },
       { binding: 4, resource: sampler },
-      { binding: 5, resource: bSrc.createView() },
-      { binding: 6, resource: bSrc.createView() },
-      { binding: 7, resource: sampler },
     ] });
 
     async function buildBigPyramid(values) {
@@ -662,72 +603,14 @@ window.__run = async function () {
 }
 
 async function main() {
-  const chromePath = findChrome();
   const spec = extract();
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hdrvision-dual-'));
-  const page = path.join(tmp, 'check.html');
-  fs.writeFileSync(page, buildPage(spec, RADIUS), 'utf8');
-
-  const chrome = spawn(chromePath, [
-    '--headless=new',
-    '--remote-debugging-port=' + PORT,
-    '--user-data-dir=' + path.join(tmp, 'profile'),
-    '--enable-unsafe-webgpu',
-    '--use-angle=d3d11',
-    '--no-first-run',
-    '--no-default-browser-check',
-    'about:blank',
-  ], { stdio: 'ignore' });
-
-  let ws;
-  try {
-    let ready = false;
-    for (let i = 0; i < 40; i++) {
-      try { await (await fetch(`http://127.0.0.1:${PORT}/json/version`)).json(); ready = true; break; }
-      catch { await sleep(300); }
-    }
-    if (!ready) throw new Error('Chrome 调试端口未就绪');
-    const target = await (await fetch(`http://127.0.0.1:${PORT}/json/new?about:blank`, { method: 'PUT' })).json();
-    ws = new WebSocket(target.webSocketDebuggerUrl);
-    let seq = 0;
-    const pending = new Map();
-    ws.addEventListener('message', (ev) => {
-      const msg = JSON.parse(ev.data);
-      if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
-    });
-    await new Promise((res, rej) => {
-      ws.addEventListener('open', res);
-      ws.addEventListener('error', () => rej(new Error('CDP 连接失败')));
-    });
-    const send = (method, params = {}) => new Promise((res) => {
-      const id = ++seq;
-      pending.set(id, res);
-      ws.send(JSON.stringify({ id, method, params }));
-    });
-    await send('Page.enable');
-    await send('Page.navigate', { url: 'file:///' + page.replace(/\\/g, '/') });
-    await sleep(2000);
-    const r = await send('Runtime.evaluate', {
-      expression: 'window.__run()',
-      awaitPromise: true,
-      returnByValue: true,
-      timeout: 60000,
-    });
-    if (r.result && r.result.exceptionDetails) {
-      throw new Error('页面异常: ' + JSON.stringify(r.result.exceptionDetails).slice(0, 400));
-    }
-    const text = (r.result && r.result.result && r.result.result.value) || '';
-    console.log(text);
-    process.exitCode = /亮度一致（PASS）/.test(text) ? 0 : 1;
-  } finally {
-    try { if (ws) ws.close(); } catch { /* ignore */ }
-    try {
-      if (process.platform === 'win32') execFileSync('taskkill', ['/PID', String(chrome.pid), '/T', '/F'], { stdio: 'ignore' });
-      else chrome.kill();
-    } catch { /* ignore */ }
-    await sleep(200);
-    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
-  }
+  const text = await runInChrome(buildPage(spec, RADIUS), 'window.__run()', {
+    port: PORT,
+    warmupMs: 2000,
+    timeoutMs: 180000,
+  });
+  console.log(text);
+  process.exitCode = /亮度一致（PASS）/.test(text) ? 0 : 1;
 }
 
 main().catch((e) => { console.error('检查失败:', e.message); process.exitCode = 1; });

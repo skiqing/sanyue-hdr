@@ -28,6 +28,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { ROOT, extractShader, runInChrome } = require('./lib/gpu-harness');
 const { encodePNG } = require('./lib/png');
+const { GPU_PAGE_HELPERS } = require('./lib/gpu-page');
 
 const OUT_ROOT = path.join(__dirname, 'baseline');
 const PORT = 9421;
@@ -219,43 +220,25 @@ function b64f32(arr) {
   return btoa(s);
 }
 
+${GPU_PAGE_HELPERS}
+
 window.__render = async function () {
   try {
     if (!navigator.gpu) throw new Error('navigator.gpu 不存在');
-    const adapter = await navigator.gpu.requestAdapter();
-    if (!adapter) throw new Error('requestAdapter 返回 null');
-    const device = await adapter.requestDevice();
+    const device = await gpuBoot();
     const gpuErrors = [];
     device.addEventListener('uncapturederror', (e) => gpuErrors.push(e.error.message));
 
-    const bgl = device.createBindGroupLayout({ entries: [
-      { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-      { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-      { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
-      { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
-      { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
-    ] });
+    const bgl = makeSdrLayout(device);
     const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
 
     device.pushErrorScope('validation');
-    const mod = device.createShaderModule({ code: shader, label: 'baseline' });
-    const pipe = device.createRenderPipeline({
-      layout,
-      vertex: { module: mod, entryPoint: 'vertexMain' },
-      fragment: { module: mod, entryPoint: 'fragmentMain', targets: [{ format: 'rgba16float' }] },
-      primitive: { topology: 'triangle-list' },
-    });
+    const pipe = makeSdrPipeline(device, layout, shader, 'baseline', 'rgba16float');
     const perr = await device.popErrorScope();
     if (perr) throw new Error('pipeline 创建失败: ' + perr.message);
 
-    const lutTex = device.createTexture({
-      size: [256, 6, 1], format: 'r16float',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
-    device.queue.writeTexture({ texture: lutTex }, LUT,
-      { bytesPerRow: 256 * 2, rowsPerImage: 6 }, { width: 256, height: 6 });
-
-    const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
+    const lutTex = makeLut(device, LUT);
+    const sampler = makeSampler(device);
     const ub = device.createBuffer({ size: 48 * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     const u = new Float32Array(48);
 
@@ -288,13 +271,6 @@ window.__render = async function () {
       const r = { srcTex, outTex, rowBytes, readBuf, bg };
       resCache.set(key, r);
       return r;
-    }
-
-    function half(h) {
-      const s = (h & 0x8000) ? -1 : 1, e = (h >> 10) & 0x1f, m = h & 0x3ff;
-      if (e === 0) return s * Math.pow(2, -14) * (m / 1024);
-      if (e === 31) return m ? NaN : s * Infinity;
-      return s * Math.pow(2, e - 15) * (1 + m / 1024);
     }
 
     async function render(over, pixels, w, h) {
