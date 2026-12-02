@@ -59,18 +59,37 @@
 ## 开发
 
 ```bash
-npm install       # 安装 eslint 等开发依赖
-npm run check     # 完整检查：lint + 测试 + WGSL 编译 + shader parity + 双输出一致性
-npm test          # 仅运行单元测试
-npm run lint      # 仅运行 eslint
+npm install        # 安装 eslint 等开发依赖
+npm run check      # 完整门禁：check:node + WGSL 编译 + shader parity + 双输出 + 旋钮实测 + 基线比对
+npm run check:node # 纯 Node 子集（CI 用的就是这一条）：lint + 单元测试 + 验收报告
+npm test           # 仅单元测试
+npm run lint       # 仅 eslint
+npm run pack       # 打商店包到 dist/hdr-vision-<version>.zip
+npm run verify     # 生成跨版本目视验收报告（tools/baseline/report-*.html）
+npm run baseline   # 抓一份当前画质基线（默认按 package.json 版本命名）
+npm run baseline:check # 只比对当前基线，不重抓（check 链里跑的就是这一条）
+npm run band       # detail 频响扫频
+npm run noise      # 压缩退化测量
+npm run perf       # 在 Chrome 里实测单帧 CPU 耗时
+npm run perf:samples # 同上，出一组重复采样
 ```
 
-项目自带四类验证脚本（在 `tools/`）：
+`check` 与 `check:node` 的关系是**一条链加一个子集**：`check:node` 只装纯 Node 能跑的环节，CI（`.github/workflows/check.yml`）也只调它，两边共用同一份定义。往 `check` 里加环节时**必须同时加进 `check:node`**，否则本地绿、远端不查，两边就开始漂移。`check-wgsl` / `check-shader-parity` / `check-dual-output` / `probe-knobs` / `baseline` 需要真实 Chrome + WebGPU，刻意留在 `check` 里 —— 托管 runner 没有 GPU，放进去只会变成假红灯。
 
-- `check-wgsl.js` — 真实编译 WGSL 着色器，捕获保留字等静默错误
-- `check-shader-parity.js` — 用真实 WebGPU 对比视频/图片着色器输出一致性
-- `check-dual-output.js` — 验证双层开关的高光亮度一致性
-- `probe-knobs.js` — 实测整体强度与细节增益的真实作用
+工具脚本都在 `tools/`：
+
+| 脚本 | 用途 |
+|---|---|
+| `check-wgsl.js` | 真实编译 WGSL 着色器，捕获保留字等静默错误 |
+| `check-shader-parity.js` | 用真实 WebGPU 对比视频/图片着色器输出一致性 |
+| `check-dual-output.js` | 验证双层开关的高光亮度一致性 |
+| `probe-knobs.js` | 实测整体强度与细节增益的真实作用 |
+| `baseline.js` | 抓/比对画质基线；`--band` 频响扫频、`--noise` 压缩退化、`--temporal` 时域实验 |
+| `verify-baseline.js` | 生成跨版本目视验收报告（缺失的基线目录会跳过并在报告里点名） |
+| `pack.js` | 打商店 zip；清单缺文件、`popup.html` 引用的资源不在包内都直接失败 |
+| `perf.js` | 在 Chrome 里测单帧 CPU 耗时（`--samples` 出一组采样） |
+
+`tools/local-video/` 是本地调试用的静态服务器与测试页（Windows 下双击 `start.cmd`）。
 
 ## 目录结构
 
