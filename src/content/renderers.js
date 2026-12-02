@@ -163,7 +163,10 @@ class VideoRenderer {
     this._fpsWindowCount = 0;
     // ★ 1.2.55：_renderFrame() 有七条提前返回路径，全都不留痕迹 —— 于是
     //   「少画了 195 帧」只能靠猜。逐条计数，跳帧原因才可归因。
-    this._skips = { dead: 0, backoff: 0, nodev: 0, nosize: 0, notready: 0, source: 0, error: 0 };
+    // ★ 面板口径：fail = 渲染抛异常的次数。原来这类失败只在 catch 里 warn 一次，
+    //   跳帧原因里一条不留，面板只剩「退避 N」——原因被完全吞掉。
+    this._skips = { dead: 0, backoff: 0, nodev: 0, nosize: 0, notready: 0, source: 0, error: 0, fail: 0 };
+    this.renderError = null;
     this._winDrawn0 = 0;
     this._winPresented0 = 0;
     // ★ 1.2.54：落后速率。绝对差（presented - drawn）里含启动阶段漏画的固定
@@ -1450,6 +1453,7 @@ class VideoRenderer {
       paceDrift: Math.round((this._paceDrift || 0) * 100) / 100,
       // 跳帧原因（累计）。全零 = 每个回调都画出来了。
       skips: { ...(this._skips || {}) },
+      renderError: this.renderError || '',
       backoffInSec: this._backoffUntil
         ? Math.max(0, Math.round((this._backoffUntil - Date.now()) / 1000))
         : 0,
@@ -2095,6 +2099,8 @@ class VideoRenderer {
       }
       return true;
     } catch (e) {
+      this._skip('fail');
+      this.renderError = (e && e.message ? e.message : String(e)).slice(0, 200);
       if (!this._noteRenderFailure()) return this._skip('error');
       if (this.tainted || isTaintError(e)) {
         // 跨域污染：重试无意义，直接从画布撤掉、恢复原视频

@@ -653,6 +653,9 @@ class HDRController {
       videoTotal: videos.length,
       status: this.getStatus(),
       pipelineError: this._pipelineError || '',
+      // ★ 面板口径：渲染循环里被 catch 救下的异常。管线错误（建不起来）与渲染错误
+      //   是两类：前者一行都画不出来，后者是画到一半抛了。面板分两处显示同一行。
+      renderError: (active && active.renderError) || '',
       counts: {
         videos: vm?.detectedVideoCount || 0,
         hdr: vm?.detectedHDRCount || 0,

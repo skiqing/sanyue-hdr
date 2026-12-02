@@ -1641,7 +1641,15 @@
     //   会误导用户去调一个没作用的滑块。这里按真实路径列出，越往后越难看出来。
     //   cfg 兜底：buildDiagRows 在测试沙箱里被单独调用，闭包外的 settings 不存在。
     const cfg = typeof settings === 'undefined' ? null : settings;
-    const hdrActive = ((cfg && cfg.hdrSourceMode) || 'auto') !== 'off';
+    // ★ 面板口径：用**实测** hdrMode 判断实际走哪条，不再用设置。
+    //   hdrSourceMode='auto' 恒不等于 'off'，但 auto 可能把片源判成 SDR（hdrMode 0）——
+    //   那时跑的是逆色调映射、分层合成照常执行。用设置判断会让这一行与下面的
+    //   「HDR 路径」「分层合成」互相否定（实测：auto + SDR 片源时面板同时写着
+    //   「解码（PQ/HLG）· 分层合成未执行」和「2 层 · base/detail」）。
+    //   v 缺失（还没查询过）才退回设置，保证空态不误报。
+    const hdrActive = v && typeof v.hdrMode === 'number'
+      ? v.hdrMode > 0
+      : ((cfg && cfg.hdrSourceMode) || 'auto') !== 'off';
     const chain = [hdrActive ? '解码（PQ/HLG）' : '逆色调映射'];
     if (cfg && cfg.deband?.enabled) chain.push('去色带');
     if (cfg && cfg.sharpen?.enabled) chain.push('锐化');
@@ -1791,6 +1799,9 @@
       const sk = v.skips || {};
       const other = (sk.nodev || 0) + (sk.nosize || 0) + (sk.source || 0) + (sk.dead || 0);
       const parts = [];
+      // ★ 面板口径：渲染抛异常原来一帧都不计数 —— 面板只剩「退避 N」，原因被吞掉。
+      //   失败次数与退避分开报：失败是「抛了几次」，退避是「回调被挡了几次」。
+      if (sk.fail) parts.push(diagFill(tr('diagSkipFail', '失败 {n}'), { n: sk.fail }));
       if (sk.notready) parts.push(diagFill(tr('diagSkipNotReady', '未就绪 {n}'), { n: sk.notready }));
       if (sk.backoff) parts.push(diagFill(tr('diagSkipBackoff', '退避 {n}'), { n: sk.backoff }));
       if (sk.error) parts.push(diagFill(tr('diagSkipError', '出错 {n}'), { n: sk.error }));
@@ -1822,6 +1833,13 @@
       } else if (v.padded && v.padProbe === 'done') {
         // 只有探针真的跑完才敢说「实测无需裁」；idle / skip 并没有测量过。
         paddedText = diagFill(tr('diagPaddedNoCrop', '是 · {coded} → {visible} · 实测无需裁'),
+          { coded: v.coded || '?', visible: v.visible || '?' });
+      } else if (v.padded) {
+        // ★ 面板口径：补齐是真的，但探针没跑 —— 快照路径下 _maybeProbePad() 在
+        //   !useExternalTexture 时直接 return，状态停在 idle/skip。
+        //   原来这里落到最后的「否」，等于把「有补齐、只是当前路径不裁」说成
+        //   「没有补齐」，正好和「取帧路径 · padded」互相打脸。
+        paddedText = diagFill(tr('diagPaddedNoCropPath', '是 · {coded} → {visible} · 当前路径不做裁切'),
           { coded: v.coded || '?', visible: v.visible || '?' });
       } else {
         paddedText = tr('diagPaddedNo', '否');
@@ -1864,7 +1882,12 @@
         ? settings.dualLayer.layers : 0;
       const want = v.layers || localLayers || 1;
       const got = v.layersActive || want;
-      if (got > 2) {
+      // ★ 面板口径：HDR 源接管时着色器在解码后直接 return，分层整段不执行 ——
+      //   这一行必须与「生效环节」同一口径，否则用户会去调一个没作用的滑块。
+      const layerSkipped = v && typeof v.hdrMode === 'number' && v.hdrMode > 0 && got > 1;
+      if (layerSkipped) {
+        layersText = diagFill(tr('diagLayersSkipped', '{n} 层 · 未执行（HDR 源接管）'), { n: got });
+      } else if (got > 2) {
         layersText = diagFill(tr('diagLayersNarrow', '{n} 层 · 窄带细节（全分辨率）'), { n: got });
       } else if (want === 2) {
         layersText = tr('diagLayersBase', '2 层 · base/detail');
@@ -1911,9 +1934,11 @@
     }
     add('diagCounts', tr('diagCounts', '页面计数'), countsText);
 
-    // ⑦ 管线错误：非空才占位
+    // ⑦ 管线错误：非空才占位。
+    //   ★ 面板口径：渲染循环里的异常（catch 里救回来的那种）原来只 warn 到控制台，
+    //   面板一律显示空。现在把它抬到这里 —— 首帧反复失败时这是唯一的线索。
     add('diagError', tr('diagPipeline', '管线错误'),
-      (diag && diag.pipelineError) || '', { hideIfEmpty: true, rowId: 'diagErrorRow' });
+      (diag && (diag.pipelineError || diag.renderError)) || '', { hideIfEmpty: true, rowId: 'diagErrorRow' });
 
     // ⑧ 最近保存：本地状态，不依赖内容脚本
     add('diagSave', tr('diagSave', '最近保存'),

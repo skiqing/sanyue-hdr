@@ -587,6 +587,10 @@
       "description": "Diagnostics (1.2.55)",
       "message": "backoff {n}"
    },
+   "diagSkipFail": {
+      "description": "Diagnostics (render failure count)",
+      "message": "Failed {n}"
+   },
    "diagSkipError": {
       "description": "Diagnostics (1.2.55)",
       "message": "error {n}"
@@ -626,6 +630,10 @@
    "diagSizeNoMeasure": {
       "description": "Diagnostics (1.2.52)",
       "message": "display not measured"
+   },
+   "diagPaddedNoCropPath": {
+      "description": "Diagnostics (padded but probe skipped)",
+      "message": "Yes · {coded} → {visible} · no crop on this path"
    },
    "diagPaddedNo": {
       "description": "Diagnostics (1.2.38)",
@@ -798,6 +806,10 @@
    "diagSourceDepsMissing": {
       "description": "Content script dependency missing (P4-2)",
       "message": "Missing dependencies: {list} (check manifest order)"
+   },
+   "diagLayersSkipped": {
+      "description": "Diagnostics (HDR source skips layering)",
+      "message": "{n} layers · not applied (HDR source)"
    },
    "diagLayersNarrow": {
       "description": "Diagnostics (1.3.6 narrow-band)",

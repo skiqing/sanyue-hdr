@@ -587,6 +587,10 @@
       "description": "Diagnostics (1.2.55)",
       "message": "退避 {n}"
    },
+   "diagSkipFail": {
+      "description": "Diagnostics (render failure count)",
+      "message": "失败 {n}"
+   },
    "diagSkipError": {
       "description": "Diagnostics (1.2.55)",
       "message": "出错 {n}"
@@ -626,6 +630,10 @@
    "diagSizeNoMeasure": {
       "description": "Diagnostics (1.2.52)",
       "message": "显示尺寸未测"
+   },
+   "diagPaddedNoCropPath": {
+      "description": "Diagnostics (padded but probe skipped)",
+      "message": "是 · {coded} → {visible} · 当前路径不做裁切"
    },
    "diagPaddedNo": {
       "description": "Diagnostics (1.2.38)",
@@ -798,6 +806,10 @@
    "diagSourceDepsMissing": {
       "description": "Content script dependency missing (P4-2)",
       "message": "依赖缺失 · {list}（检查 manifest 顺序）"
+   },
+   "diagLayersSkipped": {
+      "description": "Diagnostics (HDR source skips layering)",
+      "message": "{n} 层 · 未执行（HDR 源接管）"
    },
    "diagLayersNarrow": {
       "description": "Diagnostics (1.3.6 narrow-band)",

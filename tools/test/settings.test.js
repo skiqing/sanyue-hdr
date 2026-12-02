@@ -3592,6 +3592,67 @@ test('诊断块空态自证：连接状态逐种情况给出原因，而不是�
   assert.match(src, /const rows = buildDiagRows\(\)\.filter\(\(r\) => r\.value\)/);
 });
 
+// ---------- 面板口径：自相矛盾与失败归因 ----------
+
+test('生效环节必须用实测 hdrMode，而不是 hdrSourceMode 设置', () => {
+  const src = read('src/popup/popup.js');
+  const s = fnAt(src, 'diagFill');
+  const e = fnAt(src, 'renderDiagnostics');
+  const block = src.slice(s, e);
+
+  const ctx = {
+    EXT_VERSION: '1.3.32',
+    lastConn: { state: 'ok', version: '1.3.32' },
+    lastSave: { state: 'idle', text: '' },
+    // 设置是 auto（≠ off），但下面两种实测结果都要能被如实显示
+    settings: {
+      hdrSourceMode: 'auto',
+      deband: { enabled: false },
+      sharpen: { enabled: false },
+      dualLayer: { layers: 2, enabled: true },
+      mappingMode: 'bt2446a',
+      bt2446a: {},
+    },
+    t: (k, f) => f,
+    tf: (k, f, vars) => f.replace(/\{(\w+)\}/g, (m, x) => (vars && vars[x] !== undefined ? vars[x] : m)),
+  };
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(block + '\nthis.fn = buildDiagRows;', ctx);
+  const map = () => {
+    const m = {};
+    for (const row of ctx.fn()) m[row.id] = row;
+    return m;
+  };
+
+  // 实测 SDR（hdrMode 0）：走逆色调映射，分层合成照常执行
+  ctx.lastDiag = {
+    pipelineError: '',
+    video: { path: 'snapshot', reason: 'user', hdrMode: 0, layers: 2, layersActive: 2, canvas: 'rgba16float' },
+  };
+  let r = map();
+  assert.match(r.diagChain.value, /逆色调映射/, 'hdrMode 0 时必须是逆色调映射');
+  assert.ok(!/解码（PQ\/HLG）/.test(r.diagChain.value), 'hdrMode 0 时不得声称在做 PQ/HLG 解码');
+  assert.ok(!/分层合成未执行/.test(r.diagChain.value), 'hdrMode 0 时分层是执行了的');
+  assert.match(r.diagLayers.value, /2 层 · base\/detail/);
+
+  // 实测 HDR（hdrMode 1）：解码后直接 return，分层不执行
+  ctx.lastDiag.video.hdrMode = 1;
+  r = map();
+  assert.match(r.diagChain.value, /解码（PQ\/HLG）/);
+  assert.match(r.diagChain.value, /分层合成未执行/);
+  assert.match(r.diagLayers.value, /未执行（HDR 源接管）/, '两行必须同一口径，不能一边说未执行一边说 2 层');
+
+  // 渲染异常要能进「管线错误」行，且失败次数单独计数
+  ctx.lastDiag.renderError = 'copyExternalImageToTexture: 尺寸不匹配';
+  ctx.lastDiag.video.skips = { fail: 241, backoff: 219 };
+  r = map();
+  assert.match(r.diagError.value, /尺寸不匹配/);
+  assert.match(r.diagSkip.value, /失败 241/);
+  assert.match(r.diagSkip.value, /退避 219/);
+});
+
+
 // ---------- 1.2.40：绿边行的语义不能被读成「查过、没问题」 ----------
 
 test('绿边检测行：快照/直拷路径不适用，external 未检出只代表可见区', () => {
@@ -5028,10 +5089,60 @@ test('1.2.64 契约：探针走共享离屏通路、有重试与不裁兜底，�
   const en = JSON.parse(read('_locales/en/messages.json'));
   assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
   for (const k of ['diagPaddedModel', 'diagPaddedModelBottom', 'diagPaddedProbing',
-    'diagPaddedProbeFail', 'diagGreenTrimmed']) {
+    'diagPaddedProbeFail', 'diagGreenTrimmed', 'diagPaddedNoCropPath']) {
     assert.ok(zh[k] && en[k], '语言包缺少 ' + k);
   }
   assert.match(zh.diagPaddedModel.message, /GPU 实测/);
+});
+
+test('诊断面板：有补齐但探针没跑时，不能显示成「否」', () => {
+  const src = read('src/popup/popup.js');
+  const s = fnAt(src, 'diagFill');
+  const e = fnAt(src, 'renderDiagnostics');
+  const block = src.slice(s, e);
+
+  const ctx = {
+    EXT_VERSION: '1.3.32',
+    lastConn: { state: 'ok', version: '1.3.32' },
+    lastSave: { state: 'idle', text: '' },
+    t: (k, f) => f,
+    tf: (k, f, vars) => f.replace(/\{(\w+)\}/g, (m, x) => (vars && vars[x] !== undefined ? vars[x] : m)),
+  };
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(block + '\nthis.fn = buildDiagRows;', ctx);
+  const row = () => {
+    const m = {};
+    for (const r of ctx.fn()) m[r.id] = r;
+    return m.diagPadded.value;
+  };
+
+  const base = {
+    path: 'snapshot', reason: 'padded', hdrMode: 0,
+    padded: true, coded: '1920x1088', visible: '1920x1080',
+    extPadTop: 0, extPadBottom: 0,
+  };
+
+  // 快照路径：_maybeProbePad 直接 return，状态停在 skip —— 补齐是真的
+  ctx.lastDiag = { video: { ...base, padProbe: 'skip' } };
+  let v = row();
+  assert.match(v, /1920x1088 → 1920x1080/, '必须把 coded → visible 报出来');
+  assert.match(v, /当前路径不做裁切/, 'skip 时必须说清「有补齐、只是不裁」');
+  assert.ok(v !== '否', '不能把「没测」显示成「没有补齐」');
+
+  // 探针跑完且一行都没数到：这才是真的不需要裁
+  ctx.lastDiag = { video: { ...base, padProbe: 'done' } };
+  assert.match(row(), /实测无需裁/);
+
+  // 测量中 / 测失败 仍要有各自的话术
+  ctx.lastDiag = { video: { ...base, padProbe: 'running' } };
+  assert.match(row(), /测量中/);
+  ctx.lastDiag = { video: { ...base, padProbe: 'failed' } };
+  assert.match(row(), /未测到/);
+
+  // 没有补齐的源（4K / 720p）必须老实说「否」
+  ctx.lastDiag = { video: { ...base, padded: false, coded: '3840x2160', visible: '3840x2160', padProbe: 'skip' } };
+  assert.equal(row(), '否');
 });
 
 test('缺陷审查修复：枚举白名单、诊断不谎报实测、按需启动不误报 WebGPU', () => {
