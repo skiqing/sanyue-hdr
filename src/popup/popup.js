@@ -814,8 +814,17 @@
   // ★ 层数滑块是唯一入口：1 层时半径/细节没有作用对象，置灰避免「拧了没反应」
   //   1.3.29：HDR 源接管时同样没作用 —— 那条路径只做解码 + 去色带/CAS + 软肩，
   //   不执行分层合成（见 shaders.js 的早退块）。不置灰的话，用户会一直拧一个死滑块。
+  //   1.3.32：判据从「设置」改成「实测」。hdrSourceMode='auto' 恒不等于 'off'，
+  //   但 auto 可能把片源判成 SDR（hdrMode 0）—— 那时分层照常执行。原来按设置判，
+  //   会把一个真正可用的控件置灰，还与诊断面板写的「2 层 · base/detail」互相矛盾。
+  function resolveHdrSource(diag, cfg) {
+    const v = diag && diag.video;
+    if (v && typeof v.hdrMode === 'number') return v.hdrMode > 0;
+    return ((cfg && cfg.hdrSourceMode) || 'off') !== 'off';
+  }
+
   function updateDualState() {
-    const hdrSrc = settings.hdrSourceMode !== 'off';
+    const hdrSrc = resolveHdrSource(lastDiag, settings);
     const on = (settings.dualLayer?.layers || 1) > 1 && !hdrSrc;
     el.dualLayerCountItem?.classList.toggle('disabled', hdrSrc);
     if (el.dualLayerCount) el.dualLayerCount.disabled = hdrSrc;
@@ -910,7 +919,9 @@
       el.dualRadius.value = settings.dualLayer.radius;
       el.dualRadiusValue.textContent = String(Math.round(settings.dualLayer.radius));
       if (el.dualRadiusBand) {
-        el.dualRadiusBand.textContent = settings.hdrSourceMode !== 'off'
+        // 与控件置灰同一判据：HDR 源真接管时才说「不执行分层」，否则照常报通带。
+        // 原来这里读设置，auto + SDR 片源会一边解禁控件、一边写「不执行」。
+        el.dualRadiusBand.textContent = resolveHdrSource(lastDiag, settings)
           ? t('hdrSrcDualHint', 'HDR 源接管时不执行分层合成（只做解码 + 去色带/锐化 + 软肩）')
           : bandHint(settings.dualLayer.radius, settings.dualLayer.layers);
       }
@@ -929,7 +940,8 @@
     // 1.3.29：HDR 源路径的说明。1.3.28 及之前这两个开关在 HDR 源上完全不执行，
     // 界面也不说 —— 用户会以为「开了没用是 bug」。现在生效了，但作用在解码前的
     // 编码值上，与 SDR 路径的位置不同，需要写明。
-    const hdrSrcActive = settings.hdrSourceMode !== 'off';
+    // 1.3.32：同样改按实测判，否则 SDR 片源上会挂一句不适用的说明。
+    const hdrSrcActive = resolveHdrSource(lastDiag, settings);
     const hdrQualityHint = hdrSrcActive
       ? t('hdrSrcQualityHint', 'HDR 源接管时作用于解码前的编码值，阈值与 SDR 路径一致')
       : '';
@@ -2026,6 +2038,13 @@
           // 超时后主状态已被改成 no_receiver；晚到的成功响应要把它纠正回来。
           if (timedOut) updateStatus(status);
           if (typeof renderDiagnostics === 'function') renderDiagnostics();
+          // 诊断到了才知道实际走哪条路径（SDR 源 + auto 不该禁用分层）。
+          // 首次打开时 lastDiag 为 null，控件先按设置判；这里补一次重判，
+          // 否则会一直灰到下次整页重绘 —— 看起来像「改了没生效」。
+          // typeof 判空而不是直接读：测试沙箱里没有 settings 这个绑定，
+          // 直接引用会在异步回调里抛 ReferenceError，且报错信息与真正原因无关。
+          if (typeof settings !== 'undefined' && settings &&
+              typeof updateDualState === 'function') updateDualState();
         },
         () => {},
       );

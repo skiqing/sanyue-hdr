@@ -803,6 +803,86 @@ test('1.2.16：分层子项随层数置灰，文案与当前实现一致', () =>
   assert.ok(/排在软膝\/高光上限之后/.test(popupHtml), '整体强度需说明作用位置');
 });
 
+test('1.3.32：分层控件按实测 hdrMode 解禁，auto + SDR 不得置灰', () => {
+  const resolve = loadPopupFn(popup, 'resolveHdrSource');
+  const AUTO = { hdrSourceMode: 'auto' };
+  const OFF = { hdrSourceMode: 'off' };
+  // auto + 实测 SDR：分层照常执行，控件必须可用（否则用户拧不了一个真在生效的旋钮）
+  assert.equal(resolve({ video: { hdrMode: 0 } }, AUTO), false);
+  // 实测 HDR 源：那条路径不执行分层，置灰是对的
+  assert.equal(resolve({ video: { hdrMode: 1 } }, AUTO), true);
+  assert.equal(resolve({ video: { hdrMode: 2 } }, AUTO), true);
+  // 还没拿到诊断 / 诊断里没有 hdrMode（旧版脚本）：退回设置判，保守置灰
+  assert.equal(resolve(null, AUTO), true);
+  assert.equal(resolve({}, AUTO), true);
+  assert.equal(resolve({ video: {} }, AUTO), true);
+  assert.equal(resolve(null, OFF), false);
+
+  // 两个消费者都必须走同一判据，不能各自再读一次设置
+  assert.match(popup, /const hdrSrc = resolveHdrSource\(lastDiag, settings\);/);
+  assert.match(popup, /const hdrSrcActive = resolveHdrSource\(lastDiag, settings\);/);
+  // 通带文案也是同一判据：解禁控件却写「不执行分层」比置灰更让人困惑
+  assert.match(popup, /el\.dualRadiusBand\.textContent = resolveHdrSource\(lastDiag, settings\)/);
+  assert.ok(!/const hdrSrc = settings\.hdrSourceMode !== 'off'/.test(popup),
+    '分层控件的判据不能再直接读设置');
+  // 诊断到达后要补一次重判，否则首次打开会一直灰到下次整页重绘。
+  // 判空必须用 typeof：测试沙箱里没有 settings 绑定，直接引用会在异步回调里抛。
+  assert.match(popup, /typeof settings !== 'undefined' && settings &&/);
+  assert.match(popup, /typeof updateDualState === 'function'\) updateDualState\(\);/);
+});
+
+test('1.3.32 行为：自动源 + 实测 SDR 时，分层的层数/半径/细节真的可操作', () => {
+  const start = popup.indexOf('  function resolveHdrSource(');
+  const end = popup.indexOf('  // 1.3.22：把 radius 翻译成用户能判断的通带尺度。');
+  assert.ok(start > 0 && end > start, 'resolveHdrSource / updateDualState 的锚点丢失');
+
+  const mkEl = () => {
+    const cls = new Set();
+    return {
+      disabled: false,
+      classList: {
+        toggle: (c, on) => { if (on) cls.add(c); else cls.delete(c); },
+        has: (c) => cls.has(c),
+      },
+    };
+  };
+  const ctx = {
+    console, lastDiag: null, settings: null,
+    el: {
+      dualLayerCountItem: mkEl(), dualLayerCount: mkEl(),
+      dualRadiusItem: mkEl(), dualDetailItem: mkEl(),
+      dualRadius: mkEl(), dualDetail: mkEl(),
+    },
+  };
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(popup.slice(start, end) + '\nthis.api = { resolveHdrSource, updateDualState };', ctx);
+  const api = ctx.api;
+
+  ctx.settings = { hdrSourceMode: 'auto', dualLayer: { layers: 2 } };
+  ctx.lastDiag = { video: { hdrMode: 0 } };
+  api.updateDualState();
+  assert.equal(ctx.el.dualLayerCount.disabled, false, 'auto + 实测 SDR：层数必须可选');
+  assert.equal(ctx.el.dualRadius.disabled, false, 'auto + 实测 SDR：半径必须可调');
+  assert.equal(ctx.el.dualDetail.disabled, false, 'auto + 实测 SDR：细节必须可调');
+  assert.equal(ctx.el.dualLayerCountItem.classList.has('disabled'), false);
+
+  ctx.lastDiag = { video: { hdrMode: 1 } };
+  api.updateDualState();
+  assert.equal(ctx.el.dualLayerCount.disabled, true, 'HDR 源接管：层数置灰');
+  assert.equal(ctx.el.dualRadius.disabled, true, 'HDR 源接管：半径置灰');
+
+  ctx.lastDiag = null;
+  api.updateDualState();
+  assert.equal(ctx.el.dualLayerCount.disabled, true, '没有诊断时退回设置判，保守置灰');
+
+  ctx.lastDiag = { video: { hdrMode: 0 } };
+  ctx.settings.dualLayer.layers = 1;
+  api.updateDualState();
+  assert.equal(ctx.el.dualLayerCount.disabled, false, '1 层时层数控件本身仍可用');
+  assert.equal(ctx.el.dualRadius.disabled, true, '1 层时半径没有作用对象');
+});
+
 test('1.2.17：SDR 提示不再冒充高光上限，上限行给出花费/额度读数', () => {
   const sdr = popup.match(/ {2}function updateSdrReadout\(\) \{([\s\S]*?)\n {2}\}/);
   assert.ok(sdr, 'updateSdrReadout 应存在');
