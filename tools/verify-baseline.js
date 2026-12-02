@@ -639,11 +639,17 @@ function metricRows(m, tags) {
   return s;
 }
 
+/** 所有版本都具备的「档位__场景」组合。旧目录场景/档位比新版本少，只比交集。 */
+function commonNames(mans) {
+  const sets = mans.map((m) => new Set(m.scenes.flatMap((s) => m.profiles.map((p) => p + '__' + s))));
+  return [...sets[0]].filter((n) => sets.every((s) => s.has(n)));
+}
+
 function buildMatrix(tags) {
-  const man = readManifest(tags[0]);
-  const names = man.scenes.flatMap((s) => man.profiles.map((p) => p + '__' + s));
+  const mans = tags.map(readManifest);
+  const names = commonNames(mans);
   // 相邻版本对：作用域是「这一步改了什么」，不是「起点到终点一共差多少」。
-  // 拿 1.3.17 当唯一基准会把 M1/M2 的差异算到 1.3.21 头上。
+  // 拿最早的版本当唯一基准会把历次改动全算到最后一步头上。
   const pairs = [];
   for (let i = 1; i < tags.length; i++) pairs.push([tags[i - 1], tags[i]]);
   let head = '<tr><th>场景 × 档位</th>' + pairs.map((p) => '<th>' + esc(p[0]) + ' → ' + esc(p[1]) + '</th>').join('') + '</tr>';
@@ -662,26 +668,37 @@ function buildMatrix(tags) {
 
 function buildReport(tags) {
   const mans = tags.map(readManifest);
-  const groups = GROUPS.map((g) => buildGroup(g, tags)).join('\n');
+  // 只保留归因区间两端都还在的组；被精简掉的历史对照组列出来，而不是静默消失。
+  const usable = GROUPS.filter((g) => (g.diff || []).every((t) => tags.includes(t)));
+  const skipped = GROUPS.filter((g) => !usable.includes(g));
+  const groups = usable.map((g) => buildGroup(g, tags)).join('\n');
+  const full = skipped.length === 0;
+  const title = full ? 'M1 / M2 / 1.3.21 目视验收' : '相邻版本画质验收';
+  const skippedNote = full ? '' :
+    '<section class="bad"><header><h2>已跳过的历史对照组</h2><span class="badge">' + skipped.length + ' 组</span></header>' +
+    '<p class="why">以下组依赖的基线目录已被精简，本次不参与渲染（定义仍保留在 <span class="mono">tools/verify-baseline.js</span> 的 GROUPS 里，恢复目录即可重新出现）：</p>' +
+    '<ul class="fp">' + skipped.map((g) => '<li><b>' + esc(g.title) + '</b> 需要 ' + g.diff.map(esc).join(' 与 ') + '</li>').join('') + '</ul>' +
+    '</section>';
 
   const fp = tags.map((t, i) => '<li><b>' + esc(t) + '</b> <span class="mono">' + esc(mans[i].shaderHash) + '</span> · ' + mans[i].createdAt + '</li>').join('');
 
   return '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1">' +
-    '<title>M1 / M2 / 1.3.21 目视验收</title>' +
+    '<title>' + esc(title) + '</title>' +
     '<style>' + CSS + '</style></head><body>' +
     '<div class="wrap">' +
-    '<h1>M1 / M2 / 1.3.21 目视验收</h1>' +
+    '<h1>' + esc(title) + '</h1>' +
     '<p class="lead">同一组固定场景，三个版本的渲染结果并排。所有图都是最近邻放大 —— 看到的方块就是真实像素，没有任何插值。</p>' +
-    '<p class="lead dim">图像一律 48×48 原尺寸放大 8 倍；差异图的增益倍数标在图下。基线由 1.3.22 的 baseline 工具回放对应版本的 shaders.js / tone-math.js 抓取，着色器指纹见文末。</p>' +
-    '<nav class="toc">' + GROUPS.map((g) => '<a href="#' + g.id + '">' + esc(g.title) + '</a>').join('') + '<a href="#matrix">完整差异矩阵</a></nav>' +
+    '<p class="lead dim">图像一律 48×48 原尺寸放大 8 倍；差异图的增益倍数标在图下。基线由 baseline 工具回放对应版本的 shaders.js / tone-math.js 抓取，着色器指纹见文末。</p>' +
+    '<nav class="toc">' + usable.map((g) => '<a href="#' + g.id + '">' + esc(g.title) + '</a>').join('') + '<a href="#matrix">完整差异矩阵</a></nav>' +
+    skippedNote +
     groups +
     '<section id="matrix"><header><h2>完整差异矩阵<span class="badge neutral">全量</span></h2>' +
-    '<p class="sub">4 档位 × 6 场景，逐像素最大绝对差（线性值，0~1 域）</p></header>' +
-    '<p class="why">按相邻版本分列，每列只应该出现「这一步改的东西」：' +
-    '<b>1.3.17 → 1.3.19</b> 只该有 M1（8bit 软膝）与 M2（LUT 采样）的差异，' +
-    '<b>1.3.19 → 1.3.22</b> 只该有 1.3.21（1px 探针）与 1.3.22（HDR 源软肩）的差异。' +
-    '关键看两处：sdr-2l 在第二列必须全 0（1.3.21 只改 3/4 层）；hdrsrc-hdr 在两列都必须全 0（1.3.22 只是把限幅公式提取成函数，不改变数值）。任何越界都是改动溢出的信号。</p>' +
+    '<p class="sub">' + new Set(commonNames(mans).map((n) => n.split('__')[0])).size + ' 档位 × ' +
+    new Set(commonNames(mans).map((n) => n.split('__')[1])).size + ' 场景（各版本共有部分），逐像素最大绝对差（线性值，0~1 域）</p></header>' +
+    '<p class="why">按相邻版本分列（' + tags.slice(1).map((t, i) => '<b>' + esc(tags[i]) + ' → ' + esc(t) + '</b>').join('、') + '），' +
+    '每列只应出现「这一步改的东西」。任何超出改动范围的差异都是溢出信号：' +
+    '比如只改 3/4 层探针时 sdr-2l 应全 0，只把限幅公式提取成函数时对应档位应全 0。</p>' +
     buildMatrix(tags) +
     '<p class="note">注：<span class="mono">0.000000</span> 表示逐像素完全相同（定点 1/4096 精度下无差）。</p>' +
     '</section>' +
@@ -765,8 +782,17 @@ ul.fp b{color:#c9d1d9;font-family:ui-monospace,Consolas,monospace}
 
 // ---------------- main ----------------
 
+/** 磁盘上实际存在的基线目录，按版本升序。目录被精简过时，默认只比现存的部分。 */
+function existingTags() {
+  return fs.readdirSync(OUT_ROOT)
+    .filter((d) => fs.existsSync(path.join(OUT_ROOT, d, 'manifest.json')))
+    .sort();
+}
+
 function parseArgs(argv) {
-  const a = { tags: ['1.3.17', '1.3.19', '1.3.22'], out: '' };
+  // 默认不写死版本：写死会让「删掉某个基线目录」直接变成一条启动即崩的错误。
+  // 只有显式 --tags 才校验存在性，缺目录按跳过处理（见 main）。
+  const a = { tags: null, out: '' };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--tags' && argv[i + 1]) a.tags = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
     else if (argv[i] === '--out' && argv[i + 1]) a.out = argv[++i];
@@ -776,16 +802,26 @@ function parseArgs(argv) {
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
-  if (args.tags.length < 2) throw new Error('至少需要两个 --tags');
-  for (const t of args.tags) {
-    if (!fs.existsSync(path.join(OUT_ROOT, t, 'manifest.json'))) {
-      throw new Error('基线不存在: ' + t + '（先跑 node tools/baseline.js --tag ' + t + '）');
-    }
+  const wanted = args.tags || existingTags();
+  const missing = wanted.filter((t) => !fs.existsSync(path.join(OUT_ROOT, t, 'manifest.json')));
+  for (const t of missing) {
+    // 不抛错：精简过的基线目录不该让整个报告失效，但要明确告诉人少算了哪几版。
+    console.warn('跳过不存在的基线: ' + t + '（目录已精简；需要时用 git 历史恢复该目录）');
   }
-  const html = buildReport(args.tags);
-  const out = args.out || path.join(OUT_ROOT, 'report-' + args.tags[args.tags.length - 1] + '.html');
+  const tags = wanted.filter((t) => !missing.includes(t));
+  if (tags.length < 2) {
+    throw new Error('可用基线不足两个（现存: ' + (tags.join(', ') || '无') + '）；先跑 node tools/baseline.js --tag <版本>');
+  }
+  const html = buildReport(tags);
+  const out = args.out || path.join(OUT_ROOT, 'report-' + tags[tags.length - 1] + '.html');
   fs.writeFileSync(out, html, 'utf8');
   console.log('报告: ' + path.relative(process.cwd(), out) + '（' + (html.length / 1024).toFixed(0) + ' KB）');
 }
 
-main();
+// 预期内的失败（基线不足、参数缺失）只印一行原因，不甩栈；栈留给真正的意外。
+try {
+  main();
+} catch (e) {
+  console.error('错误: ' + e.message);
+  process.exit(1);
+}
