@@ -1,6 +1,6 @@
 # 依赖
 node_modules/
-package-lock.json
+# package-lock.json 不再忽略：CI 用 npm ci，需要它锁定依赖树（2026-12-02）
 
 # 编辑器 / 系统
 .vscode/

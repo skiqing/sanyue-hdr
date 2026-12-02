@@ -11,9 +11,10 @@
     "band": "node tools/baseline.js --band --radius 12,4",
     "noise": "node tools/baseline.js --noise --radius 12,4",
     "verify": "node tools/verify-baseline.js",
+    "pack": "node tools/pack.js",
     "perf": "node tools/perf.js",
     "perf:samples": "node tools/perf.js --samples",
-    "check": "npm run lint && npm test && node tools/check-wgsl.js && node tools/check-shader-parity.js && node tools/check-dual-output.js && node tools/probe-knobs.js && node tools/baseline.js --check"
+    "check": "npm run lint && npm test && node tools/check-wgsl.js && node tools/check-shader-parity.js && node tools/check-dual-output.js && node tools/probe-knobs.js && node tools/baseline.js --check && node tools/verify-baseline.js"
   },
   "devDependencies": {
     "eslint": "^9.0.0",
