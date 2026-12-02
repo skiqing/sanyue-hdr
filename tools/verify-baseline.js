@@ -789,6 +789,24 @@ function existingTags() {
     .sort();
 }
 
+/**
+ * 从候选标签里挑出磁盘上真实可用的，并把被跳过的单独返回。
+ *
+ * 抽成纯函数是为了能测：verify 现在是 `npm run check` 的一环，这段逻辑一旦
+ * 退回「缺目录就抛错」或「缺目录静默当可用」，前者让 check 直接崩，后者会让
+ * 矩阵里出现空列却仍然是绿的 —— 两种都不该靠人肉跑一次才发现。
+ *
+ * @param {string[]} wanted 候选标签，顺序即矩阵列顺序
+ * @param {(tag:string)=>boolean} [existsFn] 存在性判定，默认查 <OUT_ROOT>/<tag>/manifest.json
+ */
+function pickUsableTags(wanted, existsFn) {
+  const has = existsFn || ((t) => fs.existsSync(path.join(OUT_ROOT, t, 'manifest.json')));
+  const tags = [];
+  const skipped = [];
+  for (const t of wanted) (has(t) ? tags : skipped).push(t);
+  return { tags, skipped };
+}
+
 function parseArgs(argv) {
   // 默认不写死版本：写死会让「删掉某个基线目录」直接变成一条启动即崩的错误。
   // 只有显式 --tags 才校验存在性，缺目录按跳过处理（见 main）。
@@ -803,12 +821,11 @@ function parseArgs(argv) {
 function main() {
   const args = parseArgs(process.argv.slice(2));
   const wanted = args.tags || existingTags();
-  const missing = wanted.filter((t) => !fs.existsSync(path.join(OUT_ROOT, t, 'manifest.json')));
-  for (const t of missing) {
+  const { tags, skipped } = pickUsableTags(wanted);
+  for (const t of skipped) {
     // 不抛错：精简过的基线目录不该让整个报告失效，但要明确告诉人少算了哪几版。
     console.warn('跳过不存在的基线: ' + t + '（目录已精简；需要时用 git 历史恢复该目录）');
   }
-  const tags = wanted.filter((t) => !missing.includes(t));
   if (tags.length < 2) {
     throw new Error('可用基线不足两个（现存: ' + (tags.join(', ') || '无') + '）；先跑 node tools/baseline.js --tag <版本>');
   }
@@ -819,9 +836,14 @@ function main() {
 }
 
 // 预期内的失败（基线不足、参数缺失）只印一行原因，不甩栈；栈留给真正的意外。
-try {
-  main();
-} catch (e) {
-  console.error('错误: ' + e.message);
-  process.exit(1);
+// require 时不执行：测试要能拿到 pickUsableTags / parseArgs 而不会顺手生成报告。
+if (require.main === module) {
+  try {
+    main();
+  } catch (e) {
+    console.error('错误: ' + e.message);
+    process.exit(1);
+  }
 }
+
+module.exports = { pickUsableTags, parseArgs, existingTags, buildReport, GROUPS, OUT_ROOT };
