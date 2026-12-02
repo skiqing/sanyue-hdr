@@ -83,7 +83,6 @@ const SCENES = [
 
 const BASE = {
   exposureMultiplier: 1, saturation: 1, peakBrightness: 1.4,
-  bt2446aBoost: 1, pHDR: 2.0, logPHDR: Math.log(2.0),
   useBT2446a: 1, useLUT: 1,
   debandEnabled: 1, sharpenEnabled: 1, debandThreshold: 0.02, sharpenStrength: 0.6,
   outputIsHDR: 0, outputGain: 1, outputLinear: 0, highlightCeiling: 1.2,
@@ -239,8 +238,8 @@ window.__render = async function () {
 
     const lutTex = makeLut(device, LUT);
     const sampler = makeSampler(device);
-    const ub = device.createBuffer({ size: 48 * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    const u = new Float32Array(48);
+    const ub = device.createBuffer({ size: FIELDS.length * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const u = new Float32Array(FIELDS.length);
 
     // 每个尺寸一套纹理与读回缓冲：历史场景 48×48，扫频 96×48。
     // copyTextureToBuffer 的 bytesPerRow 必须是 256 的倍数，所以向上取整。

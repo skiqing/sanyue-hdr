@@ -76,7 +76,7 @@ ${files}
 
 const EXPRESSION = `(() => {
   const settings = {
-    mappingMode: 'bt2446a', useToneLut: true,
+    mappingMode: 'bt2446a',
     powerCurve: { exposure: 0, saturation: 1, peakBrightness: 10, brightnessThreshold: 0.75,
       maxBoost: 1.4, shadowThreshold: 0.15, shadowCrush: 0 },
     bt2446a: { exposure: 0, saturation: 1, targetWhite: 0.86, targetMid: 0.42 },

@@ -1,7 +1,8 @@
 /**
  * 色调数学：由「目标白点 / 目标中调」反解曲线参数。
  *
- * 这份实现必须与 shader 中的 bt2446aInverseWithLift + midToneLift +
+ * 1.3.32：shader 侧的 bt2446aInverseWithLift 已删除，这里成为唯一实现。
+ * 历史约定是与 shader 的 bt2446aInverseWithLift + midToneLift +
  * compressSDRHeadroom 完全一致，否则"设定的目标"和"看到的画面"会脱节。
  * 内容脚本与弹窗共用本文件（manifest 的 content_scripts 顺序保证先加载）。
  */

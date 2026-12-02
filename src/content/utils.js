@@ -249,9 +249,6 @@ function releaseRelativeContainer(container) {
   }
 }
 
-// pHDR 计算缓存（pow + log）：峰值不变时每帧直接复用
-const curvePeakCache = { peak: NaN, pHDR: 0, logPHDR: 0 };
-
 // P2-5：合成 uniform 时的兜底范围来自 settings-schema 的 RANGES（与 popup、
 // normalizeSettings 同一张表）。这里的夹紧是最后一道防线 —— storage 可能被
 // 旧版本迁移、导入快照或手工编辑写入越界值，而 Math.pow(2, 1e9) = Infinity
@@ -294,30 +291,14 @@ function computeUniformData(
   // ★ 目标驱动：输入「目标白点 / 目标中调」，曲线参数（peak / lift）由求解器反解。
   //   - 白点会先按画布能力收敛（8bit 没有超过 SDR 白的余量），避免"抬上去再压回来"
   //   - 中调由反解保证，不再需要用户手动补偿 boost / midToneLift
+  // 1.3.32：legacy 曲线删除后，boost / midToneLift / pHDR / logPHDR 不再有消费者
   const hdrCanvas = extra?.outputIsHDR === true;
   let peakBrightness;
-  let boost;
-  let midToneLift;
   if (isBT) {
-    const tone = resolveToneTargets(bt, hdrCanvas);
-    peakBrightness = tone.white;
-    boost = 1.0;
-    midToneLift = tone.lift;
+    peakBrightness = resolveToneTargets(bt, hdrCanvas).white;
   } else {
     peakBrightness = clampUnit('peakBrightness', pc.peakBrightness ?? 10.0, 10.0);
-    boost = 1.0;
-    midToneLift = 0.0;
   }
-
-  // pHDR 只依赖峰值，每帧重算 pow+log 是纯浪费；参数不变时命中缓存
-  if (peakBrightness !== curvePeakCache.peak) {
-    const maxL = Math.max(peakBrightness, 1.0) * 100.0;
-    curvePeakCache.peak = peakBrightness;
-    curvePeakCache.pHDR = 1.0 + 32.0 * Math.pow(maxL / 10000.0, 1.0 / 2.4);
-    curvePeakCache.logPHDR = Math.log(curvePeakCache.pHDR);
-  }
-  const pHDR = curvePeakCache.pHDR;
-  const logPHDR = curvePeakCache.logPHDR;
 
   out[U.exposureMultiplier] = exposureMultiplier;
   out[U.saturation] = saturation;
@@ -330,16 +311,12 @@ function computeUniformData(
   out[U.skipBoost] = skipBoost;
   out[U.skipShadow] = skipShadow;
   out[U.useBT2446a] = useBT2446aFlag;
-  out[U.bt2446aBoost] = boost;
-  out[U.pHDR] = pHDR;
-  out[U.logPHDR] = logPHDR;
-  out[U.midToneLift] = midToneLift;
   out[U.debandThreshold] = settings.deband.enabled
     ? clampUnit('debandThreshold', settings.deband.threshold ?? 0.012, 0.012)
     : 0.0;
   out[U.debandEnabled] = settings.deband.enabled ? 1.0 : 0.0;
   // useLUT：共享库缺失、LUT 上传失败或用户关闭时，一律退回 legacy 曲线，避免采样空纹理黑屏
-  out[U.useLUT] = (settings.useToneLut === false || extra?.lutReady === false ||
+  out[U.useLUT] = (extra?.lutReady === false ||
     typeof HdrToneMath === 'undefined') ? 0.0 : 1.0;
   out[U._pad3] = 0.0;  // _pad3（原 ditherStrength）
   out[U.frameSeed] = frameSeed;

@@ -543,7 +543,9 @@ test('P3-1 / P3-2：fragment 与 uniform/LUT 单一来源', () => {
   assert.equal((content.match(/fn fragmentMain\(/g) || []).length, 2, 'videoFragment + image pass');
   assert.equal((content.match(/\$\{videoFragment\}/g) || []).length, 2);
   const fields = content.match(/const UNIFORM_FIELDS = \[([\s\S]*?)\];/)[1];
-  assert.equal((fields.match(/'/g) || []).length / 2, 48);
+  // 1.3.32：删掉 legacy 曲线的四个字段（bt2446aBoost/pHDR/logPHDR/midToneLift），48 → 44。
+  // 这个数是有意冻结的：加减字段必须同时确认着色器结构体与所有写入点。
+  assert.equal((fields.match(/'/g) || []).length / 2, 44);
   assert.ok(!/out\[\d+\]/.test(content));
   assert.ok(content.includes('out[U.outputGain]'));
   assert.ok(content.includes('${LUT_SIZE}.0'));
@@ -5138,11 +5140,14 @@ test('1.2.64 契约：探针走共享离屏通路、有重试与不裁兜底，�
   assert.match(renderers, /importExternalTexture\(\{ source: this\.video \}\)/);
   // 探针写 uniform 的下标必须与 UNIFORM_FIELDS 对得上
   const R = loadRenderRuntime();
-  assert.equal(R.U.uvScaleX, 24);
-  assert.equal(R.U.uvScaleY, 25);
-  assert.equal(R.U.uvOffsetX, 26);
-  assert.equal(R.U.uvOffsetY, 27);
-  assert.equal(R.U.outputGain, 36);
+  // 1.3.32：删掉四个 legacy 字段后，后续下标整体前移 4（24..27 → 20..23，36 → 32）。
+  // 探针写 uniform 用的是 U.uvScaleX 这类名字，这里断下标记号是为了让字段增删
+  // 必须显式改一次测试，而不是静默位移到别的字段上。
+  assert.equal(R.U.uvScaleX, 20);
+  assert.equal(R.U.uvScaleY, 21);
+  assert.equal(R.U.uvOffsetX, 22);
+  assert.equal(R.U.uvOffsetY, 23);
+  assert.equal(R.U.outputGain, 32);
   // 失败要重试，最终失败也必须保持「不裁」
   assert.match(renderers, /_padProbeRetries <= 3/);
   assert.match(renderers, /this\._padUV = null;/);

@@ -146,8 +146,10 @@ async function main() {
   // P3-9：Node 侧校验 uniform 布局，防止字段数变化后缓冲大小与 struct 不一致
   const structBlock = (shaders.copy.match(/struct Uniforms \{([\s\S]*?)\}/) || [])[1] || '';
   const fieldCount = (structBlock.match(/^\s*\w+: f32,$/gm) || []).length;
-  console.log('uniform 字段数:', fieldCount, '(期望 48)');
-  if (fieldCount !== 48) {
+  // 1.3.32：legacy 曲线删除后 48 → 44（bt2446aBoost / pHDR / logPHDR / midToneLift）
+  const EXPECTED_FIELDS = 44;
+  console.log('uniform 字段数:', fieldCount, '(期望 ' + EXPECTED_FIELDS + ')');
+  if (fieldCount !== EXPECTED_FIELDS) {
     console.error('uniform 字段数异常，跳过 GPU 编译');
     process.exitCode = 1;
     return;

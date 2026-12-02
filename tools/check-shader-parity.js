@@ -32,9 +32,11 @@ function extractShaders() {
   const ctx = { console };
   ctx.globalThis = ctx;
   vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(ROOT, 'src', 'shared', 'tone-math.js'), 'utf8'), ctx);
   vm.runInContext(
     src.slice(start, end) +
-    '\nthis.out = { copy: videoShaderCodeCopy, image: imageShaderCode };',
+    '\nthis.out = { copy: videoShaderCodeCopy, image: imageShaderCode, fields: UNIFORM_FIELDS,' +
+    ' lut: Array.from(HdrToneMath.buildDualLut({ targetWhite: 1.4, targetMid: 0.5, saturation: 1.1 }, 256)) };',
     ctx
   );
   return ctx.out;
@@ -42,7 +44,10 @@ function extractShaders() {
 
 function buildPage(shaders) {
   return `<!DOCTYPE html><html><body><pre id="out">pending</pre><script type="module">
-const shaders = ${JSON.stringify(shaders)};
+const SHADERS = ${JSON.stringify(shaders)};
+const FIELDS = SHADERS.fields;
+const LUT = new Uint16Array(SHADERS.lut);
+const U = Object.fromEntries(FIELDS.map((n, i) => [n, i]));
 ${GPU_PAGE_HELPERS}
 
 window.__run = async function () {
@@ -55,36 +60,37 @@ window.__run = async function () {
     const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
 
     const pipes = {
-      copy: makeSdrPipeline(device, layout, shaders.copy, 'copy', 'rgba16float'),
-      image: makeSdrPipeline(device, layout, shaders.image, 'image', 'rgba16float'),
+      copy: makeSdrPipeline(device, layout, SHADERS.copy, 'copy', 'rgba16float'),
+      image: makeSdrPipeline(device, layout, SHADERS.image, 'image', 'rgba16float'),
     };
 
     const srcTex = device.createTexture({
       size: [1, 1, 1], format: 'rgba8unorm',
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
-    const lut = makeLut(device, new Uint16Array(256 * 6).fill(0x3c00)); // 全 1.0
+    const lut = makeLut(device, LUT);
     const sampler = makeSampler(device);
-    const ub = device.createBuffer({ size: 48 * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    const u = new Float32Array(48);
-    u[0] = 1;   // exposure
-    u[1] = 1;   // saturation
-    u[2] = 1.4; // peak
-    u[3] = 1;   // skipSaturation
-    u[10] = 1;  // useBT2446a
-    u[11] = 1;  // boost
-    u[12] = 2.0; u[13] = Math.log(2.0);
-    u[14] = 0.5; // midToneLift
-    u[16] = 0;  // deband off
-    u[17] = 0;  // useLUT off -> legacy 曲线
-    u[20] = 1; u[21] = 1; u[22] = 1; u[23] = 1;
-    u[28] = 0;  // sharpen off
-    u[30] = 0;  // 8bit canvas
-    u[31] = 0;  // hdrMode off
-    u[36] = 1;  // outputGain
-    u[39] = 1.2;
-    u[40] = 0;  // dualLayer off
-    u[43] = 1; u[44] = 12; u[45] = 1;
+    // 按字段名写入，不写死下标：1.3.32 删掉四个 legacy 字段后，所有后续下标
+    // 都位移了，写死下标会静默改到别的字段上（这个工具就这样错过一次）。
+    const ub = device.createBuffer({ size: FIELDS.length * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const u = new Float32Array(FIELDS.length);
+    u[U.exposureMultiplier] = 1;
+    u[U.saturation] = 1;
+    u[U.peakBrightness] = 1.4;
+    u[U.skipSaturation] = 1;
+    u[U.useBT2446a] = 1;
+    u[U.useLUT] = 1;
+    u[U.debandEnabled] = 0;
+    u[U.sharpenEnabled] = 0;
+    u[U.outputIsHDR] = 0;
+    u[U.outputGain] = 1;
+    u[U.highlightCeiling] = 1.2;
+    u[U.dualLayerEnabled] = 0;
+    u[U.canvasWidth] = 1; u[U.canvasHeight] = 1;
+    u[U.texelWidth] = 1; u[U.texelHeight] = 1;
+    u[U.sourceTexelWidth] = 1; u[U.sourceTexelHeight] = 1;
+    u[U.uvScaleX] = 1; u[U.uvScaleY] = 1;
+    u[U.refWhiteNits] = 220; u[U.displayPeakNits] = 1000;
     device.queue.writeBuffer(ub, 0, u);
 
     const bg = device.createBindGroup({ layout: bgl, entries: [

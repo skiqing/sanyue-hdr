@@ -2,7 +2,7 @@
 // HDR Vision — shaders.js（从 content-script.js 拆出，Phase 3 / P3-4）
 
 const UNIFORM_FIELDS = [
-  'exposureMultiplier', 'saturation', 'peakBrightness', 'skipSaturation', 'brightnessThreshold', 'maxBoost', 'shadowThreshold', 'shadowCrush', 'skipBoost', 'skipShadow', 'useBT2446a', 'bt2446aBoost', 'pHDR', 'logPHDR', 'midToneLift', 'debandThreshold', 'debandEnabled', 'useLUT', '_pad3', 'frameSeed', 'canvasWidth', 'canvasHeight', 'texelWidth', 'texelHeight', 'uvScaleX', 'uvScaleY', 'uvOffsetX', 'uvOffsetY', 'sharpenEnabled', 'sharpenStrength', 'outputIsHDR', 'inputTransfer', 'inputBT2020', 'refWhiteNits', 'displayPeakNits', 'hdrSourceMode', 'outputGain', 'dualLayerCount', 'outputLinear', 'highlightCeiling', 'dualLayerEnabled', 'dualLayerSplit', 'dualLayerSoft', 'dualLayerMode', 'dualLayerRadius', 'dualLayerDetail',
+  'exposureMultiplier', 'saturation', 'peakBrightness', 'skipSaturation', 'brightnessThreshold', 'maxBoost', 'shadowThreshold', 'shadowCrush', 'skipBoost', 'skipShadow', 'useBT2446a', 'debandThreshold', 'debandEnabled', 'useLUT', '_pad3', 'frameSeed', 'canvasWidth', 'canvasHeight', 'texelWidth', 'texelHeight', 'uvScaleX', 'uvScaleY', 'uvOffsetX', 'uvOffsetY', 'sharpenEnabled', 'sharpenStrength', 'outputIsHDR', 'inputTransfer', 'inputBT2020', 'refWhiteNits', 'displayPeakNits', 'hdrSourceMode', 'outputGain', 'dualLayerCount', 'outputLinear', 'highlightCeiling', 'dualLayerEnabled', 'dualLayerSplit', 'dualLayerSoft', 'dualLayerMode', 'dualLayerRadius', 'dualLayerDetail',
   // ★ 1.2.51：源纹理 texel（1/源宽、1/源高）。原来这两个是 _padA/_padB 占位。
   //   画布收敛到显示尺寸后，shader 需要知道「一个画布像素跨了几个源像素」才能
   //   正确地多点降采样；deband 的环形半径也改用它，才不随 renderScale 漂移。
@@ -368,60 +368,6 @@ let compressed = 1.0 + excess * (peak - 1.0) / (excess + peak - 1.0);
 return color * (compressed / luma);
 }
 
-fn bt2446aInverseWithLift(
-color: vec3<f32>,
-peakBrightness: f32,
-boost: f32,
-pHDR: f32,
-logPHDR: f32,
-midToneLift: f32
-) -> vec3<f32> {
-let luma = luminance(color);
-let lumaClamped = clamp(luma, 0.0, 1.0);
-if (lumaClamped < 1e-5) {
-  return color;
-}
-
-var Yp: f32;
-if (lumaClamped <= 0.7969) {
-  Yp = lumaClamped / 1.0770;
-} else if (lumaClamped >= 0.99545) {
-  Yp = 2.0 * lumaClamped - 1.0;
-} else {
-  let a = 1.1510;
-  let b = -2.7811;
-  let c = 0.6302 + lumaClamped;
-  let disc = b * b - 4.0 * a * c;
-  let sqrtDisc = sqrt(max(disc, 0.0));
-  Yp = (-b - sqrtDisc) / (2.0 * a);
-}
-
-let Y = (exp(Yp * logPHDR) - 1.0) / (pHDR - 1.0);
-var outputLuma = Y * peakBrightness * boost;
-let gain = outputLuma / lumaClamped;
-var result = color * gain;
-
-let maxOut = 5.0;
-if (outputLuma > maxOut) {
-  let excess = outputLuma - maxOut;
-  let compressed = maxOut + excess / (1.0 + excess / maxOut);
-  result = result * (compressed / outputLuma);
-  outputLuma = compressed;
-}
-
-if (midToneLift > 0.001 && outputLuma > 1e-5) {
-  let effectivePeak = min(peakBrightness * boost, 5.0);
-  let norm = clamp(outputLuma / effectivePeak, 0.0, 1.0);
-  let gamma = 1.0 / (1.0 + midToneLift * 0.7);
-  let liftedNorm = pow(norm, gamma);
-  let newLuma = liftedNorm * effectivePeak;
-  let lumaScale = max(newLuma / outputLuma, 1.0);
-  result = result * lumaScale;
-}
-
-return result;
-}
-
 // ★ 1.3.22 / B-3：删掉两个死参数（coords / base）。
 //   历史签名是 (color, coords, base, toneBase)，但函数体只用 toneBase，两个调用点
 //   都把同一个 dualBase 传了两次 —— coords 和 base 从某次重构起就没再被读过。
@@ -443,17 +389,10 @@ if (uniforms.useBT2446a > 0.5) {
     } else {
       c = bt2446aViaLUT(c);
     }
-  } else {
-    // legacy：保留曲线实现作为回滚开关（settings.useToneLut = false）
-    c = bt2446aInverseWithLift(
-      c,
-      uniforms.peakBrightness,
-      uniforms.bt2446aBoost,
-      uniforms.pHDR,
-      uniforms.logPHDR,
-      uniforms.midToneLift
-    );
   }
+  // 1.3.32：legacy 曲线（settings.useToneLut=false 的回滚通路）已删除。
+  //   useLUT 仍保留 —— 共享库缺失或 LUT 上传失败时它会置 0，此时不做色调映射
+  //   原样输出：宁可画面偏亮偏灰，也不要采到未初始化的纹理变成整屏黑。
 } else {
   if (uniforms.skipShadow < 0.5) {
     c = crushShadows(c, uniforms.shadowThreshold, uniforms.shadowCrush);

@@ -55,12 +55,11 @@ window.__run = async function () {
     });
     const lutTex = makeLut(device, LUT);
     const sampler = makeSampler(device);
-    const ub = device.createBuffer({ size: 48 * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    const u = new Float32Array(48);
+    const ub = device.createBuffer({ size: FIELDS.length * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const u = new Float32Array(FIELDS.length);
 
     const base = {
       exposureMultiplier: 1, saturation: 1, peakBrightness: 1.4,
-      bt2446aBoost: 1, pHDR: 2.0, logPHDR: Math.log(2.0),
       useBT2446a: 1, useLUT: 1, debandEnabled: 0, sharpenEnabled: 0,
       outputIsHDR: 0, outputGain: 1, outputLinear: 0, highlightCeiling: 1.2,
       canvasWidth: W, canvasHeight: H, texelWidth: 1 / W, texelHeight: 1 / H,

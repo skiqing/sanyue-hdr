@@ -665,8 +665,6 @@
     capturePath: 'auto',
     cropTopPx: 0,
     outputGain: 1.0,
-    // DEPRECATED (P3-3)：1D LUT 回滚开关，无 UI；仅保留用于故障排查
-    useToneLut: true,
     presetByMode: { power: 'standard', bt2446a: 'highDynamic' },
     powerCurve: { ...POWER_PRESETS.standard.settings },
     bt2446a: { ...HD },
@@ -868,7 +866,6 @@
       if (raw.outputGain !== undefined) {
         merged.outputGain = clampField('outputGain', raw.outputGain, merged.outputGain);
       }
-      if (typeof raw.useToneLut === 'boolean') merged.useToneLut = raw.useToneLut;
       if (raw.hdrPeakNits !== undefined) {
         merged.hdrPeakNits = Math.round(clampField('hdrPeakNits', raw.hdrPeakNits, merged.hdrPeakNits));
       }
