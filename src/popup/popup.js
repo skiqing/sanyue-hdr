@@ -2043,6 +2043,14 @@
     // 会覆盖新状态（超时分支已有 timedOut 守卫，一般乱序没有）。代次旧于
     // 当前值的响应/超时一律丢弃 —— 更新的请求自己会画。
     const seq = (fetchStatus._seq = (fetchStatus._seq || 0) + 1);
+    // 沙箱判空在入口做一次：这些函数在测试沙箱里可能不存在，直接引用会在
+    // 异步回调里抛 ReferenceError。回调里不再各自重复 typeof 检查。
+    const drawDiag = typeof renderDiagnostics === 'function' ? renderDiagnostics : null;
+    const diagReadouts = typeof settings !== 'undefined' && settings && {
+      dual: typeof updateDualState === 'function' ? updateDualState : null,
+      sdr: typeof updateSdrReadout === 'function' ? updateSdrReadout : null,
+      white: typeof updateActualWhitePoint === 'function' ? updateActualWhitePoint : null,
+    };
     try {
       // 查询标签页 + 发消息整体纳入超时：页面主线程卡死时两处都可能不回。
       const request = (async () => {
@@ -2067,20 +2075,17 @@
           if (seq < fetchStatus._seq) return;
           // 超时后主状态已被改成 no_receiver；晚到的成功响应要把它纠正回来。
           if (timedOut) updateStatus(status);
-          if (typeof renderDiagnostics === 'function') renderDiagnostics();
+          if (drawDiag) drawDiag();
           // 诊断到了才知道实际走哪条路径（SDR 源 + auto 不该禁用分层）。
           // 首次打开时 lastDiag 为 null，控件先按设置判；这里补一次重判，
           // 否则会一直灰到下次整页重绘 —— 看起来像「改了没生效」。
-          // typeof 判空而不是直接读：测试沙箱里没有 settings 这个绑定，
-          // 直接引用会在异步回调里抛 ReferenceError，且报错信息与真正原因无关。
           // M-诊断迟到：SDR 滑块可用性、高光上限提示、白点落点同样依赖
           // lastDiag（实测 hdrMode）。首次打开时它们按保守口径渲染，这里
           // 不刷新就会一直停在「接管 HDR 源」的错误说明上。
-          if (typeof settings !== 'undefined' && settings &&
-              typeof updateDualState === 'function') {
-            updateDualState();
-            if (typeof updateSdrReadout === 'function') updateSdrReadout();
-            if (typeof updateActualWhitePoint === 'function') updateActualWhitePoint();
+          if (diagReadouts && diagReadouts.dual) {
+            diagReadouts.dual();
+            diagReadouts.sdr?.();
+            diagReadouts.white?.();
           }
         },
         () => {},
@@ -2100,16 +2105,16 @@
         lastDiag = null;
         lastConn = { state: 'timeout', version: '' };
         updateStatus('no_receiver');
-        if (typeof renderDiagnostics === 'function') renderDiagnostics();
+        if (drawDiag) drawDiag();
         return 'no_receiver';
       }
       updateStatus(status);
-      if (typeof renderDiagnostics === 'function') renderDiagnostics();
+      if (drawDiag) drawDiag();
       // M-诊断迟到：主路径同样要刷新依赖 lastDiag 的读数（首次 render 时
       // lastDiag 还是 null，读数按保守口径画过一遍了）。
-      if (typeof settings !== 'undefined' && settings) {
-        if (typeof updateSdrReadout === 'function') updateSdrReadout();
-        if (typeof updateActualWhitePoint === 'function') updateActualWhitePoint();
+      if (diagReadouts) {
+        diagReadouts.sdr?.();
+        diagReadouts.white?.();
       }
       return status;
     } catch {
@@ -2117,7 +2122,7 @@
       lastDiag = null;
       lastConn = { state: 'no_receiver', version: '' };
       updateStatus('no_receiver');
-      if (typeof renderDiagnostics === 'function') renderDiagnostics();
+      if (drawDiag) drawDiag();
       return 'no_receiver';
     } finally {
       if (timer) clearTimeout(timer);

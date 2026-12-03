@@ -855,11 +855,13 @@ test('1.3.32：分层控件按实测 hdrMode 解禁，auto + SDR 不得置灰', 
     '六处消费者都要走 resolveHdrSource');
   // 诊断到达后要补一次重判，否则首次打开会一直灰到下次整页重绘。
   // 判空必须用 typeof：测试沙箱里没有 settings 绑定，直接引用会在异步回调里抛。
+  // fetchStatus 把判空收敛到函数入口（drawDiag / diagReadouts），锚点随之更新。
   assert.match(popup, /typeof settings !== 'undefined' && settings &&/);
-  assert.match(popup, /typeof updateDualState === 'function'\) \{\s*\n\s*updateDualState\(\);/);
+  assert.match(popup, /typeof updateDualState === 'function' \? updateDualState/);
   // M-诊断迟到：同一处还要刷新 SDR 滑块/高光上限/白点读数，不能只重判分层
-  assert.match(popup, /updateDualState\(\);\s*\n\s*if \(typeof updateSdrReadout === 'function'\) updateSdrReadout\(\);\s*\n\s*if \(typeof updateActualWhitePoint === 'function'\) updateActualWhitePoint\(\);/);
-  assert.match(popup, /if \(typeof updateSdrReadout === 'function'\) updateSdrReadout\(\);\s*\n\s*if \(typeof updateActualWhitePoint === 'function'\) updateActualWhitePoint\(\);\s*\n\s*\}\s*\n\s*return status;/,
+  assert.match(popup, /diagReadouts && diagReadouts\.dual/);
+  assert.match(popup, /diagReadouts\.dual\(\);\s*\n\s*diagReadouts\.sdr\?\.\(\);\s*\n\s*diagReadouts\.white\?\.\(\);/);
+  assert.match(popup, /diagReadouts\.white\?\.\(\);\s*\n\s*\}\s*\n\s*return status;/,
     '主路径（未超时）同样要刷新依赖 lastDiag 的读数');
   // 用户刚改处理方式时，分层控件必须立刻重判，不能等下一次诊断或整页重绘
   const modeChange = popup.slice(
