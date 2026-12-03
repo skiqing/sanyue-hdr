@@ -699,7 +699,12 @@
   // 保留原有 v4→v13 迁移链；只把与预设重复的目标值改成引用 PRESETS。
   function migrateSettings(stored) {
     const s = { ...stored };
-    const from = Number(s._version) || 0;
+    // L6：_version 缺失 = 远古数据，从头迁移；存在但损坏（'16abc'、{} 等）
+    // 说明数据本身是新的 —— 从头重跑会把 bt2446a 等字段无条件重置，宁可
+    // 按当前版本处理（少迁不毁数据）。能解析的字符串数字（'16'）照常迁移。
+    const rawVersion = s._version;
+    const parsed = typeof rawVersion === 'number' ? rawVersion : Number(rawVersion);
+    const from = rawVersion == null ? 0 : (isFinite(parsed) ? parsed : CURRENT_SETTINGS_VERSION);
 
     if (from < 4) {
       s.hdrSourceMode = 'off';

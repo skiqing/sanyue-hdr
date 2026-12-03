@@ -78,7 +78,10 @@ function probeSource(video) {
   } catch (e) {
     info.error = String(e && e.message ? e.message : e);
   }
-  video.__hdrVisionProbe = info;
+  // H1：探测失败不缓存。失败结果（ok:false）被 srcKey 锁住后，瞬时故障
+  // （解码器抖动、readyState 边界）会让该源被永久按 SDR 处理，直到换源才恢复。
+  // 成功才写缓存，失败留到下次探测重试。
+  if (info.ok) video.__hdrVisionProbe = info;
   return info;
 }
 
@@ -123,7 +126,9 @@ function shouldSkipHDRSource(settings) {
 //   copyExternalImageToTexture 全部拒绝）。这种情况只能识别并安静跳过。
 function isVideoPixelReadable(video) {
   if (!video || !video.videoWidth || video.readyState < 2) return true; // 还没法判断，先放行
-  const srcKey = (video.currentSrc || video.src || '').slice(0, 96);
+  // L2：键用完整 src，不截断 —— 两个不同 CDN 地址前 96 字符相同时
+  // （长查询串很常见）会共用彼此的污染结论，错误跳过或错误接管。
+  const srcKey = video.currentSrc || video.src || '';
   if (typeof video.__hdrVisionReadable === 'boolean' && video.__hdrVisionReadableSrc === srcKey) {
     return video.__hdrVisionReadable;
   }

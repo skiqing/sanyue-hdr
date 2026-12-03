@@ -885,7 +885,10 @@
     el.peakBrightness.value = peakVal;
     el.peakBrightnessValue.textContent = peakVal.toFixed(2);
     el.peakBrightnessDesc.textContent =
-      t('peakBrightnessDesc', '相对于 SDR 白的最大亮度倍数（自定义幂函数模式）');
+      // L4：与 popup.html 的 data-i18n 统一用 peakBrightnessDescText 键，
+      // 不再另立 peakBrightnessDesc —— 双键并存时英文以 JS 键为准，两处文案
+      // 分叉后没人说得清哪个是权威版本。
+      t('peakBrightnessDescText', '自定义幂函数模式下的亮度上限倍数。推荐 10.00；只有幂函数模式读取，BT.2446a 改用「目标白点 / 目标中调」');
 
     if (isBT) {
       el.bt2446aSettings.classList.add('active');
@@ -1241,8 +1244,10 @@
     });
 
     el.targetWhite.addEventListener('input', () => {
-      const cap = parseFloat(el.targetWhite.max) || 1.25;
-      const v = Math.min(Math.max(parseFloat(el.targetWhite.value) || 1.0, 1.0), cap);
+      // M1：写回按 storage 域（1.0~2.0）夹紧，不按显示上限（SDR 屏 1.25）。
+      // 后者会把用户原本的 1.40 触碰一次就永久改成 1.25；渲染端 resolveTargets
+      // 本来就会按画布能力收敛，storage 保存的是用户意图。
+      const v = clampByRange('targetWhite', parseFloat(el.targetWhite.value), 1.20);
       settings.bt2446a.targetWhite = v;
       el.targetWhite.value = v;
       el.targetWhiteValue.textContent = v.toFixed(2);
@@ -1408,9 +1413,14 @@
     });
 
     el.highlightCeiling.addEventListener('input', () => {
-      const v = parseFloat(el.highlightCeiling.value);
-      if (isNaN(v)) return;
+      const raw = parseFloat(el.highlightCeiling.value);
+      if (!isFinite(raw)) return;
+      // M2：写回按 storage 域（1.0~25）夹紧，不按收窄后的滑块上限 ——
+      // 后者会把超界设定（如余量不足时的 1.5）触碰一次就永久改成收敛值。
+      // 渲染端 computeUniformData 仍按 min(设定, 余量) 夹紧，storage 保存用户意图。
+      const v = clampByRange('highlightCeiling', raw, 1.2);
       settings.highlightCeiling = v;
+      el.highlightCeiling.value = v;
       el.highlightCeilingValue.textContent = v.toFixed(2);
       updateCeilingReadout();
       markDirty();
@@ -2029,6 +2039,10 @@
 
   async function fetchStatus() {
     let timer = null;
+    // M3：请求代次。init 与轮询循环可能重叠发起 fetchStatus，晚到的旧响应
+    // 会覆盖新状态（超时分支已有 timedOut 守卫，一般乱序没有）。代次旧于
+    // 当前值的响应/超时一律丢弃 —— 更新的请求自己会画。
+    const seq = (fetchStatus._seq = (fetchStatus._seq || 0) + 1);
     try {
       // 查询标签页 + 发消息整体纳入超时：页面主线程卡死时两处都可能不回。
       const request = (async () => {
@@ -2048,6 +2062,9 @@
       let timedOut = false;
       request.then(
         (status) => {
+          // 代次守卫放最前：晚到的旧响应连诊断都不该重绘，否则刚画好的
+          // 新内容会被旧 lastDiag 覆盖回去。
+          if (seq < fetchStatus._seq) return;
           // 超时后主状态已被改成 no_receiver；晚到的成功响应要把它纠正回来。
           if (timedOut) updateStatus(status);
           if (typeof renderDiagnostics === 'function') renderDiagnostics();
@@ -2075,6 +2092,9 @@
         }),
       ]);
       if (status === STATUS_SENTINEL_TIMEOUT) {
+        // 代次守卫：已有更新的请求在飞时，旧请求的超时不作数 —— 否则会把
+        // 新请求正在等待的页面硬改成 no_receiver。
+        if (seq < fetchStatus._seq) return 'superseded';
         // 1.2.39：超时也要重绘诊断，否则整块停在「—」，看不出是没回包
         timedOut = true;
         lastDiag = null;

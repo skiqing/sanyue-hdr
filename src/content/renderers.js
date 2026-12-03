@@ -254,6 +254,10 @@ class VideoRenderer {
     // ★ HDR 源不再一律跳过：auto 模式按探测到的传输函数走 PQ/HLG 解码专线
     this.hdrMode = resolveHDRMode(this.settings, this.probe);
     if (this.sourceIsHDR && this.hdrMode === 0 && shouldSkipHDRSource(this.settings)) {
+      // L1：早退路径也要解绑 encrypted —— 否则播放器稍后建好 MediaKeys 时，
+      // 迟到的 encrypted 会在一个 failed 且从未激活的渲染器上触发 _abortForDRM。
+      // destroy() 对未 setup 的渲染器是安全的（全程 null 守卫），直接走它。
+      this.destroy();
       this.failed = true;
       return;
     }

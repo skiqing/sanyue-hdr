@@ -135,10 +135,6 @@
       "description": "Label for peak brightness",
       "message": "峰值亮度"
    },
-   "peakBrightnessDesc": {
-      "description": "Peak brightness description",
-      "message": "自定义幂函数模式下的亮度上限倍数。推荐 10.00；只有幂函数模式读取，BT.2446a 改用「目标白点 / 目标中调」"
-   },
    "brightnessThreshold": {
       "description": "Brightness threshold label",
       "message": "亮度阈值"

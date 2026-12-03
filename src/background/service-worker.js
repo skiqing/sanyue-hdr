@@ -156,7 +156,11 @@ async function updateBadgeForActiveTab(knownSettings) {
       await chrome.action.setBadgeText({ text: 'OFF', tabId: tab.id });
       await chrome.action.setBadgeBackgroundColor({ color: '#6b7280', tabId: tab.id });
     }
-  } catch {}
+  } catch (e) {
+    // L5：不再空吞 —— action API 失败（标签页刚关闭、扩展重载中）会静默停更
+    // badge，排查时毫无线索。badge 是辅助信息，不升级为错误。
+    console.warn('[HDR Vision] badge 更新失败:', e && e.message ? e.message : e);
+  }
 }
 
 updateBadgeForActiveTab();

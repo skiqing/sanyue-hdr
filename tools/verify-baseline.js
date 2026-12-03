@@ -124,9 +124,9 @@ function readManifest(tag) {
 }
 
 /** 取一行像素的亮度（三通道在灰阶场景里相同，直接取 R） */
-function rowLuma(f, y) {
+function rowLuma(f, y, w) {
   const out = [];
-  for (let x = 0; x < W; x++) out.push(f[(y * W + x) * 3]);
+  for (let x = 0; x < w; x++) out.push(f[(y * w + x) * 3]);
   return out;
 }
 
@@ -136,14 +136,14 @@ const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
 // ---------------- 图像处理 ----------------
 
 /** 最近邻放大（不带插值：放大后每个方块就是一个真实像素） */
-function scaleImage(f, scale) {
-  const ow = W * scale, oh = H * scale;
+function scaleImage(f, scale, w, h) {
+  const ow = w * scale, oh = h * scale;
   const rgb = Buffer.alloc(ow * oh * 3);
   for (let y = 0; y < oh; y++) {
     const sy = (y / scale) | 0;
     for (let x = 0; x < ow; x++) {
       const sx = (x / scale) | 0;
-      const si = (sy * W + sx) * 3;
+      const si = (sy * w + sx) * 3;
       const o = (y * ow + x) * 3;
       rgb[o] = Math.round(clamp01(f[si]) * 255);
       rgb[o + 1] = Math.round(clamp01(f[si + 1]) * 255);
@@ -157,15 +157,15 @@ function scaleImage(f, scale) {
  * 差异图：正的差偏红，负的差偏蓝，零差异是中灰。
  * gain 由调用方按该图的最大差异算，保证最亮处接近饱和但不溢出。
  */
-function diffImage(a, b, scale, gain) {
-  const ow = W * scale, oh = H * scale;
+function diffImage(a, b, scale, gain, w, h) {
+  const ow = w * scale, oh = h * scale;
   const rgb = Buffer.alloc(ow * oh * 3);
   const base = 0.10;
   for (let y = 0; y < oh; y++) {
     const sy = (y / scale) | 0;
     for (let x = 0; x < ow; x++) {
       const sx = (x / scale) | 0;
-      const si = (sy * W + sx) * 3;
+      const si = (sy * w + sx) * 3;
       const o = (y * ow + x) * 3;
       const d = (b[si] - a[si]) * gain;          // 灰度场景只看 R 通道
       rgb[o] = Math.round(clamp01(base + Math.max(d, 0)) * 255);
@@ -188,11 +188,11 @@ function maxAbsDiff(a, b) {
 }
 
 /** 灰阶：每级中心取一个样，给出 16 级输出、8bit 值、相邻差 */
-function analyzeSteps(tags, profile, scene) {
+function analyzeSteps(tags, profile, scene, w) {
   const levels = {}, qs = {}, minD = {}, white = {}, mono = {};
   for (const t of tags) {
     const f = readRaw(t, profile + '__' + scene);
-    const r = rowLuma(f, 24);
+    const r = rowLuma(f, 24, w);
     const L = [];
     for (let lv = 0; lv < 16; lv++) L.push(r[lv * 3 + 1]);
     levels[t] = L;
@@ -205,11 +205,11 @@ function analyzeSteps(tags, profile, scene) {
   return { kind: 'steps', levels, qs, minD, white, mono };
 }
 
-function analyzeRamp(tags, profile, scene) {
+function analyzeRamp(tags, profile, scene, w) {
   const qs = {}, uniq = {}, maxJump = {}, longest = {};
   for (const t of tags) {
     const f = readRaw(t, profile + '__' + scene);
-    const r = rowLuma(f, 0);
+    const r = rowLuma(f, 0, w);
     const q = r.map(q8);
     qs[t] = q;
     uniq[t] = new Set(q).size;
@@ -225,28 +225,28 @@ function analyzeRamp(tags, profile, scene) {
   return { kind: 'ramp', qs, uniq, maxJump, longest };
 }
 
-function analyzeWave(tags, profile, scene) {
+function analyzeWave(tags, profile, scene, w) {
   const amp = {}, rms = {}, peaks = {}, rows = {};
   for (const t of tags) {
     const f = readRaw(t, profile + '__' + scene);
-    const r = rowLuma(f, 24);
+    const r = rowLuma(f, 24, w);
     rows[t] = r;
     const mx = Math.max.apply(null, r), mn = Math.min.apply(null, r);
     const mean = r.reduce((a, b) => a + b, 0) / r.length;
     amp[t] = mx - mn;
     rms[t] = Math.sqrt(r.reduce((a, b) => a + (b - mean) * (b - mean), 0) / r.length);
     const pk = [];
-    for (let x = 1; x < W - 1; x++) if (r[x] > r[x - 1] && r[x] >= r[x + 1]) pk.push(x);
+    for (let x = 1; x < w - 1; x++) if (r[x] > r[x - 1] && r[x] >= r[x + 1]) pk.push(x);
     peaks[t] = pk;
   }
   return { kind: 'wave', amp, rms, peaks, rows };
 }
 
-function analyzeEdge(tags, profile, scene) {
+function analyzeEdge(tags, profile, scene, w) {
   const lo = {}, hi = {}, over = {}, rows = {};
   for (const t of tags) {
     const f = readRaw(t, profile + '__' + scene);
-    const r = rowLuma(f, 24);
+    const r = rowLuma(f, 24, w);
     rows[t] = r;
     const lowPlateau = r.slice(4, 20);      // 远离边缘
     const highPlateau = r.slice(28, 44);
@@ -552,7 +552,18 @@ function chartFor(group, m, tags, baseTag) {
 function buildGroup(group, tags) {
   const analyzer = ANALYZERS[group.chart];
   const name = group.profile + '__' + group.scene;
-  const m = analyzer(tags, group.profile, group.scene);
+  // L3：尺寸按组声明（默认 48×48）。往 GROUPS 加非 48 场景时必须写 w/h，
+  // 否则 rowLuma 会静默读错行 —— 字节长度校验让这种错当场暴露而不是出假报告。
+  const w = group.w || W;
+  const h = group.h || H;
+  for (const t of tags) {
+    const b = fs.readFileSync(path.join(OUT_ROOT, t, name + '.raw16'));
+    if (b.length !== w * h * 6) {
+      throw new Error(name + ' @ ' + t + ' 尺寸不符：文件 ' + b.length / 6 + ' 像素，'
+        + '本组按 ' + w + '×' + h + ' 读。往 GROUPS 加场景时记得写 w/h（tools/verify-baseline.js）');
+    }
+  }
+  const m = analyzer(tags, group.profile, group.scene, w);
 
   // 归因区间：每组只比「本次改动涉及的版本」，不拿全部 tags 硬比，
   // 否则 M1/M2 的差异会被算进 1.3.21 的账上，看起来像改动溢出了作用域。
@@ -570,7 +581,7 @@ function buildGroup(group, tags) {
   }
 
   const imgs = {};
-  for (const t of tags) imgs[t] = scaleImage(readRaw(t, name), group.scale);
+  for (const t of tags) imgs[t] = scaleImage(readRaw(t, name), group.scale, w, h);
 
   // 差异图分三档，避免把浮点噪声渲染成满屏红蓝：
   //   = 0        逐像素一致
@@ -584,7 +595,7 @@ function buildGroup(group, tags) {
       (dMax * 255).toFixed(3) + ' 个码值），画成增益图只会是满屏噪声，故不渲染。这个量级在 8bit 显示端不可分辨。</div>';
   } else {
     const gain = 0.85 / dMax;
-    const dImg = diffImage(readRaw(dFrom, name), readRaw(dTo, name), group.scale, gain);
+    const dImg = diffImage(readRaw(dFrom, name), readRaw(dTo, name), group.scale, gain, w, h);
     diffBlock = '<figure class="diff"><img src="data:image/png;base64,' + dImg.toString('base64') + '" alt="差异图">' +
       '<figcaption>差异图：' + esc(dFrom) + ' → ' + esc(dTo) + '，增益 ×' + Math.round(gain) +
       '（最大差 ' + dMax.toFixed(5) + ' ≈ ' + (dMax * 255).toFixed(1) + ' 个 8bit 码值）。红=末版更高，蓝=末版更低，灰=无差异</figcaption></figure>';

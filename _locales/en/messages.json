@@ -135,10 +135,6 @@
       "description": "Label for peak brightness",
       "message": "Peak brightness"
    },
-   "peakBrightnessDesc": {
-      "description": "Peak brightness description",
-      "message": "Maximum brightness in custom power-curve mode. Recommended 10.00; only power-curve mode reads it (BT.2446a uses Target white / Target mid)"
-   },
    "brightnessThreshold": {
       "description": "Brightness threshold label",
       "message": "Brightness threshold"
