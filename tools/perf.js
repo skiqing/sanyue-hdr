@@ -40,16 +40,19 @@ const SAMPLE_BUDGET = [
   ['主 base 双边环', 0, 'r=12 且 deband 未早退时复用 r12 环；否则 9'],
   ['detail 探针（3/4 层）', 16, '两个 8-tap 环 + 中心 1；1.3.26 时中心各采一次，是 17'],
   ['LUT', 3, 'bt2446aByBase 1 + toneAt 斜率 2'],
+  // 1.3.36：B1 前置去噪（deband 之前的 8 环彩色双边）。默认关 ——
+  // 干净源零变化是底线，开启才付这 8 次。
+  ['B1 前置去噪 8 环', 8, 'denoise.enabled 才付；开启时合计 60 → 68'],
 ];
 
 function printSamples() {
-  console.log('每像素纹理采样预算（SDR 源 + deband + CAS + 4 层 + r=12 + 1:1）\n');
+  console.log('每像素纹理采样预算（SDR 源 + deband + CAS + 4 层 + r=12 + 1:1 + 前置去噪开）\n');
   let total = 0;
   for (const [name, n, note] of SAMPLE_BUDGET) {
     total += n;
     console.log(`   ${String(n).padStart(2)}  ${name.padEnd(26)} ${note}`);
   }
-  console.log(`\n  合计 ${total} 次/像素（1.3.26 是 ${total + 1}）`);
+  console.log(`\n  合计 ${total} 次/像素（1.3.26 是 ${total + 1}；前置去噪默认关时是 ${total - 8}）`);
   console.log(`  detail=0 时探针整段跳过 → ${total - 16} 次`);
   console.log(`  deband 早退 + detail=0 → ${total - 16 - 24} 次`);
   console.log('\n  O5 只在缩放倍率 <1.5（1:1 或放大）时生效；画布收敛后倍率通常 ≥1.5，');
