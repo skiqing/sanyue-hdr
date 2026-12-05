@@ -1100,6 +1100,23 @@
   // 现在不挂 wheel、也不 preventDefault —— 滚轮只负责滚动页面。
 
   function setupListeners() {
+    // 自动调参（§4.3）：service worker 直写 storage 绕过 popup。popup 打开期间
+    // 若内存副本陈旧，用户一点保存就会把自动调参静默回滚 —— 监听外部写盘：
+    //   - 用户正在编辑（advancedDirty）→ 不覆盖内存，仅提示（保存前需确认）
+    //   - 否则 → 重载设置，界面与磁盘对齐
+    // 键名与 service-worker.js 的 STORAGE_KEY 一致；chrome.storage.onChanged 的
+    // changes 以「被改的键」为索引，直接取第一个即可，不必再硬编码比对整包。
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local') return;
+      const key = Object.keys(changes)[0];
+      if (key !== 'hdr_vision_global') return;
+      if (advancedDirty) {
+        setSaveState('dirty', '参数已由自动调参更新，保存前请确认');
+        return;
+      }
+      loadSettings();
+    });
+
     if (el.diagToggle && el.diagBody) {
       el.diagToggle.addEventListener('click', () => {
         const open = el.diagBody.classList.toggle('hidden');
@@ -1975,7 +1992,28 @@
     add('diagError', tr('diagPipeline', '管线错误'),
       (diag && (diag.pipelineError || diag.renderError)) || '', { hideIfEmpty: true, rowId: 'diagErrorRow' });
 
-    // ⑧ 最近保存：本地状态，不依赖内容脚本
+    // ⑧ 自动调参（§4.6）：账本来自内容脚本侧 settings.autoTune（随 GET_STATUS
+    //   的 diag 回来）。静默的参数改动不可接受 —— 这一行让每次自动写入可见：
+    //   写了什么、从什么改成什么。关闭态也要显示，否则用户不知道它存在。
+    const at = diag && diag.autoTune;
+    let autoText = '';
+    if (at) {
+      if (at.enabled === false) {
+        autoText = tr('diagAutoTuneOff', '已关闭');
+      } else if (!at.applied || Object.keys(at.applied).length === 0) {
+        autoText = tr('diagAutoTuneIdle', '开启 · 暂无写入记录');
+      } else {
+        const parts = Object.keys(at.applied).map((field) => {
+          const from = at.previous[field];
+          const to = at.applied[field];
+          return field + ': ' + (from === undefined ? '缺失' : from) + '→' + to;
+        });
+        autoText = parts.join(' · ');
+      }
+    }
+    add('diagAutoTune', tr('diagAutoTune', '自动调参'), autoText, { hideIfEmpty: false });
+
+    // ⑨ 最近保存：本地状态，不依赖内容脚本
     add('diagSave', tr('diagSave', '最近保存'),
       lastSave.text || tr('diagSaveNone', '本次未保存'));
 

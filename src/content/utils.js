@@ -116,6 +116,67 @@ function resolveToneTargets(bt, hdrCanvas) {
   return result;
 }
 
+// ============ 自动调参：片源探测信号采集（§5 第一步） ============
+// 设计见工作区《HDR Vision 自动调参设计》。本文件只负责「采什么」，
+// 「怎么判」在 settings-schema.js 的 classifySource（三端共用单一来源）。
+//
+// 采集时机由渲染器控制：换源后稳定播放 AUTO_TUNE_STABLE_MS 才采一次，
+// 同一 srcKey 只发一次消息（见 renderers._syncAutoTuneEvidence）。
+
+// 换源后需稳定播放多久才采集：10s。覆盖 seek / readyState 边界 / 起播缓冲，
+// 又不至于让用户等太久。
+const AUTO_TUNE_STABLE_MS = 10_000;
+
+// 码率证据（Resource Timing）：仅同源直链有效。
+//   - blob:/data:（MSE 常见载体）没有资源条目 → null
+//   - 跨源无 TAO → transferSize 为 0 → null
+//   - MSE 的 SourceBuffer 属于页面 JS 上下文，content script 根本看不见
+// 拿不到就是「未知」，绝不冒充高码率（正向证据原则）。
+function readBitrateEvidence(video) {
+  try {
+    const raw = video.currentSrc || video.src || '';
+    if (!raw || raw.startsWith('blob:') || raw.startsWith('data:')) return null;
+    const abs = new URL(raw, location.href);
+    if (abs.origin !== location.origin) return null;
+    const entries = performance.getEntriesByName(abs.href);
+    const entry = entries && entries[entries.length - 1];
+    if (!entry || typeof entry.transferSize !== 'number' || !(entry.transferSize > 0)) {
+      return null;
+    }
+    // 平均码率 = 传输字节 ÷ 加载至今时长（entry.startTime 到现在）。
+    // 直播/长视频会摊低瞬时码率，但低码率源的差距是数量级的，方向不会错。
+    const elapsedSec = Math.max((performance.now() - entry.startTime) / 1000, 1);
+    const kbps = (entry.transferSize * 8) / elapsedSec / 1000;
+    const tier = HDRSettings.resolutionTier(video.videoWidth, video.videoHeight);
+    const line = HDRSettings.BITRATE_LOW_LINE[tier] || 15000;
+    return { kbps, tier, lineKbps: line, low: kbps < line };
+  } catch {
+    return null;
+  }
+}
+
+// 组装证据包（纯采集：只读 video / probe / settings，不改任何状态）。
+// peakMissing 由 settings 侧判：缺失 / NaN / 越界都算「物理事实缺失」——
+// 越界值（如 999999）不能静默夹紧后冒充已填，那等于替用户猜了一个数。
+function collectAutoTuneEvidence(video, probe, settings) {
+  const range = HDRSettings.RANGES.hdrPeakNits;
+  const rawPeak = settings?.hdrPeakNits;
+  const peakMissing = !(typeof rawPeak === 'number' && isFinite(rawPeak)
+    && rawPeak >= range.min && rawPeak <= range.max);
+  const w = probe?.visibleWidth || video.videoWidth || 0;
+  const h = probe?.visibleHeight || video.videoHeight || 0;
+  return {
+    srcKey: (video.currentSrc || video.src || '').slice(0, 96),
+    resolutionTier: HDRSettings.resolutionTier(w, h),
+    transfer: probe?.transfer || 0,
+    hdrDisplay: typeof HDR_DISPLAY_AVAILABLE !== 'undefined'
+      ? HDR_DISPLAY_AVAILABLE : false,
+    bitrate: readBitrateEvidence(video),
+    peakMissing,
+    stableForSec: AUTO_TUNE_STABLE_MS / 1000,
+  };
+}
+
 // 只有「不处理（原画直通）」才跳过 HDR 源
 function shouldSkipHDRSource(settings) {
   return (settings?.hdrSourceMode || 'auto') === 'off';

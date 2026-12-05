@@ -74,8 +74,8 @@ const manifest = JSON.parse(read('manifest.json'));
 
 // ---------- P0-2：单一来源 ----------
 test('schema 版本与默认值自洽', () => {
-  assert.equal(S.CURRENT_SETTINGS_VERSION, 16);
-  assert.equal(S.DEFAULT_SETTINGS._version, 16);
+  assert.equal(S.CURRENT_SETTINGS_VERSION, 17);
+  assert.equal(S.DEFAULT_SETTINGS._version, 17);
   assert.equal(S.DEFAULT_SETTINGS.presetByMode.bt2446a, 'highDynamic');
   assert.equal(S.DEFAULT_SETTINGS.bt2446a.targetWhite, 1.4);
   assert.equal(S.DEFAULT_SETTINGS.outputGain, 1.0);
@@ -122,7 +122,7 @@ test('v12 → v13：旧默认 sdr / 被夹过的 1.25 被修正', () => {
   assert.equal(s.canvasMode, 'auto');
   assert.equal(s.bt2446a.targetWhite, 1.4);
   assert.equal(s.bt2446a.targetMid, 0.50);
-  assert.equal(s._version, 16);
+  assert.equal(s._version, 17);
 });
 
 test('v12 → v13：手调过的白点不被覆盖', () => {
@@ -161,7 +161,7 @@ test('v5 老配置链式迁移到当前版本且幂等', () => {
     presetByMode: { bt2446a: 'faithful' },
     bt2446a: { peakBrightness: 1.7, boost: 1, midToneLift: 0.35 },
   });
-  assert.equal(once._version, 16);
+  assert.equal(once._version, 17);
   const twice = S.migrateSettings(once);
   assert.deepEqual(twice, once);
 });
@@ -173,7 +173,7 @@ test('v13 → v14：twoLayer 指针改指 highDynamic，观感值原样保留', 
     presetByMode: { power: 'standard', bt2446a: 'twoLayer' },
     bt2446a: { exposure: 0, saturation: 1.12, targetWhite: 1.45, targetMid: 0.48 },
   });
-  assert.equal(s._version, 16);
+  assert.equal(s._version, 17);
   assert.equal(s.presetByMode.bt2446a, 'highDynamic');
   assert.equal(s.presetByMode.power, 'standard', '另一个模式的指针不应被动');
   assert.equal(s.bt2446a.targetWhite, 1.45, '观感应保留，不回灌 1.40');
@@ -2190,6 +2190,13 @@ test('P2-8 SW 行为：写盘按到达顺序执行', async () => {
     // 1.3.16 / P4：写盘后直接用 settings 刷 badge，测试片段不含该函数定义
     updateBadgeForActiveTab: () => {},
     STORAGE_KEY: 'hdr_vision_global',
+    // applyUserDiff 读 storage 现值做用户改动 diff；本测试只验证串行化，
+    // 桩返回一个无 autoTune 相关改动的最小现值即可
+    getSettings: async () => ({ v: 0, autoTune: null }),
+    // applyUserDiff 依赖 schema 侧纯函数；本测试只验证串行化，桩掉即可
+    normalizeAutoTune: (x) => x,
+    AUTO_TUNE_WRITABLE: [],
+    AUTO_TUNE_ACCESSORS: {},
   };
   ctx.globalThis = ctx;
   vm.createContext(ctx);
@@ -2597,7 +2604,7 @@ test('P3-7 行为：v7 旧配置的取帧方式经完整迁移链抬到 auto 且
   assert.equal(s.cropTopPx, 3);
   const s2 = S.migrateSettings(s);
   assert.equal(s2.capturePath, 'auto');
-  assert.equal(s._version, S.CURRENT_SETTINGS_VERSION);
+  assert.equal(s._version, 17);
 });
 
 test('P3-7 行为：非法枚举值退回默认，合法枚举值保留', () => {

@@ -16,7 +16,7 @@
 (function (global) {
   'use strict';
 
-  const CURRENT_SETTINGS_VERSION = 16;
+  const CURRENT_SETTINGS_VERSION = 17;
 
   // ==================== 预设 ====================
   const POWER_PRESETS = {
@@ -403,6 +403,243 @@
     };
   }
 
+  // ==================== 自动调参：片源分型（纯函数，三端共用） ====================
+  // 设计见工作区《HDR Vision 自动调参设计》§1/§2。采集在 content 侧（utils.js），
+  // 分型在这里：popup / service worker / 测试都直接调，不各自抄一份规则。
+  //
+  // 证据形态（collectAutoTuneEvidence 产出）：
+  //   { srcKey, resolutionTier, transfer, hdrDisplay,
+  //     bitrate: { kbps, tier, lineKbps, low } | null, peakMissing, stableForSec }
+  //
+  // 正向证据原则：bitrate 为 null（未知）时绝不判 lowBitrate ——
+  // MSE / 跨源拿不到码率是常态，猜错的代价（糊化正常画质）高于漏判。
+
+  // 低码率线（kbps）：按分辨率档对照。4K 直播 8~15Mbps、1080p 低码 2~4Mbps，
+  // 初版阈值偏保守，真机校准后只降不升。
+  const BITRATE_LOW_LINE = {
+    '720p': 1200,
+    '1080p': 4000,
+    '1440p': 8000,
+    '4k': 15000,
+    '8k': 30000,
+  };
+
+  // 分辨率档（按像素数分档，480p 与 720p 同档 —— 低码率线没有区分它们的必要）
+  function resolutionTier(width, height) {
+    const pixels = (width > 0 ? width : 0) * (height > 0 ? height : 0);
+    if (pixels <= 921600) return '720p';      // ≤1280×720（含 480p/576p）
+    if (pixels <= 2073600) return '1080p';    // ≤1920×1080
+    if (pixels <= 3686400) return '1440p';    // ≤2560×1440
+    if (pixels <= 8294400) return '4k';       // ≤3840×2160
+    return '8k';
+  }
+
+  // 片源分型。纯函数：不读 storage、不读时间、不改入参。
+  // 返回 { id, reasons, bitrateKnown }：
+  //   id       —— 'lowBitrate' | 'hdrScreenMissingPeak' | 'nominal'
+  //   reasons  —— 每条证据链，诊断面板直接展示
+  //   bitrateKnown —— 码率是否已知（未知必须透出，不冒充高码率）
+  function classifySource(evidence) {
+    const fail = () => ({ id: 'nominal', reasons: ['证据不足'], bitrateKnown: false });
+    if (!evidence || typeof evidence !== 'object') return fail();
+    const reasons = [];
+    let id = 'nominal';
+    let bitrateKnown = false;
+
+    // 码率证据：只有实测到「低于该档低码率线」才收紧。正证据原则。
+    const bitrate = evidence.bitrate;
+    if (bitrate && typeof bitrate === 'object' && bitrate.low === true) {
+      bitrateKnown = true;
+      id = 'lowBitrate';
+      reasons.push('实测码率 ' + Math.round(bitrate.kbps) + ' kbps < 低码线 '
+        + bitrate.lineKbps + ' kbps（' + bitrate.tier + ' 档）');
+    } else if (bitrate && typeof bitrate === 'object') {
+      bitrateKnown = true;
+      reasons.push('实测码率 ' + Math.round(bitrate.kbps) + ' kbps ≥ 低码线 '
+        + bitrate.lineKbps + ' kbps（' + bitrate.tier + ' 档），保持默认档');
+    }
+
+    // HDR 屏 + 峰值缺失/非法：物理事实缺失时按 schema 默认修复（不是猜值）。
+    if (evidence.hdrDisplay === true && evidence.peakMissing === true) {
+      if (id === 'nominal') id = 'hdrScreenMissingPeak';
+      reasons.push('HDR 显示器已连接但 hdrPeakNits 缺失/非法，按 schema 默认修复');
+    }
+
+    if (id === 'nominal') reasons.length = 0;
+    return { id, reasons, bitrateKnown };
+  }
+
+  // ==================== 自动调参：所有权账本与写映射（§3/§4） ====================
+  // 账本形态：
+  //   autoTune: { version, enabled,
+  //              applied:   { field: { value, at, srcKey } },  // 我们写过什么
+  //              previous:  { field: value },                   // 撤销用
+  //              userTouched: { field: true } }                  // 用户改过 → 免疫
+  //
+  // 所有权判定（一个字段可被自动写的充要条件）：
+  //   userTouched 没有它，且（applied 里上次是我们写的且现值未变，
+  //   或 applied 里没有且现值仍等于 schema 默认）。
+  // 用户手调过的字段永久免疫，直到自己改回默认值（沿用 computeCalibration 先例）。
+
+  const AUTO_TUNE_VERSION = 1;
+
+  // 自动调参可写字段白名单。新增字段必须同时补所有权判定与测试 ——
+  // 「自动改善」与「自动覆盖」只隔一条白名单。
+  const AUTO_TUNE_WRITABLE = ['deband.threshold', 'hdrPeakNits'];
+
+  // 字段访问器：账本键是点分路径，settings 是嵌套结构，集中一处避免
+  // get/set 散落两处后漂移。valid 判「用户意图」：缺失/NaN/越界都属可修复态。
+  const AUTO_TUNE_ACCESSORS = {
+    'deband.threshold': {
+      get: (s) => (s && s.deband) ? s.deband.threshold : undefined,
+      set: (s, v) => { if (s && s.deband) s.deband.threshold = v; },
+      def: () => DEFAULT_SETTINGS.deband.threshold,
+      valid: (v) => isFiniteNumber(v) && v >= RANGES.debandThreshold.min && v <= RANGES.debandThreshold.max,
+    },
+    hdrPeakNits: {
+      get: (s) => s ? s.hdrPeakNits : undefined,
+      set: (s, v) => { if (s) s.hdrPeakNits = v; },
+      def: () => DEFAULT_SETTINGS.hdrPeakNits,
+      valid: (v) => isFiniteNumber(v) && v >= RANGES.hdrPeakNits.min && v <= RANGES.hdrPeakNits.max,
+    },
+  };
+
+  function emptyAutoTune() {
+    return { version: AUTO_TUNE_VERSION, enabled: true, applied: {}, previous: {}, userTouched: {} };
+  }
+
+  // 导入快照 / storage 里的账本逐字段重建，不整包接收（与 normalizeCalibration 同款）。
+  function normalizeAutoTune(raw) {
+    const clean = emptyAutoTune();
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return clean;
+    if (raw.version !== AUTO_TUNE_VERSION) return clean; // 账本不可信 → 从头来
+    if (typeof raw.enabled === 'boolean') clean.enabled = raw.enabled;
+    const cleanMap = (obj, pick) => {
+      const out = {};
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+      for (const key of AUTO_TUNE_WRITABLE) {
+        const v = obj[key];
+        if (pick === 'applied') {
+          if (v && typeof v === 'object' && isFiniteNumber(v.value)
+            && isFiniteNumber(v.at) && typeof v.srcKey === 'string') {
+            out[key] = { value: v.value, at: v.at, srcKey: String(v.srcKey).slice(0, 96) };
+          }
+        } else if (pick === 'previous') {
+          if (isFiniteNumber(v)) out[key] = v;
+        } else if (v === true) {
+          out[key] = true;
+        }
+      }
+      return out;
+    };
+    clean.applied = cleanMap(raw.applied, 'applied');
+    clean.previous = cleanMap(raw.previous, 'previous');
+    clean.userTouched = cleanMap(raw.userTouched, 'userTouched');
+    return clean;
+  }
+
+  // 所有权判定。settings 为现值，ledger 为账本（已 normalize）。
+  // 从未写过时的判据：现值属于「用户意图」（合法且非默认）才免疫 ——
+  // 缺失 / NaN / 越界都是可修复态（修复不是猜值，是把物理事实补回 schema 默认）。
+  function autoTuneOwns(settings, ledger, key) {
+    if (ledger.userTouched[key]) return false;
+    const acc = AUTO_TUNE_ACCESSORS[key];
+    if (!acc) return false;
+    const cur = acc.get(settings);
+    const last = ledger.applied[key];
+    if (last) return cur === last.value;
+    return !acc.valid(cur) || cur === acc.def();
+  }
+
+  /**
+   * 自动调参的唯一写映射。纯函数：不改入参、不写 storage、不读时间以外的外部状态。
+   *
+   * 返回 { ok, changed, reason, next, applied, previous, skipped, warnings, classification }
+   *   - changed:false 表示无需写盘（已关闭 / 无动作 / 与现状一致）
+   *   - skipped: 所有权外的字段（用户已手调 / 功能已关），只记录不覆盖
+   *
+   * 映射规则（§3）：
+   *   lowBitrate            → deband.threshold 按实测码率在 0.008~0.012 内插收紧
+   *                          （deband 已关闭则跳过 —— 调一个不起作用的参数无意义）
+   *   hdrScreenMissingPeak  → hdrPeakNits 修复为 schema 默认（物理事实缺失，不是猜值）
+   *   其余字段一律不动。
+   */
+  function computeAutoTune(settings, evidence) {
+    const base = settings && typeof settings === 'object' ? settings : DEFAULT_SETTINGS;
+    const ledger = normalizeAutoTune(base.autoTune);
+    const cls = classifySource(evidence || {});
+    const noop = (reason) => ({
+      ok: true, changed: false, reason, next: null,
+      applied: {}, previous: {}, skipped: [], warnings: [], classification: cls,
+    });
+
+    if (!ledger.enabled) return noop('自动调参已关闭');
+    if (cls.id === 'nominal') return noop('片源无需调参');
+
+    const next = deepClone(base);
+    next.autoTune = ledger;
+    const applied = {};
+    const previous = {};
+    const skipped = [];
+    const warnings = [];
+    const at = Date.now();
+
+    if (cls.id === 'lowBitrate') {
+      const b = evidence && evidence.bitrate;
+      if (!b || typeof b !== 'object' || !isFiniteNumber(b.kbps)) {
+        return noop('码率证据缺失');
+      }
+      // 按实测码率内插：恰好压线 = 默认 0.012，越低越收紧，下限 0.008
+      //（docs/tuning-presets.md 的免费调参区间；RANGES 下界 0.002 更宽，不采用）
+      const ratio = Math.max(0, Math.min(1, b.kbps / Math.max(b.lineKbps, 1)));
+      const target = Math.max(0.008, Math.min(0.012, 0.012 * ratio));
+      if (next.deband.enabled === false) {
+        skipped.push('deband.threshold（deband 已关闭，阈值不起作用）');
+      } else if (!autoTuneOwns(next, ledger, 'deband.threshold')) {
+        skipped.push('deband.threshold（用户已手调，自动调参免疫）');
+      } else if (Math.abs(next.deband.threshold - target) < 1e-9) {
+        skipped.push('deband.threshold（已是目标值）');
+      } else {
+        previous['deband.threshold'] = next.deband.threshold;
+        applied['deband.threshold'] = { value: target, at, srcKey: String(evidence.srcKey || '').slice(0, 96) };
+        AUTO_TUNE_ACCESSORS['deband.threshold'].set(next, target);
+        warnings.push('低码率源（' + Math.round(b.kbps) + ' kbps < ' + b.lineKbps +
+          '），deband 阈值 ' + previous['deband.threshold'] + ' → ' + target);
+      }
+    }
+
+    if (cls.id === 'hdrScreenMissingPeak') {
+      if (!autoTuneOwns(next, ledger, 'hdrPeakNits')) {
+        skipped.push('hdrPeakNits（用户已手调，自动调参免疫）');
+      } else if (next.hdrPeakNits === DEFAULT_SETTINGS.hdrPeakNits) {
+        skipped.push('hdrPeakNits（已是默认值）');
+      } else {
+        previous.hdrPeakNits = next.hdrPeakNits;
+        applied.hdrPeakNits = { value: DEFAULT_SETTINGS.hdrPeakNits, at, srcKey: String(evidence.srcKey || '').slice(0, 96) };
+        next.hdrPeakNits = DEFAULT_SETTINGS.hdrPeakNits;
+        warnings.push('HDR 显示器已连接但峰值缺失，已按 schema 默认修复为 '
+          + DEFAULT_SETTINGS.hdrPeakNits + ' nits（原值 ' + previous.hdrPeakNits + '）');
+      }
+    }
+
+    // 账本合并：本次写入并入 next.autoTune —— 后续所有权判定要能看到
+    // 「上次是我们写的」（否则换源重写时会把自己的写入误判为用户改动）
+    next.autoTune.applied = { ...ledger.applied, ...applied };
+    next.autoTune.previous = { ...ledger.previous, ...previous };
+
+    const changed = Object.keys(applied).length > 0;
+    if (!changed) {
+      return {
+        ok: true, changed: false, reason: cls.reasons[0] || '无需调参', next: null,
+        applied: {}, previous: {}, skipped, warnings, classification: cls,
+      };
+    }
+    return {
+      ok: true, changed: true, reason: '', next,
+      applied, previous, skipped, warnings, classification: cls,
+    };
+  }
+
   // ==================== 手工兼容字段白名单（1.2.37） ====================
   // 这些值是用户在真机上为规避兼容性问题亲手设置的「逃生口」，
   // 不是观感偏好。全局推荐只能改观感参数，无权把它们改回去：
@@ -673,6 +910,9 @@
     sharpen: { enabled: false, strength: 0.5 },
     // 系统 SDR 亮度同步记录：null 表示从未同步（旧配置 / 新装默认）
     calibration: null,
+    // 自动调参所有权账本（§4）：applied/previous/userTouched 由 computeAutoTune
+    // 维护，SW 写盘时更新；popup 只读不写（storage.onChanged 感知外部改动）。
+    autoTune: emptyAutoTune(),
   };
 
   function deepClone(obj) {
@@ -822,6 +1062,12 @@
       if (s.dualLayer && (Math.abs(d - 1.15) < 0.001 || Math.abs(d - 1.40) < 0.001)) {
         s.dualLayer = { ...s.dualLayer, detail: 1.10 };
       }
+    }
+
+    if (from < 17) {
+      // v17：自动调参所有权账本上线。只初始化账本，不写任何参数 ——
+      // 旧配置的 deband 阈值 / 峰值原样保留，首次证据到达时再按所有权判定。
+      s.autoTune = emptyAutoTune();
     }
 
     delete s.compareSplit;
@@ -991,6 +1237,10 @@
       }
       // 1.2.26：校准记录来自导入快照时必须逐字段校验，不能整包接收
       merged.calibration = normalizeCalibration(raw.calibration);
+      // 自动调参账本：storage / 快照里的账本逐字段重建（缺省保留 DEFAULT 的全新账本）
+      if (raw.autoTune !== undefined) {
+        merged.autoTune = normalizeAutoTune(raw.autoTune);
+      }
       // P2-10：两者互斥是硬约束。旧配置/导入快照可能同时为 true，
       // 此时 popup 会把两个开关都 disabled，用户无法关闭任何一个。
       if (merged.deband.enabled && merged.sharpen.enabled) {
@@ -1028,5 +1278,17 @@
     deepMerge,
     migrateSettings,
     normalizeSettings,
+    // 自动调参：片源分型（采集在 content 侧 utils.js，分型规则单一来源在此）
+    BITRATE_LOW_LINE,
+    resolutionTier,
+    classifySource,
+    // 自动调参第二步：所有权账本 + 唯一写映射（纯函数，SW 调用）
+    AUTO_TUNE_VERSION,
+    AUTO_TUNE_WRITABLE,
+    AUTO_TUNE_ACCESSORS,
+    emptyAutoTune,
+    normalizeAutoTune,
+    autoTuneOwns,
+    computeAutoTune,
   };
 })(typeof globalThis !== 'undefined' ? globalThis : self);

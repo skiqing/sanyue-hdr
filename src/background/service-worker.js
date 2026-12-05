@@ -10,12 +10,18 @@ const {
   deepMerge,
   migrateSettings,
   normalizeSettings,
+  computeAutoTune,
+  normalizeAutoTune,
+  AUTO_TUNE_WRITABLE,
+  AUTO_TUNE_ACCESSORS,
 } = globalThis.HDRSettings;
 
 const MESSAGE_TYPES = {
   GET_SETTINGS: 'GET_SETTINGS',
   SET_SETTINGS: 'SET_SETTINGS',
   SETTINGS_UPDATED: 'SETTINGS_UPDATED',
+  // 自动调参：content 上报的片源证据（换源 + 10s 稳定后一次性发送）
+  AUTO_TUNE_EVIDENCE: 'AUTO_TUNE_EVIDENCE',
 };
 
 const STORAGE_KEY = 'hdr_vision_global';
@@ -61,12 +67,41 @@ function getSettingsQueued() {
 // tabs.query + getSettings。外部改 storage 仍由 onChanged 正常处理。
 let _lastBadgeSettingsAt = 0;
 
+// 自动调参第二步（§4.2）：用户改动检测。popup 是唯一 UI 写入口（整包 SET_SETTINGS），
+// 这里与 storage 现值逐字段 diff，把自动调参可写字段的变化记入 userTouched
+// （免疫）；用户改回默认值则移除记录，重新获得所有权。账本以 storage 现值为准，
+// popup 内存里的副本（可能已陈旧）不参与判定。
+async function applyUserDiff(incoming) {
+  const current = await getSettings();
+  const ledger = normalizeAutoTune(current.autoTune);
+  let touched = false;
+  for (const key of AUTO_TUNE_WRITABLE) {
+    const acc = AUTO_TUNE_ACCESSORS[key];
+    const before = acc.get(current);
+    const after = acc.get(incoming);
+    if (after === undefined || before === after) continue; // 缺字段不当作用户改动
+    touched = true;
+    if (after === acc.def()) {
+      delete ledger.userTouched[key]; // 改回默认 → 重新获得所有权
+    } else {
+      ledger.userTouched[key] = true;
+    }
+  }
+  if (touched) incoming.autoTune = ledger;
+}
+
+// 写盘 + badge + 广播的共用尾部（用户保存与自动调参写盘都走这里）
+async function persistSettings(settings) {
+  await saveSettings(settings);
+  _lastBadgeSettingsAt = Date.now();
+  updateBadgeForActiveTab(settings);
+  await notifyContentScripts(settings);
+}
+
 function enqueueSettingsUpdate(settings) {
   const job = _settingsChain.then(async () => {
-    await saveSettings(settings);
-    _lastBadgeSettingsAt = Date.now();
-    updateBadgeForActiveTab(settings);
-    await notifyContentScripts(settings);
+    await applyUserDiff(settings);
+    await persistSettings(settings);
   });
   // 一次失败不能让后续消息永远排不上队
   _settingsChain = job.catch(() => {});
@@ -96,6 +131,26 @@ async function handleMessage(message, sender) {
       // 确保保存时带上版本号
       settings._version = CURRENT_SETTINGS_VERSION;
       await enqueueSettingsUpdate(settings);
+      return { success: true };
+    }
+    case MESSAGE_TYPES.AUTO_TUNE_EVIDENCE: {
+      // 自动调参第二步（§5）：读现值 → computeAutoTune（所有权判定）→ 写盘 → 广播。
+      // 读 + 算 + 写整体进队列，与用户保存互斥：证据若基于旧配置算出结果，
+      // 不加互斥会直接覆盖用户刚保存的参数。
+      const { evidence } = data || {};
+      if (!evidence || typeof evidence !== 'object') return { error: 'Evidence is required' };
+      const job = _settingsChain.then(async () => {
+        const current = await getSettings();
+        const result = computeAutoTune(current, evidence);
+        console.info('[HDR Vision] 自动调参: ' + result.classification.id
+          + (result.warnings.length ? ' — ' + result.warnings.join('; ') : '')
+          + (result.skipped.length ? '（跳过: ' + result.skipped.join('; ') + '）' : ''));
+        if (result.ok && result.changed && result.next) {
+          await persistSettings(result.next);
+        }
+        return result;
+      });
+      _settingsChain = job.catch(() => {});
       return { success: true };
     }
     default:

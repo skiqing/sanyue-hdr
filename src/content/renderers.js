@@ -163,6 +163,10 @@ class VideoRenderer {
     this._cbTotal = 0;
     this._fpsWindowStart = 0;
     this._fpsWindowCount = 0;
+    // ★ 自动调参探测：换源后稳定播放 AUTO_TUNE_STABLE_MS 才采集一次证据。
+    //   _autoTuneSentSrcKey 做幂等键（同一 srcKey 只发一次）；暂停/seek 重置计时。
+    this._autoTuneStableMs = 0;
+    this._autoTuneSentSrcKey = null;
     // ★ 1.2.55：_renderFrame() 有七条提前返回路径，全都不留痕迹 —— 于是
     //   「少画了 195 帧」只能靠猜。逐条计数，跳帧原因才可归因。
     // ★ 面板口径：fail = 渲染抛异常的次数。原来这类失败只在 catch 里 warn 一次，
@@ -1722,6 +1726,7 @@ class VideoRenderer {
     const dt = t - this._fpsWindowStart;
     if (dt >= 1000) {
       this._syncPlaybackQuality(dt);
+      this._syncAutoTuneEvidence(t, dt);
       this._cbFps = (this._fpsWindowCount * 1000) / dt;
       this._drawFps = (((this._framesDrawn || 0) - this._winDrawn0) * 1000) / dt;
       // ★ 1.2.56：源帧率按窗口内的最小媒体差值换算，过一个窗口就重采一次 ——
@@ -1814,6 +1819,41 @@ class VideoRenderer {
     this._decodedTotal = total;
   }
 
+  // ★ 自动调参探测（§5 第一步）：换源后稳定播放 AUTO_TUNE_STABLE_MS 才采集一次。
+  //   - 暂停 / seek / 未起播 → 计时清零（不算「稳定播放」）
+  //   - 同一 srcKey 只发一次（_autoTuneSentSrcKey 幂等键）
+  //   - classifySource 返回 nominal（证据不足，如 MSE 码率未知）→ 静默不发消息，
+  //     正向证据原则：宁可漏判，不误伤
+  //   - 写盘与参数修改都在 service worker 侧（第二步 computeAutoTune），
+  //     content 只报证据，不改任何设置。
+  _syncAutoTuneEvidence(now, dt) {
+    if (this.settings?.autoTune?.enabled === false) return;
+    const video = this.video;
+    if (!video) return;
+    const playing = !video.paused && !video.seeking && !video.ended
+      && video.readyState >= 2 && video.currentTime > 0;
+    if (!playing) {
+      this._autoTuneStableMs = 0;
+      return;
+    }
+    this._autoTuneStableMs += dt;
+    const srcKey = (video.currentSrc || video.src || '').slice(0, 96);
+    if (this._autoTuneSentSrcKey === srcKey) return;
+    if (this._autoTuneStableMs < AUTO_TUNE_STABLE_MS) return;
+    this._autoTuneSentSrcKey = srcKey;
+    const evidence = collectAutoTuneEvidence(video, this.probe, this.settings);
+    const cls = HDRSettings.classifySource(evidence);
+    if (cls.id === 'nominal') return;
+    try {
+      const pending = chrome.runtime.sendMessage({
+        type: MESSAGE_TYPES.AUTO_TUNE_EVIDENCE,
+        data: { evidence, classification: cls },
+      });
+      // 无接收方 / 扩展重载属正常，吞掉不刷面板（与 SW 广播同款限频思路）
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+    } catch {}
+  }
+
   // ★ 1.2.58：独立于回调链的活体采样。
   //   _syncPlaybackQuality 只在 1s 回调窗口里跑，而「零回调」时窗口永远不结束 ——
   //   恰恰是最需要知道「解码器还在出帧吗」的时候，那个数永远不更新。
@@ -1881,6 +1921,9 @@ class VideoRenderer {
     this._fpsWindowStart = 0;
     this._lastMediaTime = -1;
     this._mediaDtMin = 0;
+    // 自动调参：旧源的稳定时长不适用于新源，重新计时
+    this._autoTuneStableMs = 0;
+    this._autoTuneSentSrcKey = null;
 
     // 新片源的补齐情况 / HDR 标记可能与上一集不同
     this.probe = probeSource(this.video);

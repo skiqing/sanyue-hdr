@@ -7,6 +7,8 @@ const MESSAGE_TYPES = {
   GET_SETTINGS: 'GET_SETTINGS',
   SETTINGS_UPDATED: 'SETTINGS_UPDATED',
   GET_STATUS: 'GET_STATUS',
+  // 自动调参：content → service worker 的片源证据（换源 + 10s 稳定后一次性发送）
+  AUTO_TUNE_EVIDENCE: 'AUTO_TUNE_EVIDENCE',
 };
 
 const STATUS = {

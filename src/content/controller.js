@@ -688,6 +688,21 @@ class HDRController {
         ? active.readDiagnostics()
         : null,
       images: im?.isEnabled ? (im.renderers?.size || 0) : 0,
+      // 自动调参账本（§4.6）：applied 展平成 { field: value } 供诊断面板直接展示；
+      // previous 保留原值用于「从什么改成什么」。账本缺失（旧脚本 + 新配置边界）报 null。
+      autoTune: (() => {
+        const at = this.settings?.autoTune;
+        if (!at || typeof at !== 'object') return null;
+        const applied = {};
+        for (const [k, v] of Object.entries(at.applied || {})) {
+          applied[k] = (v && typeof v === 'object') ? v.value : v;
+        }
+        return {
+          enabled: at.enabled === true,
+          applied,
+          previous: at.previous || {},
+        };
+      })(),
       // P4-2：依赖断言结果进入诊断，缺文件/改顺序时 popup 能直接看到名字，
       // 不必去翻控制台。正常时为 null，不改变既有消费方行为。
       depsMissing: CONTENT_DEPS_MISSING.length ? CONTENT_DEPS_MISSING.slice() : null,
