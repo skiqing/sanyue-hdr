@@ -8,6 +8,32 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [1.6.0] — 2026-12-05
+
+性能优化方案第一、二阶段落地：绿条检测不再阻塞主线程，三处重复开销消除，
+新增弱机自适应降档。渲染主路径未动 —— 48 张基线 0 差异。
+
+### 新功能
+
+- **弱机自适应降档**（`performance.autoDegrade`，默认开）：按秒窗统计帧预算，
+  超预算 60% 连续 3 窗降一档（renderScale 0.85 → 0.75 → 双通道关 →
+  deband 关 → CAS 关），连续 10 窗预算富余 35% 升一档，2s 冷却防抖动，
+  首次降档浅拷贝设置不污染用户配置；换源/改设置即复位。诊断面板有
+  `autoDegrade` 读数。
+
+### 性能
+
+- **绿条检测延迟到空闲**（P1-1）：HDR 源（`hdrMode !== 0`）直接跳过绿条检测；
+  SDR 源改为 `requestIdleCallback`（2s 超时兜底），不再与首帧渲染抢主线程。
+- **srcKey 缓存**（P2-1）：视频源 key 只在换源时算一次，`_syncAutoTuneEvidence`
+  / `_syncNoiseProbe` / `_syncSourceState` 三处共享。
+- **resize 事件合并**（P2-2）：ResizeObserver 与 video resize handler 走
+  `_resizePending` + 单 rAF 批处理，连续尺寸变化只触发一次 `_updateCanvasSize`。
+- **SW 设置缓存**（P2-3）：service worker `getSettings()` 走内存缓存，
+  `saveSettings` 与 `onChanged` 监听里失效，消除每条消息的 `chrome.storage` 读。
+
+---
+
 ## [1.5.1] — 2026-12-05
 
 1.5.0 的后续三项工程优化。渲染主路径未动 —— 48 张基线 0 差异。
