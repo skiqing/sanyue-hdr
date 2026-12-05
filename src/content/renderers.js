@@ -167,6 +167,16 @@ class VideoRenderer {
     //   _autoTuneSentSrcKey 做幂等键（同一 srcKey 只发一次）；暂停/seek 重置计时。
     this._autoTuneStableMs = 0;
     this._autoTuneSentSrcKey = null;
+    // ★ 1.3.35（D1 v2）：噪声探针。换源稳定 10s 后每 5s 采一次（32×32 tile 的
+    //   median）。_noiseSrcKey 变化重置稳定计时与节流（v1 的证据只发一次，
+    //   探针要周期性采，语义不同）；失败静默停用（_noiseProbeBroken），
+    //   不影响渲染与 v1 链路。
+    this._noiseStableMs = 0;
+    this._noiseLastAt = 0;
+    this._noiseSrcKey = null;
+    this._noiseProbeBroken = false;
+    this._noiseUniform = null;
+    this._noiseWarned = false;
     // ★ 1.2.55：_renderFrame() 有七条提前返回路径，全都不留痕迹 —— 于是
     //   「少画了 195 帧」只能靠猜。逐条计数，跳帧原因才可归因。
     // ★ 面板口径：fail = 渲染抛异常的次数。原来这类失败只在 catch 里 warn 一次，
@@ -1727,6 +1737,7 @@ class VideoRenderer {
     if (dt >= 1000) {
       this._syncPlaybackQuality(dt);
       this._syncAutoTuneEvidence(t, dt);
+      this._syncNoiseProbe(t, dt);
       this._cbFps = (this._fpsWindowCount * 1000) / dt;
       this._drawFps = (((this._framesDrawn || 0) - this._winDrawn0) * 1000) / dt;
       // ★ 1.2.56：源帧率按窗口内的最小媒体差值换算，过一个窗口就重采一次 ——
@@ -1852,6 +1863,160 @@ class VideoRenderer {
       // 无接收方 / 扩展重载属正常，吞掉不刷面板（与 SW 广播同款限频思路）
       if (pending && typeof pending.catch === 'function') pending.catch(() => {});
     } catch {}
+  }
+
+  // ★ 1.3.35（D1 v2）：噪声探针节流。与 v1 证据采集同一套播放判定（暂停/seek/
+  //   未起播清零计时），但语义不同：探针周期性采（v1 每 srcKey 只发一次）。
+  //   守卫顺序：总开关 → 结构性停用 → 播放 → 稳定窗口 → 节流。
+  _syncNoiseProbe(now, dt) {
+    if (this.settings?.autoTune?.enabled === false) return;
+    if (this._noiseProbeBroken) return;
+    const video = this.video;
+    if (!video) return;
+    const playing = !video.paused && !video.seeking && !video.ended
+      && video.readyState >= 2 && video.currentTime > 0;
+    if (!playing) {
+      this._noiseStableMs = 0;
+      return;
+    }
+    this._noiseStableMs += dt;
+    const srcKey = (video.currentSrc || video.src || '').slice(0, 96);
+    if (this._noiseSrcKey !== srcKey) {
+      // 换源：稳定计时与节流一起重置 —— 新 srcKey 要重新等 10s，
+      // 旧源的稳定秒数不能带过来（v1 证据路径没有这一步，探针要周期性采，语义不同）
+      this._noiseSrcKey = srcKey;
+      this._noiseStableMs = 0;
+      this._noiseLastAt = 0;
+      this._noiseWarned = false;
+    }
+    if (this._noiseStableMs < AUTO_TUNE_STABLE_MS) return;
+    if (now - (this._noiseLastAt || 0) < NOISE_PROBE_INTERVAL_MS) return;
+    this._noiseLastAt = now;
+    this._runNoiseProbe(srcKey);
+  }
+
+  // ★ 1.3.35（D1 v2）：跑一次探针（async，fire-and-forget）。整段在 withProbeLock
+  //   里执行 —— 与校准探针共用 32×32 纹理与回读缓冲，串行化防互相覆盖。
+  _runNoiseProbe(srcKey) {
+    const shared = this.shared;
+    if (!shared || typeof shared.withProbeLock !== 'function' || shared._disposed) return;
+    shared.withProbeLock(() => this._probeNoiseScoreLocked(srcKey))
+      .catch(() => { /* 排队异常不致命 */ });
+  }
+
+  // ★ 1.3.35（D1 v2）：跑一次探针（async，fire-and-forget）。整段在 withProbeLock
+  //   里执行 —— 与校准探针共用 32×32 纹理与回读缓冲，串行化防互相覆盖。
+  //   metric 在 rgba16float 的 r 通道；整 tile 取 median（边缘免疫）+ p90（诊断）。
+  //   score 域 = 编码域 MAD × 255 ≈ 码值（干净源 0.5~1.5，低码率源 3~8）。
+  //   任何一步失败都只是「本次无读数」：结构性失败置 _noiseProbeBroken 停用，
+  //   瞬时失败（readback 抖动）只 warn 一次，不重试轰炸。
+  async _probeNoiseScoreLocked(srcKey) {
+    if (this.destroyed || this.failed) return;
+    const shared = this.shared;
+    if (!shared || shared._disposed) return;
+    const pipeline = shared.getNoiseProbePipeline(this.useExternalTexture);
+    if (!pipeline) {
+      this._noiseProbeBroken = true;   // 管线缺失 = 结构性失败，本页停用
+      return;
+    }
+    const W = 32;
+    const H = 32;
+    const { texture, buffer } = shared.getProbeTargets();
+    try {
+      if (!this._noiseUniform) {
+        this._noiseUniform = this.device.createBuffer({
+          size: 16,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        });
+      }
+      // 源 texel：噪声按像素尺度测，3×3 采样间距必须是 1 源 texel。
+      // probe 优先（补齐帧的可见区域），videoWidth 兜底（probe 未就绪时）。
+      const w = this.probe?.visibleWidth || this.video.videoWidth || 1;
+      const h = this.probe?.visibleHeight || this.video.videoHeight || 1;
+      const texel = new Float32Array(4);
+      texel[0] = 1 / Math.max(w, 1);
+      texel[1] = 1 / Math.max(h, 1);
+      this.device.queue.writeBuffer(this._noiseUniform, 0, texel);
+
+      let bindGroup;
+      if (this.useExternalTexture) {
+        const ext = this.device.importExternalTexture({ source: this.video });
+        bindGroup = this.device.createBindGroup({
+          layout: shared.getExternalLayout(),
+          entries: [
+            { binding: 0, resource: ext },
+            { binding: 1, resource: shared.sampler },
+            { binding: 2, resource: { buffer: this._noiseUniform } },
+          ],
+        });
+      } else {
+        if (!this.videoTexture) return;   // copy 纹理还没建起来，下次再说
+        bindGroup = this.device.createBindGroup({
+          layout: shared.getCopyLayout(),
+          entries: [
+            { binding: 0, resource: this.videoTexture.createView() },
+            { binding: 1, resource: shared.sampler },
+            { binding: 2, resource: { buffer: this._noiseUniform } },
+          ],
+        });
+      }
+
+      const encoder = this.device.createCommandEncoder();
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [{
+          view: texture.createView(),
+          loadOp: 'clear',
+          storeOp: 'store',
+          clearValue: { r: 0, g: 0, b: 0, a: 1 },
+        }],
+      });
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bindGroup);
+      pass.draw(3);
+      pass.end();
+      encoder.copyTextureToBuffer(
+        { texture },
+        { buffer, bytesPerRow: W * 8, rowsPerImage: H },
+        { width: W, height: H, depthOrArrayLayers: 1 }
+      );
+      this.device.queue.submit([encoder.finish()]);
+
+      let u16;
+      try {
+        await buffer.mapAsync(GPUMapMode.READ);
+        u16 = new Uint16Array(buffer.getMappedRange().slice(0));
+      } finally {
+        try { buffer.unmap(); } catch { /* 已 unmap 时忽略 */ }
+      }
+
+      // metric 在 r 通道（rgba16float，每像素 8 字节步进 4）
+      const metrics = new Float64Array(W * H);
+      let i = 0;
+      for (let p = 0; p < W * H; p++) {
+        metrics[p] = halfToFloat(u16[i]);
+        i += 4;
+      }
+      metrics.sort();
+      const n = metrics.length;
+      const median = metrics[(n - 1) >> 1];
+      const p90 = metrics[Math.min(n - 1, Math.ceil(n * 0.9) - 1)];
+      const score = Math.round(median * 255 * 100) / 100;
+      const p90Score = Math.round(p90 * 255 * 100) / 100;
+      try {
+        const pending = chrome.runtime.sendMessage({
+          type: MESSAGE_TYPES.NOISE_SCORE,
+          data: { srcKey, score, p90: p90Score },
+        });
+        // 无接收方 / 扩展重载属正常，吞掉不刷面板（与 v1 证据同款）
+        if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+      } catch { /* chrome 不可用时静默 */ }
+    } catch (e) {
+      if (!this._noiseWarned) {
+        this._noiseWarned = true;
+        console.warn('[HDR Vision] 噪声探针单次失败（本 srcKey 内不再重试刷屏）:',
+          e && e.message ? e.message : e);
+      }
+    }
   }
 
   // ★ 1.2.58：独立于回调链的活体采样。

@@ -127,6 +127,10 @@ function resolveToneTargets(bt, hdrCanvas) {
 // 又不至于让用户等太久。
 const AUTO_TUNE_STABLE_MS = 10_000;
 
+// ★ 1.3.35（D1 v2）：噪声探针间隔。探针本身只要一次 32×32 渲染 + 8KB readback
+// （毫秒级），但太密没意义 —— 噪声分随场景内容缓变，5s 足够跟上换场。
+const NOISE_PROBE_INTERVAL_MS = 5_000;
+
 // 码率证据（Resource Timing）：仅同源直链有效。
 //   - blob:/data:（MSE 常见载体）没有资源条目 → null
 //   - 跨源无 TAO → transferSize 为 0 → null

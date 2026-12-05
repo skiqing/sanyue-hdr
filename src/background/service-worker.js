@@ -22,6 +22,8 @@ const MESSAGE_TYPES = {
   SETTINGS_UPDATED: 'SETTINGS_UPDATED',
   // 自动调参：content 上报的片源证据（换源 + 10s 稳定后一次性发送）
   AUTO_TUNE_EVIDENCE: 'AUTO_TUNE_EVIDENCE',
+  // D1 v2：content 上报的噪声探针读数（稳定 10s 后每 5s 一次）
+  NOISE_SCORE: 'NOISE_SCORE',
 };
 
 const STORAGE_KEY = 'hdr_vision_global';
@@ -155,6 +157,17 @@ async function handleMessage(message, sender) {
         return result;
       });
       _settingsChain = job.catch(() => {});
+      return { success: true };
+    }
+    case MESSAGE_TYPES.NOISE_SCORE: {
+      // D1 v2 第一步：只接收记录。决策（噪声分驱动的调参 + 迟滞）在第三步接入
+      // —— 第一步不动任何设置，链路先通，读数可观测。
+      const { srcKey, score, p90 } = data || {};
+      if (!srcKey || typeof score !== 'number' || !isFinite(score)) {
+        return { error: 'Noise score is required' };
+      }
+      console.info('[HDR Vision] 噪声探针: src=' + String(srcKey).slice(0, 48)
+        + ' score=' + score + ' p90=' + (typeof p90 === 'number' ? p90 : '?'));
       return { success: true };
     }
     default:

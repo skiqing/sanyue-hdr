@@ -745,6 +745,9 @@ test('P4-1 行为：shared 只编译首选路径，另一条按需补建', async
     GPUTextureUsage: { TEXTURE_BINDING: 1, RENDER_ATTACHMENT: 2 },
     videoShaderCode: '',
     videoShaderCodeCopy: '',
+    // 1.3.35（D1 v2）：噪声探针模块（P4-1 的 mock 构造 SharedVideoResources 需要）
+    noiseProbeShaderCode: '',
+    noiseProbeShaderCodeCopy: '',
     HDR_DISPLAY_AVAILABLE: false,
     invalidPipelines: new WeakSet(),
     reportGpuSetupError() {},

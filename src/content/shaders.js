@@ -1376,6 +1376,71 @@ ${outputNoiseFunctions}
 ${makeLocalBaseFn('videoTexture', 'videoSampler')}
 ${videoFragment}`;
 
+// ★ 1.3.35（D1 v2）：噪声探针 —— 32×32 tile，每像素在源空间采 3×3 luma，
+//   metric = 邻域平均绝对偏差（编码域，写 r 通道；rgba16float 保精度，
+//   8bit 会把 0.5~1.5 码值的干净源读数压成 0/1，阈值区间失真）。
+//   JS 侧对整 tile 取 median —— 边缘/字幕只污染少数像素，中位数天然免疫。
+//   探针每 5s 跑一次（节流在 renderers._syncNoiseProbe），readback 8KB。
+//   不用 2D canvas：跨源 getImageData 污染画布，YouTube 恰是 v1 码率盲区。
+//   uniform 只需源 texel 尺寸（噪声是像素尺度现象，采样间距按源 texel 才测得到）。
+//   两条路径各一份模块 —— texture_external 只能绑 texture_external 声明的变量。
+const noiseProbeFragmentBody = (tex, samp) => `
+@fragment
+fn noiseProbeMain(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+let uv = position.xy / vec2<f32>(32.0, 32.0);
+let t = vec2<f32>(uniforms.noiseTexelW, uniforms.noiseTexelH);
+let lumaW = vec3<f32>(0.2126, 0.7152, 0.0722);
+let cC = textureSampleBaseClampToEdge(${tex}, ${samp}, uv).rgb;
+let cN = textureSampleBaseClampToEdge(${tex}, ${samp}, uv + vec2<f32>(0.0, -t.y)).rgb;
+let cS = textureSampleBaseClampToEdge(${tex}, ${samp}, uv + vec2<f32>(0.0, t.y)).rgb;
+let cE = textureSampleBaseClampToEdge(${tex}, ${samp}, uv + vec2<f32>(t.x, 0.0)).rgb;
+let cW = textureSampleBaseClampToEdge(${tex}, ${samp}, uv + vec2<f32>(-t.x, 0.0)).rgb;
+let cNE = textureSampleBaseClampToEdge(${tex}, ${samp}, uv + vec2<f32>(t.x, -t.y)).rgb;
+let cNW = textureSampleBaseClampToEdge(${tex}, ${samp}, uv + vec2<f32>(-t.x, -t.y)).rgb;
+let cSE = textureSampleBaseClampToEdge(${tex}, ${samp}, uv + vec2<f32>(t.x, t.y)).rgb;
+let cSW = textureSampleBaseClampToEdge(${tex}, ${samp}, uv + vec2<f32>(-t.x, t.y)).rgb;
+let lC = dot(cC, lumaW);
+let lN = dot(cN, lumaW);
+let lS = dot(cS, lumaW);
+let lE = dot(cE, lumaW);
+let lW = dot(cW, lumaW);
+let lNE = dot(cNE, lumaW);
+let lNW = dot(cNW, lumaW);
+let lSE = dot(cSE, lumaW);
+let lSW = dot(cSW, lumaW);
+let mean3 = (lC + lN + lS + lE + lW + lNE + lNW + lSE + lSW) / 9.0;
+// 平均绝对偏差：干净源 ≈ 0.5~1.5 码值，低码率源 ≈ 3~8（真机校准后定阈值）
+let metric = (abs(lC - mean3) + abs(lN - mean3) + abs(lS - mean3) + abs(lE - mean3)
+  + abs(lW - mean3) + abs(lNE - mean3) + abs(lNW - mean3) + abs(lSE - mean3)
+  + abs(lSW - mean3)) / 9.0;
+return vec4<f32>(metric, 0.0, 0.0, 1.0);
+}
+`;
+
+const noiseProbeShaderCode = `
+struct NoiseUniforms {
+  noiseTexelW: f32,
+  noiseTexelH: f32,
+}
+@group(0) @binding(0) var videoTexture: texture_external;
+@group(0) @binding(1) var videoSampler: sampler;
+@group(0) @binding(2) var<uniform> uniforms: NoiseUniforms;
+${vertexShader}
+${noiseProbeFragmentBody('videoTexture', 'videoSampler')}
+`;
+
+const noiseProbeShaderCodeCopy = `
+struct NoiseUniforms {
+  noiseTexelW: f32,
+  noiseTexelH: f32,
+}
+@group(0) @binding(0) var videoTexture: texture_2d<f32>;
+@group(0) @binding(1) var videoSampler: sampler;
+@group(0) @binding(2) var<uniform> uniforms: NoiseUniforms;
+${vertexShader}
+${noiseProbeFragmentBody('videoTexture', 'videoSampler')}
+`;
+
 const imageShaderCode = `
 ${uniformsDecl}
 @group(0) @binding(0) var imageTexture: texture_2d<f32>;

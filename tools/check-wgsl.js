@@ -64,7 +64,8 @@ function extractShaders() {
   vm.createContext(ctx);
   vm.runInContext(
     src.slice(start, end) +
-      '\nthis.__out = { video: videoShaderCode, copy: videoShaderCodeCopy, image: imageShaderCode };',
+      '\nthis.__out = { video: videoShaderCode, copy: videoShaderCodeCopy, image: imageShaderCode,'
+      + ' noiseExt: noiseProbeShaderCode, noiseCopy: noiseProbeShaderCodeCopy };',
     ctx
   );
   return ctx.__out;
@@ -89,6 +90,9 @@ window.__run = async function () {
   let bad = 0;
 
   for (const [name, code] of Object.entries(shaders)) {
+    // 1.3.35：噪声探针模块没有 fragmentMain（入口是 noiseProbeMain），
+    // 由下面的专属段落编译，主循环跳过。
+    if (name === 'noiseExt' || name === 'noiseCopy') continue;
     const mod = device.createShaderModule({ code, label: name });
     const info = await mod.getCompilationInfo();
     const errs = info.messages.filter((m) => m.type === 'error');
@@ -128,6 +132,36 @@ window.__run = async function () {
         out.push('  pipeline @' + format + ': ' + (err ? '失败 → ' + err.message.split('\\n')[0] : '成功'));
       } catch (e) { bad++; out.push('  pipeline @' + format + ' 抛异常: ' + e.message); }
     }
+  }
+
+  // 1.3.35（D1 v2）：噪声探针模块（external / copy 两变体）—— 同样真实编译，
+  // entry point 是 noiseProbeMain，binding 只需 0/1/2（视频纹理 + sampler + uniform）。
+  for (const [name, code] of [['noiseExt', shaders.noiseExt], ['noiseCopy', shaders.noiseCopy]]) {
+    if (!code) continue;
+    const mod = device.createShaderModule({ code, label: name });
+    const info = await mod.getCompilationInfo();
+    const errs = info.messages.filter((m) => m.type === 'error');
+    out.push('=== ' + name + ': ' + (errs.length ? errs.length + ' 个错误' : '编译通过') + ' ===');
+    for (const m of errs) { out.push('  [E] 行' + m.lineNum + ':' + m.linePos + '  ' + m.message); bad++; }
+    if (errs.length) continue;
+    try {
+      device.pushErrorScope('validation');
+      const entries = name === 'noiseExt'
+        ? [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, externalTexture: {} }]
+        : [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } }];
+      entries.push({ binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } });
+      entries.push({ binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } });
+      const bgl = device.createBindGroupLayout({ entries });
+      device.createRenderPipeline({
+        layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),
+        vertex: { module: mod, entryPoint: 'vertexMain' },
+        fragment: { module: mod, entryPoint: 'noiseProbeMain', targets: [{ format: 'rgba16float' }] },
+        primitive: { topology: 'triangle-list' },
+      });
+      const err = await device.popErrorScope();
+      if (err) bad++;
+      out.push('  pipeline noiseProbeMain: ' + (err ? '失败 → ' + err.message.split('\\n')[0] : '成功'));
+    } catch (e) { bad++; out.push('  pipeline noiseProbeMain 抛异常: ' + e.message); }
   }
   out.push('');
   out.push(bad === 0 ? '全部通过' : '失败项合计: ' + bad);

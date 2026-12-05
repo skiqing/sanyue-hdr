@@ -9,6 +9,8 @@ const MESSAGE_TYPES = {
   GET_STATUS: 'GET_STATUS',
   // 自动调参：content → service worker 的片源证据（换源 + 10s 稳定后一次性发送）
   AUTO_TUNE_EVIDENCE: 'AUTO_TUNE_EVIDENCE',
+  // D1 v2：content → service worker 的噪声探针读数（稳定 10s 后每 5s 一次）
+  NOISE_SCORE: 'NOISE_SCORE',
 };
 
 const STATUS = {

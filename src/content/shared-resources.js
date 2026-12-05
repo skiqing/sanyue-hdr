@@ -13,6 +13,12 @@ class SharedVideoResources {
     this.shaderModuleCopy = device.createShaderModule({ code: videoShaderCodeCopy });
     reportShaderErrors(this.shaderModuleExternal, 'video/external');
     reportShaderErrors(this.shaderModuleCopy, 'video/copy');
+    // ★ 1.3.35（D1 v2）：噪声探针模块。独立小 shader（3×3 luma MAD），
+    //   复用主 pipelineLayout —— binding 2 是 buffer:uniform，与 struct 布局无关。
+    this.noiseShaderModuleExt = device.createShaderModule({ code: noiseProbeShaderCode });
+    this.noiseShaderModuleCopy = device.createShaderModule({ code: noiseProbeShaderCodeCopy });
+    reportShaderErrors(this.noiseShaderModuleExt, 'noise/ext');
+    reportShaderErrors(this.noiseShaderModuleCopy, 'noise/copy');
 
     this.sampler = device.createSampler({
       magFilter: 'linear',
@@ -209,6 +215,35 @@ class SharedVideoResources {
     return { texture: this._probeTexture, buffer: this._probeReadback };
   }
 
+  // ★ 1.3.35（D1 v2）：噪声探针管线。与校准探针共用 getProbeTargets 的
+  //   32×32 rgba16float 纹理与回读缓冲 —— withProbeLock 已把它们串行化，
+  //   两个探针不会同时写同一张纹理。输出格式必须 rgba16float（§shaders.js：
+  //   8bit 会把干净源的 0.5~1.5 码值读数压成 0/1）。
+  getNoiseProbePipeline(useExternal) {
+    const key = useExternal ? 'noiseProbePipelineExt' : 'noiseProbePipelineCopy';
+    if (this[key] !== undefined) {
+      return (this[key] && !invalidPipelines.has(this[key])) ? this[key] : null;
+    }
+    try {
+      const module = useExternal ? this.noiseShaderModuleExt : this.noiseShaderModuleCopy;
+      const layout = useExternal ? this.pipelineLayoutExternal : this.pipelineLayoutCopy;
+      this[key] = createPipelineChecked(this.device, {
+        layout,
+        vertex: { module, entryPoint: 'vertexMain' },
+        fragment: {
+          module,
+          entryPoint: 'noiseProbeMain',
+          targets: [{ format: 'rgba16float' }],
+        },
+        primitive: { topology: 'triangle-list' },
+      }, useExternal ? 'noise/ext' : 'noise/copy');
+    } catch (e) {
+      console.warn('[HDR Vision] Noise probe pipeline creation failed:', e);
+      this[key] = null;
+    }
+    return this[key];
+  }
+
   // P2-2：读取管线时容忍「异步校验判失效」——重建一次，避免一次驱动抖动
   // 让这条路径到刷新为止都返回 null。重试有额度，不会每帧重编译。
   _getPathPipeline(useExternal, format) {
@@ -273,6 +308,11 @@ class SharedVideoResources {
     this._probeReadback = null;
     this._probePipelineExt = null;
     this._probePipelineCopy = null;
+    // 1.3.35：噪声探针管线与模块
+    this.noiseProbePipelineExt = null;
+    this.noiseProbePipelineCopy = null;
+    this.noiseShaderModuleExt = null;
+    this.noiseShaderModuleCopy = null;
     this.pipelineSDRExt = null;
     this.pipelineHDRExt = null;
     this.pipelineSDRCopy = null;
