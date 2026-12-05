@@ -369,6 +369,25 @@
           <p class="setting-desc" data-i18n="sharpenStrengthDesc">0–1.00。推荐 **0.50**；与「去色带」互斥，建议只开一个</p>
         </div>
 
+        <!-- ★ 1.3.36：B1 前置去噪（deband 之前压编码噪声；D1 感知调参写 strength） -->
+        <div class="setting-item" id="denoise-toggle-item">
+          <div class="setting-header">
+            <label for="denoise-toggle" data-i18n="denoiseEnabled">前置去噪</label>
+            <input type="checkbox" id="denoise-toggle" style="width:auto;">
+          </div>
+          <p class="setting-desc" data-i18n="denoiseEnabledDesc">默认关闭。在去色带/锐化之前压掉编码噪声，避免噪声被误判为纹理而保护放行；感知调参检测到高噪声片源会自动开启</p>
+          <p class="setting-desc" data-i18n="denoiseVideoOnly">仅视频：图片路径不执行前置去噪</p>
+        </div>
+
+        <div class="setting-item hidden" id="denoise-strength-item">
+          <div class="setting-header">
+            <label for="denoise-strength" data-i18n="denoiseStrengthLabel">去噪强度</label>
+            <span class="setting-value" id="denoise-strength-value">0.60</span>
+          </div>
+          <input type="range" id="denoise-strength" value="0.6" data-range="denoiseStrength">
+          <p class="setting-desc" data-i18n="denoiseStrengthDesc">0–1.00。越大压噪越强、也越容易抹掉细节。推荐 **0.60**；感知调参在高噪声片源上自动收紧</p>
+        </div>
+
         <!-- ★ 1.3.34：A1 输出抖动 + A2 胶片颗粒 -->
         <div class="setting-item" id="dither-toggle-item">
           <div class="setting-header">

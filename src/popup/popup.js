@@ -148,6 +148,13 @@
     sharpenStrengthItem: document.getElementById('sharpen-strength-item'),
     sharpenToggleItem: document.getElementById('sharpen-toggle-item'),
 
+    // 1.3.36：B1 前置去噪（开关 + 强度，强度项仅开启时展开）
+    denoiseToggle: document.getElementById('denoise-toggle'),
+    denoiseToggleItem: document.getElementById('denoise-toggle-item'),
+    denoiseStrength: document.getElementById('denoise-strength'),
+    denoiseStrengthValue: document.getElementById('denoise-strength-value'),
+    denoiseStrengthItem: document.getElementById('denoise-strength-item'),
+
     // 1.3.34：A1 输出抖动 + A2 胶片颗粒
     ditherToggle: document.getElementById('dither-toggle'),
     ditherToggleItem: document.getElementById('dither-toggle-item'),
@@ -966,6 +973,12 @@
     el.sharpenStrength.value = settings.sharpen.strength;
     el.sharpenStrengthValue.textContent = settings.sharpen.strength.toFixed(2);
 
+    // 1.3.36：B1 前置去噪（强度项仅开启时展开，与颗粒同款）
+    el.denoiseToggle.checked = settings.denoise?.enabled === true;
+    el.denoiseStrength.value = settings.denoise?.strength ?? 0.6;
+    el.denoiseStrengthValue.textContent = (settings.denoise?.strength ?? 0.6).toFixed(2);
+    el.denoiseStrengthItem.classList.toggle('hidden', settings.denoise?.enabled !== true);
+
     // 1.3.34：A1 抖动 + A2 颗粒（输出端附加，与 deband/sharpen 互斥无关）
     el.ditherToggle.checked = settings.dither.enabled;
     el.grainToggle.checked = settings.grain.enabled;
@@ -1428,6 +1441,21 @@
     el.sharpenToggle.addEventListener('change', () => {
       settings.sharpen.enabled = el.sharpenToggle.checked;
       updateMutexState();
+      markDirty();
+    });
+
+    // 1.3.36：B1 前置去噪 —— 用户动 enabled/strength 都算手调（SET_SETTINGS
+    //   经 applyUserDiff 标 userTouched，D1 自动调参对 strength 免疫）
+    el.denoiseToggle.addEventListener('change', () => {
+      settings.denoise.enabled = el.denoiseToggle.checked;
+      el.denoiseStrengthItem.classList.toggle('hidden', !settings.denoise.enabled);
+      markDirty();
+    });
+
+    el.denoiseStrength.addEventListener('input', () => {
+      const v = parseFloat(el.denoiseStrength.value);
+      settings.denoise.strength = v;
+      el.denoiseStrengthValue.textContent = v.toFixed(2);
       markDirty();
     });
 
@@ -2106,6 +2134,16 @@
         autoText = tr('diagAutoTuneIdle', '开启 · 暂无写入记录');
       } else {
         const parts = Object.keys(at.applied).map((field) => {
+          // D1 v2：denoise.strength 带噪声读数时用人话格式（「源噪声 4.2 → 去噪 0.6」），
+          // 没读数（旧脚本/探针未跑）退回通用 field: from→to 格式
+          if (field === 'denoise.strength' && at.noise
+            && typeof at.noise.score === 'number' && isFinite(at.noise.score)) {
+            const to = at.applied[field];
+            return typeof tf === 'function'
+              ? tf('denoiseAutoApplied', '源噪声 {score} → 去噪 {strength}',
+                  { score: at.noise.score, strength: Number(to).toFixed(2) })
+              : ('源噪声 ' + at.noise.score + ' → 去噪 ' + Number(to).toFixed(2));
+          }
           const from = at.previous[field];
           const to = at.applied[field];
           return field + ': ' + (from === undefined ? '缺失' : from) + '→' + to;

@@ -173,6 +173,9 @@ class VideoRenderer {
     //   不影响渲染与 v1 链路。
     this._noiseStableMs = 0;
     this._noiseLastAt = 0;
+    // 最近一次成功读数（score/srcKey/at）：只供诊断面板展示「源噪声 x → 去噪 y」，
+    // 不进账本、不参与决策 —— 决策只用 SW 侧收到的消息。
+    this._lastNoiseReadout = null;
     this._noiseSrcKey = null;
     this._noiseProbeBroken = false;
     this._noiseUniform = null;
@@ -2010,6 +2013,9 @@ class VideoRenderer {
         // 无接收方 / 扩展重载属正常，吞掉不刷面板（与 v1 证据同款）
         if (pending && typeof pending.catch === 'function') pending.catch(() => {});
       } catch { /* chrome 不可用时静默 */ }
+      // 读数留档（诊断面板用）：发送成功与否不影响记录 —— SW 没起来时
+      // 面板至少能看到「探针跑过、读数多少」，排查面更大。
+      this._lastNoiseReadout = { score, srcKey, at: Date.now() };
     } catch (e) {
       if (!this._noiseWarned) {
         this._noiseWarned = true;
@@ -2370,6 +2376,8 @@ class VideoRenderer {
     if (this.destroyed) return;
     this.destroyed = true;
     this.stopRendering();
+    // 噪声读数留档随销毁清空 —— 诊断只读活动渲染器，悬空读数不该被带出来
+    this._lastNoiseReadout = null;
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;

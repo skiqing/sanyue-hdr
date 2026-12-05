@@ -199,6 +199,30 @@
       "description": "Capability note: only applied to video, not images",
       "message": "Video only: images use a separate path and skip CAS sharpening"
    },
+   "denoiseEnabled": {
+      "description": "Quality (1.3.36) \u2014 denoiseEnabled",
+      "message": "Pre-denoise"
+   },
+   "denoiseEnabledDesc": {
+      "description": "Quality (1.3.36) \u2014 denoiseEnabledDesc",
+      "message": "Off by default: suppresses coding noise before debanding/sharpening so noise is not mistaken for texture; perception tuning turns it on automatically for noisy sources"
+   },
+   "denoiseVideoOnly": {
+      "description": "Quality (1.3.36) \u2014 denoiseVideoOnly",
+      "message": "Video only: image path skips pre-denoise"
+   },
+   "denoiseStrengthLabel": {
+      "description": "Quality (1.3.36) \u2014 denoiseStrengthLabel",
+      "message": "Denoise strength"
+   },
+   "denoiseStrengthDesc": {
+      "description": "Quality (1.3.36) \u2014 denoiseStrengthDesc",
+      "message": "0\u20131.00. Higher suppresses more noise but can smear detail. Recommended **0.60**; perception tuning tightens it on noisy sources"
+   },
+   "denoiseAutoApplied": {
+      "description": "Quality (1.3.36) \u2014 denoiseAutoApplied",
+      "message": "source noise {score} \u2192 denoise {strength}"
+   },
    "ditherEnabled": {
       "description": "Quality (1.3.34) \u2014 ditherEnabled",
       "message": "Output dithering"

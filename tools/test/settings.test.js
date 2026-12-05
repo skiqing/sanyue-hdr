@@ -1694,7 +1694,7 @@ test('P2-5：滑杆范围只来自 RANGES，HTML 不再硬编码 min/max', () =>
   assert.ok(S.RANGES && typeof S.clampField === 'function');
   assert.ok(!/(^|\s)(min|max|step)=/.test(popupHtml), 'popup.html 不得再写死 min/max/step');
   const keys = [...popupHtml.matchAll(/data-range="([^"]+)"/g)].map((m) => m[1]);
-  assert.equal(keys.length, 24, '24 个数值控件都应带 data-range（含分层层数、推荐弹层与 1.3.34 颗粒幅度/粗细）');
+  assert.equal(keys.length, 25, '25 个数值控件都应带 data-range（含分层层数、推荐弹层、1.3.34 颗粒幅度/粗细与 1.3.36 去噪强度）');
   for (const key of keys) assert.ok(S.RANGES[key], 'RANGES 缺少 ' + key);
   assert.ok(popup.includes('function applyRanges()'));
   // 必须在 render() 读 min/max 之前注入

@@ -701,6 +701,11 @@ class HDRController {
           enabled: at.enabled === true,
           applied,
           previous: at.previous || {},
+          // D1 v2：最近一次噪声探针读数（只读展示「源噪声 x → 去噪 y」）。
+          //   账本侧没有这个数 —— 决策只用 SW 收到的消息，这里只是留档展示。
+          noise: (active && active._lastNoiseReadout)
+            ? { score: active._lastNoiseReadout.score, srcKey: active._lastNoiseReadout.srcKey }
+            : null,
         };
       })(),
       // P4-2：依赖断言结果进入诊断，缺文件/改顺序时 popup 能直接看到名字，
