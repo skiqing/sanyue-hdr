@@ -72,6 +72,7 @@ npm run band       # detail 频响扫频
 npm run noise      # 压缩退化测量
 npm run perf       # 在 Chrome 里实测单帧 CPU 耗时
 npm run perf:samples # 同上，出一组重复采样
+npm run perf:frames # 每帧 GPU 耗时采集（4K×画质矩阵，定标余量用）
 ```
 
 `check` 与 `check:node` 的关系是**一条链加一个子集**：`check:node` 只装纯 Node 能跑的环节，CI（`.github/workflows/check.yml`）也只调它，两边共用同一份定义。往 `check` 里加环节时**必须同时加进 `check:node`**，否则本地绿、远端不查，两边就开始漂移。`check-wgsl` / `check-shader-parity` / `check-dual-output` / `probe-knobs` / `baseline` 需要真实 Chrome + WebGPU，刻意留在 `check` 里 —— 托管 runner 没有 GPU，放进去只会变成假红灯。
@@ -88,6 +89,7 @@ npm run perf:samples # 同上，出一组重复采样
 | `verify-baseline.js` | 生成跨版本目视验收报告（缺失的基线目录会跳过并在报告里点名） |
 | `pack.js` | 打商店 zip；清单缺文件、`popup.html` 引用的资源不在包内都直接失败 |
 | `perf.js` | 在 Chrome 里测单帧 CPU 耗时（`--samples` 出一组采样） |
+| `perf-frames.js` | 每帧 GPU 耗时采集：4K×画质配置矩阵，submit→done 墙钟，产出定标数据 |
 
 `tools/local-video/` 是本地调试用的静态服务器与测试页（Windows 下双击 `start.cmd`）。
 

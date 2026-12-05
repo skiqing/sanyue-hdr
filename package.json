@@ -15,7 +15,8 @@
     "perf": "node tools/perf.js",
     "perf:samples": "node tools/perf.js --samples",
     "check:node": "npm run lint && npm test && node tools/verify-baseline.js",
-    "check": "npm run check:node && node tools/check-wgsl.js && node tools/check-shader-parity.js && node tools/check-dual-output.js && node tools/probe-knobs.js && node tools/baseline.js --check"
+    "check": "npm run check:node && node tools/check-wgsl.js && node tools/check-shader-parity.js && node tools/check-dual-output.js && node tools/probe-knobs.js && node tools/baseline.js --check",
+    "perf:frames": "node tools/perf-frames.js"
   },
   "devDependencies": {
     "eslint": "^9.0.0",
