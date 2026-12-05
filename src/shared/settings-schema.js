@@ -1094,6 +1094,9 @@
     // 自动调参所有权账本（§4）：applied/previous/userTouched 由 computeAutoTune
     // 维护，SW 写盘时更新；popup 只读不写（storage.onChanged 感知外部改动）。
     autoTune: emptyAutoTune(),
+    // ★ 阶段 2：弱机自适应降档。renderMs 连续超预算时逐级退让（renderScale →
+    //   双层 → deband → CAS），不写存储、诊断可见、可关。
+    performance: { autoDegrade: true },
   };
 
   function deepClone(obj) {

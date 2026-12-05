@@ -1229,6 +1229,7 @@ function makeVideoRendererStub(R, overrides) {
     _cropTopPx: 0,
     _cropDetected: true,
     _cropSrcKey: 'https://a/1.mp4',
+    _greenDetectTimer: null,   // P1-1：延迟检测句柄，桩里预置 null
     _autoSnapshot: false,
     useExternalTexture: true,
     nijiLucidCanvas: null,
@@ -1277,7 +1278,7 @@ test('P1-1 行为：换集后重新检测，上一集的裁切与快照路径不
   assert.equal(calls.length, before, '同源帧不得反复重配画布');
 });
 
-test('P1-1 行为：新片源自带绿边时重新裁切并切到快照路径', () => {
+test('P1-1 行为：新片源自带绿边时重新裁切并切到快照路径', async () => {
   const R = loadRenderRuntime();
   const fake = makeVideoRendererStub(R, {
     _detectTopGreenBand: () => 8,
@@ -1285,6 +1286,10 @@ test('P1-1 行为：新片源自带绿边时重新裁切并切到快照路径', 
   });
   fake.video.currentSrc = 'https://a/3.mp4';
   fake._syncSourceState();
+  // P1-1：检测已挪到 idle，同步断言只能验证「未立即裁切」——
+  // 排空延迟回调后再验证裁切结果。
+  assert.equal(fake._cropTopPx, 0, 'idle 前不应已裁切（检测尚未执行）');
+  await new Promise(r => setTimeout(r, 0));  // 排空 setTimeout 兜底回调
   assert.equal(fake._cropTopPx, 8);
   assert.equal(fake._autoSnapshot, true);
   assert.equal(fake.useExternalTexture, false, '裁切只能在快照路径里做');
@@ -6916,4 +6921,37 @@ test('L-5b：diagChainNoVideo 键在双语文案中成对存在', () => {
   assert.ok(zh.diagChainNoVideo && zh.diagChainNoVideo.message, 'zh 缺 diagChainNoVideo');
   assert.ok(en.diagChainNoVideo && en.diagChainNoVideo.message, 'en 缺 diagChainNoVideo');
   assert.notEqual(zh.diagChainNoVideo.message, en.diagChainNoVideo.message, 'en/zh 不应是同一份文案');
+});
+
+// ============ 阶段 2：弱机自适应降档 ============
+test('行为：自动降档链路存在——_checkAutoDegrade 在窗口 tick 调用 + _applyDegradeLevel 分级退让', () => {
+  const renderersSrc = read('src/content/renderers.js');
+  // 1s 窗口 tick 末尾调用 _checkAutoDegrade
+  assert.match(renderersSrc, /this\._checkAutoDegrade\(t\);/, '窗口 tick 必须调用 _checkAutoDegrade');
+  // _checkAutoDegrade / _applyDegradeLevel / _resetAutoDegrade 存在
+  assert.match(renderersSrc, /_checkAutoDegrade\(t\) \{/, '_checkAutoDegrade 必须存在');
+  assert.match(renderersSrc, /_applyDegradeLevel\(level\) \{/, '_applyDegradeLevel 必须存在');
+  assert.match(renderersSrc, /_resetAutoDegrade\(\) \{/, '_resetAutoDegrade 必须存在');
+  // 退让阶梯：renderScale 0.85→0.75→双层→deband→CAS
+  assert.match(renderersSrc, /level >= 1.*renderScale.*0\.85/, 'level 1: renderScale 0.85');
+  assert.match(renderersSrc, /level >= 2.*renderScale.*0\.75/, 'level 2: renderScale 0.75');
+  assert.match(renderersSrc, /level >= 3.*dualLayer.*false/, 'level 3: 关双层');
+  assert.match(renderersSrc, /level >= 4.*deband.*false/, 'level 4: 关 deband');
+  assert.match(renderersSrc, /level >= 5.*sharpen.*false/, 'level 5: 关 CAS');
+  // 迟滞：3 窗退、10 窗升、2s 冷却、5s 预热
+  assert.match(renderersSrc, /autoDegradeOverBudget >= 3/, '3 窗超预算退让');
+  assert.match(renderersSrc, /autoDegradeUnderBudget >= 10/, '10 窗低于预算回升');
+  assert.match(renderersSrc, /2000/, '2s 冷却');
+  assert.match(renderersSrc, /5000/, '5s 预热');
+  // 不写存储：浅拷贝 settings 而非修改共享对象
+  assert.match(renderersSrc, /_autoDegradeOriginalSettings/, '备份原 settings');
+  assert.match(renderersSrc, /this\.settings = \{/, '浅拷贝 settings');
+  // 设置项存在
+  const schema = read('src/shared/settings-schema.js');
+  assert.match(schema, /performance.*autoDegrade/, 'DEFAULT_SETTINGS 缺 performance.autoDegrade');
+  // 诊断字段
+  assert.match(renderersSrc, /autoDegrade.*this\._autoDegradeLevel/, '诊断缺 autoDegrade');
+  // 换源/设置更新重置
+  assert.match(renderersSrc, /_onSourceChanged\(\)[\s\S]{0,1000}?_resetAutoDegrade/, '换源未重置降档');
+  assert.match(renderersSrc, /updateSettings\(settings\)[\s\S]{0,1000}?_resetAutoDegrade/, '设置更新未重置降档');
 });

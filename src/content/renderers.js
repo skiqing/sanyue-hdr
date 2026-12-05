@@ -131,6 +131,10 @@ class VideoRenderer {
     this._cropDetected = false;
     this._cropSrcKey = null;
     this._manualCrop = 0;
+    this._greenDetectTimer = null;   // P1-1：延迟绿边检测的句柄（idle/setTimeout）
+    this._resizePending = false;     // P2-2：resize 回调 rAF 合并标志
+    this._srcKeyRaw = undefined;     // P2-1：srcKey 缓存——原始串（未截断），换源时重算
+    this._srcKeyCache = undefined;   // P2-1：截断后的 srcKey，避免每帧 .slice(0,96) 分配
     this._detectCanvas = null;
     this._detectCtx = null;
     this._uvParams = null;
@@ -213,6 +217,15 @@ class VideoRenderer {
     this._renderMsSum = 0;
     this._renderMsCount = 0;
     this._renderMsMax = 0;
+    // ★ 阶段 2：弱机自适应降档。_renderMs 窗口均值已有consumer：
+    //   连续 3 窗超预算 60% → 退让（renderScale→双层→deband→CAS），
+    //   连续 10 窗低于 35% → 回升。不写存储，仅会话内生效。
+    this._autoDegradeLevel = 0;     // 0=无降档，1=renderScale 0.85，2=0.75，3=关双层，4=关deband，5=关CAS
+    this._autoDegradeOverBudget = 0;  // 连续超预算窗口计数
+    this._autoDegradeUnderBudget = 0; // 连续低于预算窗口计数
+    this._autoDegradeLastActionAt = 0; // 上次退/升动作时间戳（2s 冷却）
+    this._autoDegradeStartAt = 0;    // 起播时间戳（5s 预热）
+    this._autoDegradeOriginalSettings = null; // 降档前的 settings 浅拷贝（恢复用）
     // ★ 1.2.57：浏览器侧丢帧。rVFC 只对「上屏了的帧」回调，被丢的帧不进回调，
     //   所以缺的那部分只能靠 getVideoPlaybackQuality() 的累计值求差。
     this._pqPrev = null;            // 上一次采样的 { total, dropped }
@@ -327,10 +340,27 @@ class VideoRenderer {
     }
     this._updateCanvasSize();
 
-    this.resizeObserver = new ResizeObserver(() => this._updateCanvasSize());
+    // P2-2：拖窗口时 ResizeObserver 可能连发几十次，rAF 合并到一帧只画一次
+    const raf = typeof requestAnimationFrame === 'function'
+      ? requestAnimationFrame : (fn) => setTimeout(fn, 0);
+    this.resizeObserver = new ResizeObserver(() => {
+      if (this._resizePending) return;
+      this._resizePending = true;
+      raf(() => {
+        this._resizePending = false;
+        if (!this.destroyed) this._updateCanvasSize();
+      });
+    });
     this.resizeObserver.observe(video);
 
-    this._videoResizeHandler = () => this._updateCanvasSize();
+    this._videoResizeHandler = () => {
+      if (this._resizePending) return;
+      this._resizePending = true;
+      raf(() => {
+        this._resizePending = false;
+        if (!this.destroyed) this._updateCanvasSize();
+      });
+    };
     video.addEventListener('loadedmetadata', this._videoResizeHandler);
     video.addEventListener('resize', this._videoResizeHandler);
     // ★ 1.2.51：画布上限依赖 DPR，窗口拖到另一块屏（100% ↔ 150%）时要重算
@@ -830,6 +860,8 @@ class VideoRenderer {
     this.settings = settings;
     this.probe = probeSource(this.video);
     this.sourceIsHDR = this.probe.isHDR;
+    // 阶段 2：设置更新重置降档（用户改设置 = 新的手动基线）
+    this._resetAutoDegrade();
     const mode = settings.hdrSourceMode || 'auto';
     if (mode !== 'auto') this._calibrationFallback = false;
     const prevHdrMode = this.hdrMode;
@@ -1536,6 +1568,10 @@ class VideoRenderer {
       destroyed: !!this.destroyed,
       tainted: !!this.tainted,
       drm: !!this.drmProtected,
+      // ★ 阶段 2：自动降档状态诊断
+      autoDegrade: this._autoDegradeLevel > 0
+        ? { level: this._autoDegradeLevel, renderScale: this.settings?.renderScale, dualLayer: this.settings?.dualLayer?.enabled, deband: this.settings?.deband?.enabled, sharpen: this.settings?.sharpen?.enabled }
+        : null,
     };
   }
 
@@ -1775,6 +1811,8 @@ class VideoRenderer {
       this._fpsWindowCount = 0;
       this._winDrawn0 = this._framesDrawn || 0;
       this._winPresented0 = this._rvfcPresented;
+      // ★ 阶段 2：窗口均值算完后判定降档（5s 预热 + 预算 60%/35% 迟滞）
+      this._checkAutoDegrade(t);
     }
 
     // ★ 1.2.54/1.2.55：落后速率（帧/秒）。口径是「回调数 − 实画数」：
@@ -1822,6 +1860,116 @@ class VideoRenderer {
     if (ms > this._renderMsMax) this._renderMsMax = ms;
   }
 
+  // ★ 阶段 2：弱机自适应降档判定。每个 1s 窗口算完后调用一次。
+  //   预算 = 帧间隔（1000/cbFps）。超预算 60% 连续 3 窗 → 退让一级；
+  //   低于 35% 连续 10 窗 → 回升一级。2s 冷却防抖，5s 预热跳过起播。
+  _checkAutoDegrade(t) {
+    // 开关：关掉即纯用户手动
+    if (this.settings?.performance?.autoDegrade === false) return;
+    // 首次调用记录起播时间
+    if (!this._autoDegradeStartAt) this._autoDegradeStartAt = t;
+    // 5s 预热：起播初期的管线编译/缓存预热不判死刑
+    if (t - this._autoDegradeStartAt < 5000) return;
+    // 预算：帧间隔（ms）。cbFps=0（还没收到回调）不判
+    const budget = this._cbFps > 0 ? 1000 / this._cbFps : 0;
+    if (budget <= 0 || this._renderMs <= 0) return;
+    const now = Date.now();
+    // 冷却：上次动作 2s 内不再动
+    if (now - this._autoDegradeLastActionAt < 2000) return;
+
+    if (this._renderMs > budget * 0.6) {
+      this._autoDegradeOverBudget++;
+      this._autoDegradeUnderBudget = 0;
+      if (this._autoDegradeOverBudget >= 3 && this._autoDegradeLevel < 5) {
+        this._autoDegradeLastActionAt = now;
+        this._autoDegradeOverBudget = 0;
+        this._applyDegradeLevel(this._autoDegradeLevel + 1);
+      }
+    } else if (this._renderMs < budget * 0.35) {
+      this._autoDegradeUnderBudget++;
+      this._autoDegradeOverBudget = 0;
+      if (this._autoDegradeUnderBudget >= 10 && this._autoDegradeLevel > 0) {
+        this._autoDegradeLastActionAt = now;
+        this._autoDegradeUnderBudget = 0;
+        this._applyDegradeLevel(this._autoDegradeLevel - 1);
+      }
+    } else {
+      // 中间区间：两个计数都清零（避免边界抖动累积）
+      this._autoDegradeOverBudget = 0;
+      this._autoDegradeUnderBudget = 0;
+    }
+  }
+
+  // ★ 阶段 2：应用/撤销降档。level 0 = 无降档（恢复用户原值）。
+  //   首次降档时浅拷贝 settings（避免修改共享对象），降档字段改在拷贝上。
+  //   改完触发 _updateCanvasSize + _updateUniformBuffer 让改动生效。
+  _applyDegradeLevel(level) {
+    // 首次降档：备份原 settings 并换成浅拷贝
+    if (level > 0 && !this._autoDegradeOriginalSettings) {
+      const s = this.settings;
+      this._autoDegradeOriginalSettings = {
+        renderScale: s.renderScale,
+        dualLayer: { ...s.dualLayer },
+        deband: { ...s.deband },
+        sharpen: { ...s.sharpen },
+      };
+      // 浅拷贝 settings（嵌套对象也拷贝，避免修改共享引用）
+      this.settings = {
+        ...s,
+        dualLayer: { ...s.dualLayer },
+        deband: { ...s.deband },
+        sharpen: { ...s.sharpen },
+      };
+    }
+    // 恢复到 level 0：还原原 settings
+    if (level === 0 && this._autoDegradeOriginalSettings) {
+      const orig = this._autoDegradeOriginalSettings;
+      const s = this.settings;
+      this.settings = {
+        ...s,
+        renderScale: orig.renderScale,
+        dualLayer: { ...orig.dualLayer },
+        deband: { ...orig.deband },
+        sharpen: { ...orig.sharpen },
+      };
+      this._autoDegradeOriginalSettings = null;
+      this._autoDegradeLevel = 0;
+      console.info('[HDR Vision] 自动降档恢复：renderScale=' + orig.renderScale
+        + ' 双层=' + orig.dualLayer.enabled + ' deband=' + orig.deband.enabled
+        + ' CAS=' + orig.sharpen.enabled);
+      this._updateCanvasSize();
+      this._updateUniformBuffer(true);
+      return;
+    }
+    // 应用降档字段
+    const s = this.settings;
+    if (level >= 1) s.renderScale = Math.min(s.renderScale, 0.85);
+    if (level >= 2) s.renderScale = Math.min(s.renderScale, 0.75);
+    if (level >= 3) s.dualLayer.enabled = false;
+    if (level >= 4) s.deband.enabled = false;
+    if (level >= 5) s.sharpen.enabled = false;
+    this._autoDegradeLevel = level;
+    console.info('[HDR Vision] 自动降档 → level ' + level
+      + '：renderScale=' + s.renderScale
+      + ' 双层=' + s.dualLayer.enabled
+      + ' deband=' + s.deband.enabled
+      + ' CAS=' + s.sharpen.enabled);
+    // 画布尺寸可能变（renderScale 变了）→ 重算 + uniform 刷新
+    this._updateCanvasSize();
+    this._updateUniformBuffer(true);
+  }
+
+  // ★ 阶段 2：重置降档（换源 / 设置更新时调用）。恢复原值 + 清零计数。
+  _resetAutoDegrade() {
+    if (this._autoDegradeLevel > 0) {
+      this._applyDegradeLevel(0);
+    }
+    this._autoDegradeOverBudget = 0;
+    this._autoDegradeUnderBudget = 0;
+    this._autoDegradeLastActionAt = 0;
+    this._autoDegradeStartAt = 0;
+  }
+
   // ★ 1.2.57：浏览器自己丢了多少帧 —— 这个数只有浏览器知道。
   //   rVFC 只在帧真正上屏时才回调，被丢掉的帧根本不会回调，所以从回调侧
   //   永远看不见它们：2× 播放 30fps 源应到 60/s，实测 45/s，缺的 15 帧
@@ -1862,7 +2010,10 @@ class VideoRenderer {
       return;
     }
     this._autoTuneStableMs += dt;
-    const srcKey = videoSrcKey(video);
+    // P2-1：srcKey 内联缓存——currentSrc 身份未变就复用，避免每帧 .slice(0,96) 分配
+    const _raw = video.currentSrc || video.src || '';
+    if (this._srcKeyRaw !== _raw) { this._srcKeyRaw = _raw; this._srcKeyCache = _raw.slice(0, 96); }
+    const srcKey = this._srcKeyCache;
     if (this._autoTuneSentSrcKey === srcKey) return;
     if (this._autoTuneStableMs < AUTO_TUNE_STABLE_MS) return;
     this._autoTuneSentSrcKey = srcKey;
@@ -1892,7 +2043,10 @@ class VideoRenderer {
       return;
     }
     this._noiseStableMs += dt;
-    const srcKey = videoSrcKey(video);
+    // P2-1：同 _syncAutoTuneEvidence 的内联缓存
+    const _raw = video.currentSrc || video.src || '';
+    if (this._srcKeyRaw !== _raw) { this._srcKeyRaw = _raw; this._srcKeyCache = _raw.slice(0, 96); }
+    const srcKey = this._srcKeyCache;
     if (this._noiseSrcKey !== srcKey) {
       // 换源：稳定计时与节流一起重置 —— 新 srcKey 要重新等 10s，
       // 旧源的稳定秒数不能带过来（v1 证据路径没有这一步，探针要周期性采，语义不同）
@@ -2106,6 +2260,15 @@ class VideoRenderer {
   _onSourceChanged() {
     this._cropDetected = false;
     this._cropSrcKey = null;
+    // P2-1：srcKey 缓存随换源重置
+    this._srcKeyRaw = undefined;
+    this._srcKeyCache = undefined;
+    // P1-1：取消上一源尚未触发的延迟绿边检测
+    if (this._greenDetectTimer) {
+      const cancel = typeof cancelIdleCallback === 'function' ? cancelIdleCallback : clearTimeout;
+      try { cancel(this._greenDetectTimer); } catch {}
+      this._greenDetectTimer = null;
+    }
     // P2-6：旧片源的失败与退避状态不适用于新片源
     this._resetFailureTracker();
     // presentedFrames 在新源从 0 重计；沿用旧基线会让对照值长期为 0。
@@ -2119,6 +2282,8 @@ class VideoRenderer {
     // 自动调参：旧源的稳定时长不适用于新源，重新计时
     this._autoTuneStableMs = 0;
     this._autoTuneSentSrcKey = null;
+    // 阶段 2：换源重置降档（新源从头判定）
+    this._resetAutoDegrade();
 
     // 新片源的补齐情况 / HDR 标记可能与上一集不同
     this.probe = probeSource(this.video);
@@ -2164,17 +2329,15 @@ class VideoRenderer {
     this.destroy();
   }
 
-  // ★ 每帧同步片源状态：换源重检（P1-1）+ 首次绿边检测。
-  //   返回 false 表示 renderer 已因新片源该跳过而销毁，调用方应立即结束本帧。
-  _syncSourceState() {
-    const srcKey = videoSrcKey(this.video);
-    if (this._cropSrcKey !== null && this._cropSrcKey !== srcKey) {
-      this._onSourceChanged();
-      if (this.destroyed || this.failed) return false;
-    }
-    if (!this._cropDetected && this.video.readyState >= 2) {
-      this._cropDetected = true;
-      this._cropSrcKey = srcKey;
+  // ★ P1-1：绿边检测挪到 idle —— 不阻塞首帧渲染。
+  //   HDR 源在 _syncSourceState 里已跳过（保 10bit external），这里再挡一次
+  //   防模式中途切换。检测结果命中时切快照路径，后续帧自动走裁切分支。
+  _scheduleGreenDetect() {
+    if (this._greenDetectTimer) return;  // 已排程，不重复
+    const run = () => {
+      this._greenDetectTimer = null;
+      if (this.destroyed || this.failed) return;
+      if (this.hdrMode) return;  // 模式中途切到 HDR，放弃裁切
       const rows = this._detectTopGreenBand();
       if (rows > 0 && !this._manualCrop) {
         this._cropTopPx = rows;
@@ -2187,6 +2350,34 @@ class VideoRenderer {
           this._updateCanvasSize();
         }
       }
+    };
+    // requestIdleCallback 优先（浏览器空闲时执行），setTimeout 兜底（Node 测试环境）
+    if (typeof requestIdleCallback === 'function') {
+      this._greenDetectTimer = requestIdleCallback(run, { timeout: 2000 });
+    } else {
+      this._greenDetectTimer = setTimeout(run, 0);
+    }
+  }
+
+  // ★ 每帧同步片源状态：换源重检（P1-1）+ 首次绿边检测。
+  //   返回 false 表示 renderer 已因新片源该跳过而销毁，调用方应立即结束本帧。
+  _syncSourceState() {
+    // P2-1：同 _syncAutoTuneEvidence 的内联缓存
+    const _raw = this.video.currentSrc || this.video.src || '';
+    if (this._srcKeyRaw !== _raw) { this._srcKeyRaw = _raw; this._srcKeyCache = _raw.slice(0, 96); }
+    const srcKey = this._srcKeyCache;
+    if (this._cropSrcKey !== null && this._cropSrcKey !== srcKey) {
+      this._onSourceChanged();
+      if (this.destroyed || this.failed) return false;
+    }
+    if (!this._cropDetected && this.video.readyState >= 2) {
+      this._cropDetected = true;
+      this._cropSrcKey = srcKey;
+      // HDR 源不裁切（保 10bit external 路径），跳过同步读回 ——
+      // _resolveCaptureMode 已把 cropTopPx 归零，这里再省一次 getImageData。
+      if (this.hdrMode) return true;
+      // SDR：检测挪到 idle，不阻塞首帧渲染
+      this._scheduleGreenDetect();
     }
     return true;
   }
@@ -2402,10 +2593,18 @@ class VideoRenderer {
     this.stopRendering();
     // 噪声读数留档随销毁清空 —— 诊断只读活动渲染器，悬空读数不该被带出来
     this._lastNoiseReadout = null;
+    // 阶段 2：降档状态随销毁清空
+    this._autoDegradeLevel = 0;
+    this._autoDegradeOverBudget = 0;
+    this._autoDegradeUnderBudget = 0;
+    this._autoDegradeLastActionAt = 0;
+    this._autoDegradeStartAt = 0;
+    this._autoDegradeOriginalSettings = null;
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
     }
+    this._resizePending = false;   // P2-2：rAF 合并标志随销毁清空
     this._unwatchDevicePixelRatio();
     if (this._repaintHandle) {
       const cancel = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout;
@@ -2416,6 +2615,12 @@ class VideoRenderer {
     if (this._padProbeTimer) {
       clearTimeout(this._padProbeTimer);
       this._padProbeTimer = null;
+    }
+    // P1-1：延迟绿边检测同理 —— 销毁后不再碰 video/canvas
+    if (this._greenDetectTimer) {
+      const cancel = typeof cancelIdleCallback === 'function' ? cancelIdleCallback : clearTimeout;
+      try { cancel(this._greenDetectTimer); } catch {}
+      this._greenDetectTimer = null;
     }
     if (this.video && this._videoResizeHandler) {
       this.video.removeEventListener('loadedmetadata', this._videoResizeHandler);

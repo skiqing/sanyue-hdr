@@ -29,7 +29,12 @@ const MESSAGE_TYPES = {
 const STORAGE_KEY = 'hdr_vision_global';
 
 // 迁移逻辑统一在 settings-schema.js；这里只负责读写 storage 与广播。
+// P2-3：内存缓存 —— getSettings() 每次都 chrome.storage.local.get 是纯浪费
+//   （5s 噪声探针每条消息都读一遍）。缓存以 saveSettings / onChanged 为失效点。
+let _settingsCache = null;
+
 async function getSettings() {
+  if (_settingsCache) return _settingsCache;
   const result = await chrome.storage.local.get(STORAGE_KEY);
   const stored = result[STORAGE_KEY];
 
@@ -39,15 +44,18 @@ async function getSettings() {
     if (typeof stored.enabled === 'boolean') migrated.enabled = stored.enabled;
     await chrome.storage.local.set({ [STORAGE_KEY]: migrated });
     // P2-10：所有出口都过一次 normalize，保证 deband/sharpen 等不变量成立
-    return normalizeSettings(deepMerge(DEFAULT_SETTINGS, migrated));
+    _settingsCache = normalizeSettings(deepMerge(DEFAULT_SETTINGS, migrated));
+    return _settingsCache;
   }
 
-  if (stored) return normalizeSettings(deepMerge(DEFAULT_SETTINGS, stored));
-  return normalizeSettings(DEFAULT_SETTINGS);
+  if (stored) _settingsCache = normalizeSettings(deepMerge(DEFAULT_SETTINGS, stored));
+  else _settingsCache = normalizeSettings(DEFAULT_SETTINGS);
+  return _settingsCache;
 }
 
 async function saveSettings(settings) {
   await chrome.storage.local.set({ [STORAGE_KEY]: settings });
+  _settingsCache = null;   // P2-3：写盘后缓存失效，下次读回 storage
 }
 
 // P2-8：MV3 的 onMessage 对每个消息独立调用 handleMessage，两个 SET_SETTINGS
@@ -251,6 +259,7 @@ async function notifyContentScripts(settings) {
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local' || !changes[STORAGE_KEY]) return;
+  _settingsCache = null;   // P2-3：外部改 storage → 缓存失效，下次读回 storage
   if (Date.now() - _lastBadgeSettingsAt < 1000) return;
   updateBadgeForActiveTab();
 });
