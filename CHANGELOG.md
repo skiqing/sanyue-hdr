@@ -8,6 +8,24 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [1.5.1] — 2026-12-05
+
+1.5.0 的后续三项工程优化。渲染主路径未动 —— 48 张基线 0 差异。
+
+### 工程
+
+- **尺寸 helper 命名统一**：`_nijiSourceWH()` → `_sourceSize()`，返回
+  `{width, height}` 与 `_getTargetSize` 同口径，三个消费者不再做 w↔width
+  解构映射。
+- **探针管线改异步编译**：校准/噪声两个探针 getter 抽出去重构建器
+  `_buildProbePipeline`（`createPipelineCheckedAsync` + Promise 缓存 +
+  一次重试额度，与主管线同纪律）—— setup 预建与 T+10s 首探都不再在
+  渲染主线程同步编译。
+- **p90 上界面**：诊断行带 p90 读数时显示「源噪声 x（p90 y）→ 去噪 z」，
+  新增 locale 键 `denoiseAutoAppliedP90`（中英各一），无读数回退旧模板。
+
+---
+
 ## [1.5.0] — 2026-12-05
 
 画质能力两连发：**B1 前置去噪**（deband 之前的 8 环彩色双边 + 幅度门控）
