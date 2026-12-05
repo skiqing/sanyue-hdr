@@ -696,15 +696,20 @@ return r;
 //   彩色双边（按 RGB 距离加权）治色噪点；幅度门控按环方差 —— 纹理/边缘不碰。
 fn applyPreDenoise(uv: vec2<f32>, centerColor: vec3<f32>) -> vec3<f32> {
   let ring = sampleRingWithStats(uv, ${wgslNum(DETAIL.denoiseRadiusPx)});
-  var wSum = 0.0;
-  var acc = vec3<f32>(0.0);
+  // ★ 中心做「兜底锚点」：8 个环权重都趋近 0 时（中心是孤立离群点 —— 1px 细线、
+  //   HUD 文字边缘，环内部彼此一致所以 ring.variance≈0、门控全额放行），
+  //   acc/wSum 会退化成 0/0 → smoothed=0，mix 把该像素按 strength 拉黑，
+  //   表现就是细线上出现暗边。给 center 一个 1e-6 的权重：权重全灭时结果自然
+  //   回到 center（零变化），权重正常时 1e-6 完全淹没在 8 个 ~0.6 的权重里。
+  var wSum = 1e-6;
+  var acc = centerColor * 1e-6;
   for (var i = 0; i < 8; i = i + 1) {
     let d = ring.samples[i] - centerColor;
     let w = exp(-dot(d, d) / (2.0 * ${wgslNum(DETAIL.denoiseSigma)} * ${wgslNum(DETAIL.denoiseSigma)}));
     acc += w * ring.samples[i];
     wSum += w;
   }
-  let smoothed = acc / max(wSum, 1e-6);
+  let smoothed = acc / wSum;
   let guard = 1.0 - smoothstep(${wgslNum(DETAIL.denoiseGuardLo)}, ${wgslNum(DETAIL.denoiseGuardHi)}, ring.variance);
   return mix(centerColor, smoothed, uniforms.denoiseStrength * guard);
 }
@@ -1433,6 +1438,8 @@ ${videoFragment}`;
 //   探针每 5s 跑一次（节流在 renderers._syncNoiseProbe），readback 8KB。
 //   不用 2D canvas：跨源 getImageData 污染画布，YouTube 恰是 v1 码率盲区。
 //   uniform 只需源 texel 尺寸（噪声是像素尺度现象，采样间距按源 texel 才测得到）。
+//   uv 分母 32 = tile 边长，必须与 utils.js 的 NOISE_PROBE_TILE 一致（WGSL 不能
+//   插值 JS 常量，由 noise-probe.test.js 的字面量守门）。
 //   两条路径各一份模块 —— texture_external 只能绑 texture_external 声明的变量。
 const noiseProbeFragmentBody = (tex, samp) => `
 @fragment

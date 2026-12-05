@@ -87,8 +87,8 @@ test('行为：诊断行 —— denoise.strength 带噪声读数时用人话格�
 });
 
 // ---------- renderers：读数留档 ----------
-test('行为：探针成功读数留档 _lastNoiseReadout（含 score/srcKey/at）', () => {
-  const at = renderers.indexOf('this._lastNoiseReadout = { score, srcKey, at: Date.now() };');
+test('行为：探针成功读数留档 _lastNoiseReadout（含 score/p90/srcKey/at）', () => {
+  const at = renderers.indexOf('this._lastNoiseReadout = { score, p90: p90Score, srcKey, at: Date.now() };');
   assert.ok(at >= 0, '读数留档赋值必须存在');
   // 留档在发送 NOISE_SCORE 之后 —— 发送失败也留档（面板排查面更大）
   const sendAt = renderers.lastIndexOf('MESSAGE_TYPES.NOISE_SCORE', at);
@@ -100,12 +100,18 @@ test('行为：探针成功读数留档 _lastNoiseReadout（含 score/srcKey/at�
 });
 
 // ---------- controller：diag.noise 字段 ----------
-test('行为：controller diag.autoTune 带 noise 读数（只读展示）', () => {
+test('行为：controller diag.autoTune 带 noise 读数（只读展示，整体转发）', () => {
   const at = controller.indexOf('noise: (active && active._lastNoiseReadout)');
   assert.ok(at >= 0, 'diag.autoTune.noise 字段必须存在');
-  const src = controller.slice(at, at + 300);
-  assert.match(src, /score: active\._lastNoiseReadout\.score/);
-  assert.match(src, /srcKey: active\._lastNoiseReadout\.srcKey/);
+  const src = controller.slice(at, at + 400);
+  // 整体转发而不是按字段白名单挑：白名单就是字段「静默死亡」的入口 ——
+  // p90 曾经在渲染器侧算好、随消息上报，最后在这条边界上被丢掉。
+  assert.match(src, /\{ \.\.\.active\._lastNoiseReadout \}/,
+    'noise 必须整体转发留档对象，不挑字段');
+  // 整体转发的前提：渲染器确实写全了这些字段（缺 p90 就等于没转发）
+  assert.match(renderers,
+    /this\._lastNoiseReadout = \{ score, p90: p90Score, srcKey, at: Date\.now\(\) \}/,
+    'score / p90 / srcKey / at 都要写进留档');
   // 只读展示：不进账本（不写 applied/previous）
   assert.doesNotMatch(src, /applied\[|previous\[|persist|storage/,
     'noise 字段是只读展示，不参与账本');

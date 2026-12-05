@@ -135,18 +135,37 @@ function makeFakeRenderer(overrides) {
   return Object.assign(base, overrides || {});
 }
 
-function runNoiseSync(renderer, now, dt) {
+function runNoiseSync(renderer, now, dt, extra) {
   const sandbox = {
     console,
     AUTO_TUNE_STABLE_MS: 10_000,
     NOISE_PROBE_INTERVAL_MS: 5_000,
     _self: renderer,
   };
+  Object.assign(sandbox, extra || {});
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
+  // _syncNoiseProbe 内部调用的 utils 纯函数（isVideoPlaying / videoSrcKey）：
+  // 从 utils.js 源码按定义文本抽出后插值进沙箱 —— 与被测方法同源的口径，
+  // 而不是在测试里手写一份副本（副本漂移 = 测的就不是线上逻辑了）。
+  const utilsFns = {};
+  for (const fnName of ['isVideoPlaying', 'videoSrcKey']) {
+    const anchor = `function ${fnName}(`;
+    const at = utilsSrc.indexOf(anchor);
+    assert.ok(at >= 0, `utils.js 缺 ${fnName} 定义`);
+    let depth = 0;
+    let end = -1;
+    for (let i = utilsSrc.indexOf('{', at); i < utilsSrc.length; i++) {
+      if (utilsSrc[i] === '{') depth++;
+      else if (utilsSrc[i] === '}' && --depth === 0) { end = i + 1; break; }
+    }
+    utilsFns[fnName] = utilsSrc.slice(at, end);
+  }
   // 函数文本直接插值进 vm 代码（eval 字符串赋值只会得到字符串本身）
   vm.runInContext(`
     const self = _self;
+    ${utilsFns.isVideoPlaying}
+    ${utilsFns.videoSrcKey}
     const _syncNoiseProbe = ${noiseSyncFn};
     _syncNoiseProbe.call(self, ${now}, ${dt});
   `, sandbox);
@@ -226,6 +245,22 @@ test('行为：换源重置稳定计时与节流 —— 新 srcKey 重新等 10s
 });
 
 // ============ renderers：探针执行链路（锚点） ============
+test('行为：后台标签页不探针（唯一周期性 mapAsync 的任务），回前台立即补探', () => {
+  // 稳定窗口已满 + 源键已建立（否则首拍会按「换源」清零，测不到节流分支）
+  const r = makeFakeRenderer({
+    _noiseStableMs: 10_000,
+    _noiseSrcKey: 'https://example.com/a.mp4',
+  });
+  runNoiseSync(r, 20_000, 1000, { document: { visibilityState: 'visible' } });
+  assert.equal(r._probeCount, 1, '前置条件：可见 + 稳定满 → 首探');
+  // 到期且已过节流，但页面隐藏 → 不读回 GPU，且不推进节流时间
+  runNoiseSync(r, 26_000, 1000, { document: { visibilityState: 'hidden' } });
+  assert.equal(r._probeCount, 1, '隐藏页到期也不探');
+  assert.equal(r._noiseLastAt, 20_000, '节流时间不推进（后台时间不算「上次探测」）');
+  runNoiseSync(r, 26_000, 1000, { document: { visibilityState: 'visible' } });
+  assert.equal(r._probeCount, 2, '回到前台立即补探');
+});
+
 test('行为：_syncNoiseProbe 挂在 1s 窗口回调上（与 v1 证据同点位）', () => {
   assert.match(renderersSrc, /_syncPlaybackQuality\(dt\);[\s\S]{0,30}?_syncAutoTuneEvidence\(t, dt\);[\s\S]{0,30}?_syncNoiseProbe\(t, dt\);/,
     '探针节流必须跑在 1s 窗口里（dt 累积口径与 v1 一致）');
@@ -265,6 +300,51 @@ test('行为：管线缺失 = 结构性失败置停用；瞬时失败只 warn �
   assert.doesNotMatch(probe, /throw /, '探针失败不得向上抛（不影响渲染）');
 });
 
+test('行为：绑定组覆盖主 layout 全部 5 个条目（少给是立即校验失败，不是可省略）', () => {
+  const probe = extractMethod(renderersSrc, '_probeNoiseScoreLocked', 'async ');
+  assert.match(probe, /\{ binding: 3, resource: shared\.toneLut\.view \}/,
+    'external 路径补 LUT 纹理槽位');
+  assert.match(probe, /\{ binding: 4, resource: shared\.toneLut\.sampler \}/,
+    'external 路径补 LUT sampler 槽位');
+  const copyBlock = probe.slice(probe.indexOf('getCopyLayout()'));
+  assert.match(copyBlock, /binding: 3, resource: shared\.toneLut\.view/, 'copy 路径同样补齐');
+  assert.match(copyBlock, /binding: 4, resource: shared\.toneLut\.sampler/, 'copy 路径同样补齐');
+});
+
+test('行为：探针资源随渲染器销毁（_noiseUniform 与 _probeUniform 同口径）', () => {
+  assert.match(renderersSrc, /this\._noiseUniform\?\.destroy\(\)/,
+    'destroy 必须释放 uniform（否则每换一次播放器泄漏一个 GPUBuffer）');
+  const destroyAt = renderersSrc.indexOf('destroy() {');
+  assert.ok(destroyAt > 0, 'destroy 必须存在');
+  assert.ok(renderersSrc.indexOf('this._noiseUniform?.destroy()') > destroyAt,
+    '释放写在 destroy 内');
+});
+
+test('行为：shared 的 sampler 只置空引用 —— GPUSampler 没有 destroy()', () => {
+  // 实测 Chrome/D3D11：GPUSampler.prototype.destroy === undefined，
+  // 调用只抛 TypeError。写成 sampler?.destroy() 会被空 catch 吞掉，
+  // 看着像释放、实际什么都没发生 —— 比不写更糟（注释还会骗人）。
+  assert.doesNotMatch(sharedSrc, /sampler\?\.destroy\(\)/,
+    'sampler 无 destroy()，只能置空引用（对照 tone-lut：texture.destroy + sampler 置 null）');
+  assert.match(sharedSrc, /this\.sampler = null;/, '两端 destroy 都要置空 sampler');
+  // 与既有约定对齐：LUT 的 sampler 一直是置 null 而非 destroy
+  assert.doesNotMatch(read('src/content/tone-lut.js'), /sampler\.destroy/,
+    'tone-lut 是这条约定的原始出处，别在那边也改成安慰剂');
+});
+
+test('行为：tile 边长三处一致（WGSL 字面量 / NOISE_PROBE_TILE / 回读步进）', () => {
+  const tile = Number((/const NOISE_PROBE_TILE = (\d+);/.exec(utilsSrc) || [])[1]);
+  assert.ok(tile > 0, 'NOISE_PROBE_TILE 必须存在');
+  const body = shadersSrc.slice(
+    shadersSrc.indexOf('const noiseProbeFragmentBody = '),
+    shadersSrc.indexOf('const noiseProbeShaderCode = '));
+  const wgslTile = Number((/vec2<f32>\((\d+)\.0, \1\.0\)/.exec(body) || [])[1]);
+  assert.equal(wgslTile, tile, 'uv 分母必须等于 tile 常量（不等则回读错行、读数全废）');
+  assert.match(renderersSrc, /const W = NOISE_PROBE_TILE;/, '回读尺寸引用常量');
+  assert.match(renderersSrc, /const H = NOISE_PROBE_TILE;/, '高度也得引用常量（只锁 W 会漏改 H）');
+  assert.match(sharedSrc, /size: T \* T \* 8,/, '回读缓冲按同一常量推导');
+});
+
 // ============ utils / core / service-worker ============
 test('行为：NOISE_PROBE_INTERVAL_MS 单一来源（utils.js 顶层常量，renderers 引用不写字面量）', () => {
   const at = utilsSrc.indexOf('const NOISE_PROBE_INTERVAL_MS =');
@@ -300,12 +380,12 @@ function extractSwCase(src, typeName) {
 
 test('行为：SW NOISE_SCORE 第三步接线 —— 读数进 computeAutoTune（迟滞 + 所有权）', () => {
   const body = extractSwCase(swSrc, 'NOISE_SCORE');
-  assert.match(body, /typeof score !== 'number' \|\| !isFinite\(score\)/,
-    'score 必须是有限数（NaN/Infinity 不当读数）');
+  assert.match(body, /typeof score !== 'number' \|\| !Number\.isFinite\(score\) \|\| score < 0 \|\| score > 255/,
+    'score 必须是 0~255 的有限数（NaN/Infinity/越界不当读数）');
   assert.match(body, /return \{ error: 'Noise score is required' \}/, '非法输入回错误');
   assert.match(body, /_settingsChain\.then/, '读 + 算 + 写整体入队（与用户保存互斥）');
-  assert.match(body, /computeAutoTune\(current, \{\}, \{ srcKey, score, p90 \}\)/,
-    '决策走唯一写映射（noise 第三参，evidence 传空 —— 噪声分支不依赖码率证据）');
+  assert.match(body, /computeAutoTune\(current, \{\}, \{ srcKey, score, p90: p90Safe \}\)/,
+    '决策走唯一写映射（noise 第三参，evidence 传空 —— 噪声分支不依赖码率证据；p90 非法先降级为 undefined）');
   assert.match(body, /persistSettings\(result\.next\)/, 'changed 才写盘');
   assert.match(body, /result\.changed && result\.next/, 'changed:false 不写盘');
 });

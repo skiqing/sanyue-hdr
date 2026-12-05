@@ -69,6 +69,10 @@ function getSettingsQueued() {
 // tabs.query + getSettings。外部改 storage 仍由 onChanged 正常处理。
 let _lastBadgeSettingsAt = 0;
 
+// D1 v2：噪声调参日志去重键。探针每 5s 一条，死区里结果完全一样 —— 同一状态
+// 只打一行，避免控制台刷屏（状态变了才再打）。
+let _lastNoiseLogKey = '';
+
 // 自动调参第二步（§4.2）：用户改动检测。popup 是唯一 UI 写入口（整包 SET_SETTINGS），
 // 这里与 storage 现值逐字段 diff，把自动调参可写字段的变化记入 userTouched
 // （免疫）；用户改回默认值则移除记录，重新获得所有权。账本以 storage 现值为准，
@@ -94,12 +98,19 @@ async function applyUserDiff(incoming) {
     }
   }
   // D1 v2：用户关掉 denoise 总开关 → strength 免疫（明确意图，D1 不得重新启用）。
-  // denoise.enabled 不在可写白名单里（自动调参从不写总开关），所以这里单独检测
-  // 开关跳变。免疫沿用 v1 口径：永久生效，直到用户把 strength 改回默认值。
+  // denoise.enabled 是布尔开关，不在数值白名单里（applyUserDiff 的 acc 口径是数值），
+  // 所以这里单独检测开关跳变。免疫沿用 v1 口径：永久生效，直到用户把 strength
+  // 改回默认值。
   const denoiseBefore = !!(current.denoise && current.denoise.enabled);
   const denoiseAfter = !!(incoming.denoise && incoming.denoise.enabled);
   if (denoiseBefore === true && denoiseAfter === false) {
     ledger.userTouched['denoise.strength'] = true;
+    touched = true;
+  }
+  if (denoiseBefore !== denoiseAfter) {
+    // 任一方向的跳变都是「用户对总开关表态」：D1 不再自动开，也不再自动关。
+    // 只在关的方向记不够 —— 用户手动开后遇到干净源，会被自动关掉。
+    ledger.userTouched['denoise.enabled'] = true;
     touched = true;
   }
   if (touched) incoming.autoTune = ledger;
@@ -172,15 +183,28 @@ async function handleMessage(message, sender) {
       // D1 v2 第三步：读数 → computeAutoTune（迟滞 + 所有权）→ 写盘 → 广播。
       // 读 + 算 + 写整体进队列，与用户保存互斥（同 AUTO_TUNE_EVIDENCE 口径）。
       const { srcKey, score, p90 } = data || {};
-      if (!srcKey || typeof score !== 'number' || !isFinite(score)) {
+      // 输入校验：探针每 5s 一条消息，脏读数（NaN / 越界 / 非字符串源）会污染
+      // 迟滞状态并触发无意义写盘。score 域是码值（0~255），超出即视为坏消息。
+      if (typeof srcKey !== 'string' || !srcKey) {
         return { error: 'Noise score is required' };
       }
+      if (typeof score !== 'number' || !Number.isFinite(score) || score < 0 || score > 255) {
+        return { error: 'Noise score is required' };
+      }
+      const p90Safe = (typeof p90 === 'number' && Number.isFinite(p90)) ? p90 : undefined;
       const job = _settingsChain.then(async () => {
         const current = await getSettings();
-        const result = computeAutoTune(current, {}, { srcKey, score, p90 });
-        console.info('[HDR Vision] 噪声调参: ' + (result.warnings.length
-          ? result.warnings.join('; ') : '读数在死区内/已是目标值')
-          + (result.skipped.length ? '（跳过: ' + result.skipped.join('; ') + '）' : ''));
+        const result = computeAutoTune(current, {}, { srcKey, score, p90: p90Safe });
+        // 只在「真的写了」或「有告警」时打日志：死区是常态，每 5s 打一行会把
+        // 控制台刷满，真正的问题（写盘失败 / 免疫）反而看不见。
+        const logKey = srcKey + '|' + (result.changed ? 'C' : 'N') + '|' + result.warnings.join(';');
+        if (result.changed || result.warnings.length) {
+          if (logKey !== _lastNoiseLogKey) {
+            _lastNoiseLogKey = logKey;
+            console.info('[HDR Vision] 噪声调参: ' + result.warnings.join('; ')
+              + '（读数 ' + score + (p90Safe !== undefined ? ' / p90 ' + p90Safe : '') + '）');
+          }
+        }
         if (result.ok && result.changed && result.next) {
           await persistSettings(result.next);
         }

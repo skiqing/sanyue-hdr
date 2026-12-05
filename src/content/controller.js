@@ -703,8 +703,12 @@ class HDRController {
           previous: at.previous || {},
           // D1 v2：最近一次噪声探针读数（只读展示「源噪声 x → 去噪 y」）。
           //   账本侧没有这个数 —— 决策只用 SW 收到的消息，这里只是留档展示。
+          //   整体转发而不是按字段白名单挑：白名单就是字段「静默死亡」的入口
+          //   （p90 一度算出来、传进消息、存在渲染器上，最后在这被丢掉）。
+          //   p90 之所以要留着：median 与它的差距是「整帧均匀噪声」与「局部污染
+          //   （字幕/台标压住小半屏）」的唯一区分手段。
           noise: (active && active._lastNoiseReadout)
-            ? { score: active._lastNoiseReadout.score, srcKey: active._lastNoiseReadout.srcKey }
+            ? { ...active._lastNoiseReadout }
             : null,
         };
       })(),

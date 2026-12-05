@@ -142,6 +142,20 @@ test('行为：幅度门控 —— 方差带门控 + σ 取小值（DETAIL 单�
   assert.match(detBlock, /denoiseRadiusPx: 1\.0/);
 });
 
+test('行为：环权重全灭时回退到 center —— 孤立细线不被拉黑', () => {
+  const fnAt = shaders.indexOf('fn applyPreDenoise(');
+  const fnEnd = shaders.indexOf('\n}\n', fnAt);
+  const fnBody = shaders.slice(fnAt, fnEnd);
+  // 场景：1px 亮线 / HUD 文字边缘 —— 中心是离群点，8 个环样本彼此一致
+  // → ring.variance ≈ 0（门控全额放行），但每个 d 都大到 exp() 下溢为 0
+  // → acc=0 且 wSum=0，acc/max(wSum,1e-6)=0 → mix 把像素按 strength 拉黑。
+  // 修法：把 center 本身以 1e-6 权重锚进分子分母。
+  assert.match(fnBody, /var wSum = 1e-6;/, '分母不能从 0 起（下溢即 0/0）');
+  assert.match(fnBody, /var acc = centerColor \* 1e-6;/, '分子要带同一个 center 锚点');
+  assert.doesNotMatch(fnBody, /max\(wSum, 1e-6\)/,
+    'max(wSum,1e-6) 只能防除零，防不了「分子也是 0」—— 必须换成 center 锚点');
+});
+
 test('行为：debandOnlyColor 随 B1 更新 —— deband 关闭时 detail 参考源拿到去噪值', () => {
   // §2.3：debandOnlyColor = B1→deband 后的值。B1 块内同步更新，
   // deband 块开启时会覆盖为 debanded.color（口径不变）。

@@ -491,7 +491,15 @@
   // 自动调参可写字段白名单。新增字段必须同时补所有权判定与测试 ——
   // 「自动改善」与「自动覆盖」只隔一条白名单。
   // D1 v2：+ 'denoise.strength'（噪声分驱动，账本按字段隔离，v1 两字段路径零改动）
+  // 注意：denoise.enabled 是布尔开关，不进这张表（valid/set 口径是数值）；
+  //   它的所有权在 computeAutoTune 里单独判定（userTouched['denoise.enabled']）。
   const AUTO_TUNE_WRITABLE = ['deband.threshold', 'hdrPeakNits', 'denoise.strength'];
+
+  // 账本持久化的键集 = 数值白名单 + 布尔开关。denoise.enabled 不进 AUTO_TUNE_WRITABLE
+  // （那里的 get/set/valid 是数值口径），但它的所有权记录必须同等持久化 ——
+  // 被归一化丢掉的话，下一次读数又会「自动开」一遍，而释放时也找不到
+  // 「是我们开的」证据，永远关不回去。
+  const AUTO_TUNE_LEDGER_KEYS = AUTO_TUNE_WRITABLE.concat(['denoise.enabled']);
 
   // D1 v2 噪声决策常量（score 域 = 编码域 luma 3×3 MAD ×255 ≈ 码值：
   // 干净 remux 0.5~1.5，低码率源 3~8。真机校准后只降不升）。
@@ -547,18 +555,21 @@
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return clean;
     if (raw.version !== AUTO_TUNE_VERSION && raw.version !== 1) return clean; // 账本不可信 → 从头来
     if (typeof raw.enabled === 'boolean') clean.enabled = raw.enabled;
+    const isLedgerValue = (key, v) => (key === 'denoise.enabled'
+      ? typeof v === 'boolean'
+      : isFiniteNumber(v));
     const cleanMap = (obj, pick) => {
       const out = {};
       if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
-      for (const key of AUTO_TUNE_WRITABLE) {
+      for (const key of AUTO_TUNE_LEDGER_KEYS) {
         const v = obj[key];
         if (pick === 'applied') {
-          if (v && typeof v === 'object' && isFiniteNumber(v.value)
+          if (v && typeof v === 'object' && isLedgerValue(key, v.value)
             && isFiniteNumber(v.at) && typeof v.srcKey === 'string') {
             out[key] = { value: v.value, at: v.at, srcKey: String(v.srcKey).slice(0, 96) };
           }
         } else if (pick === 'previous') {
-          if (isFiniteNumber(v)) out[key] = v;
+          if (isLedgerValue(key, v)) out[key] = v;
         } else if (v === true) {
           out[key] = true;
         }
@@ -603,7 +614,8 @@
    *   lowBitrate            → deband.threshold 按实测码率在 0.008~0.012 内插收紧
    *                          （deband 已关闭则跳过 —— 调一个不起作用的参数无意义）
    *   hdrScreenMissingPeak  → hdrPeakNits 修复为 schema 默认（物理事实缺失，不是猜值）
-   *   noise.score（D1 v2）   → denoise.strength 迟滞调参，独立于片源分型
+   *   noise.score（D1 v2）   → denoise.enabled（用户从未碰过才自动开）
+   *                          + denoise.strength 迟滞调参，独立于片源分型
    *                          （MSE/跨源码率不可见 = v1 盲区，像素实测对所有片源有效）
    *   其余字段一律不动。
    *
@@ -653,7 +665,21 @@
         if (n.loStreak > 0) { n.loStreak = 0; noiseDirty = true; }
         if (n.hiStreak < NOISE_STREAK) { n.hiStreak += 1; noiseDirty = true; }
         if (n.hiStreak >= NOISE_STREAK && next.denoise) {
-          if (!autoTuneOwns(next, ledger, 'denoise.strength')) {
+          // ★ 总开关：只调 strength 不动 enabled 的话，写入没有消费者 —— 账本记
+          //   了「已调参」而画面上什么都没发生（popup 与诊断会互相打架）。
+          //   三条守卫：当前没开、用户从未碰过开关、账本里也没有我们开过的记录。
+          if (next.denoise.enabled !== true
+            && !ledger.userTouched['denoise.enabled']
+            && !ledger.applied['denoise.enabled']) {
+            previous['denoise.enabled'] = false;
+            next.denoise.enabled = true;
+            applied['denoise.enabled'] = { value: true, at, srcKey: srcKey || '' };
+            warnings.push('源噪声 ' + score + ' → 自动开启前置去噪');
+          }
+          if (next.denoise.enabled !== true) {
+            // 用户明确关掉（userTouched）或开关状态存疑时不动强度 —— 无消费者
+            skipped.push('denoise.strength（前置去噪未开启）');
+          } else if (!autoTuneOwns(next, ledger, 'denoise.strength')) {
             skipped.push('denoise.strength（用户已手调，自动调参免疫）');
           } else {
             const acc = AUTO_TUNE_ACCESSORS['denoise.strength'];
@@ -684,6 +710,8 @@
         if (n.hiStreak > 0) { n.hiStreak = 0; noiseDirty = true; }
         if (n.loStreak < NOISE_STREAK) { n.loStreak += 1; noiseDirty = true; }
         if (n.loStreak >= NOISE_STREAK && next.denoise) {
+          // 顺序：先释放强度，再撤总开关 —— 反过来的话开关已关，strength 的
+          // 「无消费者」守卫会把释放吞掉，默认值永远回不去。
           if (!autoTuneOwns(next, ledger, 'denoise.strength')) {
             skipped.push('denoise.strength（用户已手调，自动调参免疫）');
           } else {
@@ -701,6 +729,16 @@
               delete ledger.applied['denoise.strength'];
               warnings.push('源噪声 ' + score + ' → 去噪强度释放回默认 ' + acc.def());
             }
+          }
+          // 自动开的开关一并收起：只收「账本记着我们开的」且用户没碰过的那一个，
+          // 用户自己开的永远不关（干净源零变化只针对我们自动引入的改动）。
+          if (ledger.applied['denoise.enabled']
+            && !ledger.userTouched['denoise.enabled']
+            && next.denoise.enabled === true) {
+            previous['denoise.enabled'] = true;
+            next.denoise.enabled = false;
+            delete ledger.applied['denoise.enabled'];
+            warnings.push('源变干净 → 关闭自动开启的前置去噪');
           }
         }
       } else {
@@ -1226,9 +1264,11 @@
         s.denoise = { enabled: false, strength: 0.6 };
       } else {
         if (typeof s.denoise.enabled !== 'boolean') s.denoise.enabled = false;
-        if (typeof s.denoise.strength !== 'number' || !isFinite(s.denoise.strength)) {
-          s.denoise.strength = 0.6;
-        }
+        // 域 clamp 而不是只补缺省：脏值（手改 storage / 半旧快照）原样留在
+        // storage 里，渲染端虽会 clamp，但滑块的 min/max 显示会失真。
+        s.denoise.strength = (typeof s.denoise.strength === 'number' && isFinite(s.denoise.strength))
+          ? clampField('denoiseStrength', s.denoise.strength, 0.6)
+          : 0.6;
       }
     }
 

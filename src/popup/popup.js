@@ -1152,8 +1152,17 @@
     if (!applied || !Object.keys(applied).length) return;
     const prev = (lastAutoTuneApplied.previous || {});
     for (const field of Object.keys(applied)) {
-      if (field === 'deband.threshold') settings.deband.threshold = prev[field];
-      else if (field === 'hdrPeakNits') settings.hdrPeakNits = prev[field];
+      const target = prev[field];
+      if (target === undefined) continue;
+      // 布尔开关单独一条：AUTO_TUNE_ACCESSORS 的 get/set/valid 是数值口径
+      if (field === 'denoise.enabled') {
+        if (settings.denoise) settings.denoise.enabled = target === true;
+        continue;
+      }
+      // 数值字段统一走 accessor —— 原先硬编码 deband.threshold / hdrPeakNits
+      // 两个字段名，denoise.strength 上线后撤销按钮会「清账本但不回滚」。
+      const acc = HDRSettings.AUTO_TUNE_ACCESSORS[field];
+      if (acc) acc.set(settings, target);
     }
     settings.autoTune = { ...(settings.autoTune || {}), applied: {} };
     lastAutoTuneApplied = null;

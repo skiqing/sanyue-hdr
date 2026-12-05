@@ -319,6 +319,11 @@ class VideoRenderer {
     }
 
     this._createUniformBuffer();
+    // ★ 1.3.35：探针管线在 setup 期预建 —— 此时还没起播，同步编译几毫秒无感；
+    //   等到 T+10s 首探再建，就是在播放中的渲染主线程上编译（P4-1 同类卡顿）。
+    if (this.settings?.autoTune?.enabled !== false) {
+      try { this.shared.getNoiseProbePipeline(this.useExternalTexture); } catch {}
+    }
     this._updateCanvasSize();
 
     this.resizeObserver = new ResizeObserver(() => this._updateCanvasSize());
@@ -392,10 +397,17 @@ class VideoRenderer {
     });
   }
 
+  // nijiLucidCanvas（第三方 overlay）在场时，copy 路径拷的就是它 —— 尺寸以它为准。
+  //   三处消费者（目标尺寸 / 画布尺寸 / 上传量估算）共用一份，避免「overlay 在场
+  //   但某处仍按 video 尺寸算」这类只在一处发生的分叉。
+  _nijiSourceWH() {
+    const n = this.nijiLucidCanvas;
+    if (n) return { w: n.width, h: n.height };
+    return { w: this.video?.videoWidth || 0, h: this.video?.videoHeight || 0 };
+  }
+
   _getTargetSize() {
-    const video = this.video;
-    const srcW = this.nijiLucidCanvas ? this.nijiLucidCanvas.width : video.videoWidth;
-    const srcH = this.nijiLucidCanvas ? this.nijiLucidCanvas.height : video.videoHeight;
+    const { w: srcW, h: srcH } = this._nijiSourceWH();
     if (!srcW || !srcH) return { width: 0, height: 0 };
 
     // ★ 1.2.51：画布不必比「它在屏幕上实际占的像素」更大。
@@ -691,8 +703,7 @@ class VideoRenderer {
     // P2-8：共享轮询结果，缺少 resize 时也能发现 overlay canvas
     this.nijiLucidCanvas = pollNijiLucid();
 
-    const srcW = this.nijiLucidCanvas ? this.nijiLucidCanvas.width : video.videoWidth;
-    const srcH = this.nijiLucidCanvas ? this.nijiLucidCanvas.height : video.videoHeight;
+    const { w: srcW, h: srcH } = this._nijiSourceWH();
     if (!srcW || !srcH) return;
 
     const videoRect = video.getBoundingClientRect();
@@ -992,8 +1003,8 @@ class VideoRenderer {
     const pipeline = shared.getProbePipeline(this.useExternalTexture);
     if (!pipeline) return null;
 
-    const W = 32;
-    const H = 32;
+    const W = NOISE_PROBE_TILE;   // 与 getProbeTargets() 的纹理尺寸同一常量
+    const H = NOISE_PROBE_TILE;
     const { texture, buffer } = shared.getProbeTargets();
     try {
       if (!this._probeUniform) {
@@ -1554,8 +1565,7 @@ class VideoRenderer {
       // 快照纹理固定 rgba8unorm（2D canvas 是 8bit）
       return Math.round((width * height * 4 / 1048576) * 10) / 10;
     }
-    const srcW = this.nijiLucidCanvas ? this.nijiLucidCanvas.width : (this.video?.videoWidth || 0);
-    const srcH = this.nijiLucidCanvas ? this.nijiLucidCanvas.height : (this.video?.videoHeight || 0);
+    const { w: srcW, h: srcH } = this._nijiSourceWH();
     if (!(srcW > 0 && srcH > 0)) return 0;
     const bytesPerPixel = this.hdrMode > 0 ? 8 : 4;
     return Math.round((srcW * srcH * bytesPerPixel / 1048576) * 10) / 10;
@@ -1844,14 +1854,12 @@ class VideoRenderer {
     if (this.settings?.autoTune?.enabled === false) return;
     const video = this.video;
     if (!video) return;
-    const playing = !video.paused && !video.seeking && !video.ended
-      && video.readyState >= 2 && video.currentTime > 0;
-    if (!playing) {
+    if (!isVideoPlaying(video)) {
       this._autoTuneStableMs = 0;
       return;
     }
     this._autoTuneStableMs += dt;
-    const srcKey = (video.currentSrc || video.src || '').slice(0, 96);
+    const srcKey = videoSrcKey(video);
     if (this._autoTuneSentSrcKey === srcKey) return;
     if (this._autoTuneStableMs < AUTO_TUNE_STABLE_MS) return;
     this._autoTuneSentSrcKey = srcKey;
@@ -1876,14 +1884,12 @@ class VideoRenderer {
     if (this._noiseProbeBroken) return;
     const video = this.video;
     if (!video) return;
-    const playing = !video.paused && !video.seeking && !video.ended
-      && video.readyState >= 2 && video.currentTime > 0;
-    if (!playing) {
+    if (!isVideoPlaying(video)) {
       this._noiseStableMs = 0;
       return;
     }
     this._noiseStableMs += dt;
-    const srcKey = (video.currentSrc || video.src || '').slice(0, 96);
+    const srcKey = videoSrcKey(video);
     if (this._noiseSrcKey !== srcKey) {
       // 换源：稳定计时与节流一起重置 —— 新 srcKey 要重新等 10s，
       // 旧源的稳定秒数不能带过来（v1 证据路径没有这一步，探针要周期性采，语义不同）
@@ -1894,6 +1900,10 @@ class VideoRenderer {
     }
     if (this._noiseStableMs < AUTO_TUNE_STABLE_MS) return;
     if (now - (this._noiseLastAt || 0) < NOISE_PROBE_INTERVAL_MS) return;
+    // 后台标签页不探针：探针是唯一周期性 mapAsync 的任务，用户看不见的时候
+    // 读回 GPU 没有意义。守卫放在节流之后、推进 _noiseLastAt 之前 ——
+    // 后台的时间不计入「上次探测」，回到前台立刻补一次。
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     this._noiseLastAt = now;
     this._runNoiseProbe(srcKey);
   }
@@ -1907,9 +1917,9 @@ class VideoRenderer {
       .catch(() => { /* 排队异常不致命 */ });
   }
 
-  // ★ 1.3.35（D1 v2）：跑一次探针（async，fire-and-forget）。整段在 withProbeLock
-  //   里执行 —— 与校准探针共用 32×32 纹理与回读缓冲，串行化防互相覆盖。
-  //   metric 在 rgba16float 的 r 通道；整 tile 取 median（边缘免疫）+ p90（诊断）。
+  // ★ 1.3.35（D1 v2）：探针本体 —— 32×32 tile 渲染 + 回读 + median/p90。
+  //   metric 在 rgba16float 的 r 通道；整 tile 取 median（边缘/字幕只污染少数
+  //   像素，中位数天然免疫）+ p90（诊断用，区分「整帧均匀噪声」与「局部污染」）。
   //   score 域 = 编码域 MAD × 255 ≈ 码值（干净源 0.5~1.5，低码率源 3~8）。
   //   任何一步失败都只是「本次无读数」：结构性失败置 _noiseProbeBroken 停用，
   //   瞬时失败（readback 抖动）只 warn 一次，不重试轰炸。
@@ -1922,8 +1932,8 @@ class VideoRenderer {
       this._noiseProbeBroken = true;   // 管线缺失 = 结构性失败，本页停用
       return;
     }
-    const W = 32;
-    const H = 32;
+    const W = NOISE_PROBE_TILE;
+    const H = NOISE_PROBE_TILE;
     const { texture, buffer } = shared.getProbeTargets();
     try {
       if (!this._noiseUniform) {
@@ -1950,6 +1960,12 @@ class VideoRenderer {
             { binding: 0, resource: ext },
             { binding: 1, resource: shared.sampler },
             { binding: 2, resource: { buffer: this._noiseUniform } },
+            // 3/4 是主 layout 的 LUT 槽位，探针 shader 不读它们 —— 但绑定组必须
+            // 覆盖 layout 的全部条目。WebGPU 要求条目数严格相等，少给是**立即**
+            // 校验失败（实测：Number of entries (3) did not match ... (5)），
+            // 不是「缺省绑定可省略」。缺了这两项，探针从第一次起就永远不工作。
+            { binding: 3, resource: shared.toneLut.view },
+            { binding: 4, resource: shared.toneLut.sampler },
           ],
         });
       } else {
@@ -1960,6 +1976,8 @@ class VideoRenderer {
             { binding: 0, resource: this.videoTexture.createView() },
             { binding: 1, resource: shared.sampler },
             { binding: 2, resource: { buffer: this._noiseUniform } },
+            { binding: 3, resource: shared.toneLut.view },
+            { binding: 4, resource: shared.toneLut.sampler },
           ],
         });
       }
@@ -2005,6 +2023,9 @@ class VideoRenderer {
       const p90 = metrics[Math.min(n - 1, Math.ceil(n * 0.9) - 1)];
       const score = Math.round(median * 255 * 100) / 100;
       const p90Score = Math.round(p90 * 255 * 100) / 100;
+      // 回读是 async —— 期间渲染器可能已被销毁（换集/切页）。销毁后不再发消息、
+      // 不再写留档：否则诊断面板会从已死渲染器上读到悬空数字。
+      if (this.destroyed) return;
       try {
         const pending = chrome.runtime.sendMessage({
           type: MESSAGE_TYPES.NOISE_SCORE,
@@ -2015,7 +2036,7 @@ class VideoRenderer {
       } catch { /* chrome 不可用时静默 */ }
       // 读数留档（诊断面板用）：发送成功与否不影响记录 —— SW 没起来时
       // 面板至少能看到「探针跑过、读数多少」，排查面更大。
-      this._lastNoiseReadout = { score, srcKey, at: Date.now() };
+      this._lastNoiseReadout = { score, p90: p90Score, srcKey, at: Date.now() };
     } catch (e) {
       if (!this._noiseWarned) {
         this._noiseWarned = true;
@@ -2143,7 +2164,7 @@ class VideoRenderer {
   // ★ 每帧同步片源状态：换源重检（P1-1）+ 首次绿边检测。
   //   返回 false 表示 renderer 已因新片源该跳过而销毁，调用方应立即结束本帧。
   _syncSourceState() {
-    const srcKey = (this.video.currentSrc || this.video.src || '').slice(0, 96);
+    const srcKey = videoSrcKey(this.video);
     if (this._cropSrcKey !== null && this._cropSrcKey !== srcKey) {
       this._onSourceChanged();
       if (this.destroyed || this.failed) return false;
@@ -2430,6 +2451,9 @@ class VideoRenderer {
     // P1-4：释放校准用 buffer 与绿条检测 canvas
     try { this._probeUniform?.destroy(); } catch {}
     this._probeUniform = null;
+    // 1.3.35：噪声探针的 uniform 同属每渲染器资源，与 _probeUniform 同口径释放
+    try { this._noiseUniform?.destroy(); } catch {}
+    this._noiseUniform = null;
     // P1-3：撤销尚未触发的校准重试，避免销毁后仍持有 video/device
     if (this._calibrationTimer) {
       clearTimeout(this._calibrationTimer);

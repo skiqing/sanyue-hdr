@@ -46,6 +46,9 @@ function extractFn(src, name) {
 
 function loadUtilsFn(names, extraCtx) {
   const list = typeof names === 'string' ? [names] : names;
+  // videoSrcKey 是 utils.js 的共享片源标识 helper（collectAutoTuneEvidence 也用它），
+  // 任何抽取出来的函数都可能引用 —— 统一注入，避免单加函数名时漏注入 ReferenceError。
+  if (!list.includes('videoSrcKey')) list.unshift('videoSrcKey');
   const sandbox = {
     console,
     URL,
@@ -558,7 +561,10 @@ test('行为：el 映射覆盖三个新元素（此前 diagAutoTune 无映射，
 
 test('行为：撤销 = previous 写回 + applied 移除，走用户保存路径', () => {
   assert.match(popup, /async function undoAutoTune/);
-  assert.match(popup, /settings\.deband\.threshold = prev\[field\]/);
+  assert.match(popup, /const acc = HDRSettings\.AUTO_TUNE_ACCESSORS\[field\]/,
+    '数值字段统一走 accessor（新增可写字段自动获得撤销能力）');
+  assert.match(popup, /if \(field === 'denoise\.enabled'\)/, '布尔开关单独一条');
+  assert.match(popup, /settings\.denoise\.enabled = target === true/, '开关撤销写回布尔值');
   assert.match(popup, /settings\.autoTune = \{ \.\.\.\(settings\.autoTune/);
   assert.match(popup, /applied: \{\}/);
   assert.match(popup, /el\.diagAutoTuneUndo\.addEventListener\('click'/);

@@ -5076,50 +5076,56 @@ test('1.2.58 契约：续订写在 catch 之后，诊断能回答「谁没出帧
 test('1.2.59 行为：uploadMB 按路径算 —— external 0，snapshot 画布尺寸，copy 源尺寸', () => {
   const R = loadRenderRuntime();
   const calc = R.VideoRenderer.prototype._estimateUploadMB;
+  // _estimateUploadMB 经 _nijiSourceWH 取尺寸（overlay 在场以它为准）——
+  // 假对象必须带上这个方法，否则 this._nijiSourceWH is not a function。
+  // 直接借真实原型方法，不在测试里手抄一份逻辑：抄一份就会与生产漂移，
+  // 测试仍然绿而真实取值路径已经不同（这是「假对象」最典型的失真方式）。
+  const mk = (over) => Object.assign(
+    Object.create(R.VideoRenderer.prototype), over);
 
   // external 零拷贝：不传
-  assert.equal(calc.call({
+  assert.equal(calc.call(mk({
     useExternalTexture: true,
     settings: { capturePath: 'auto' },
     video: { videoWidth: 3840, videoHeight: 2160 },
     hdrMode: 0,
-  }), 0);
+  })), 0);
 
   // 4K 快照：纹理已是 3316x1866 rgba8 = 23.6MB
-  const snap = calc.call({
+  const snap = calc.call(mk({
     useExternalTexture: false,
     settings: { capturePath: 'snapshot' },
     _autoSnapshot: false,
     video: { videoWidth: 3840, videoHeight: 2160 },
     hdrMode: 0,
     _getTargetSize: () => ({ width: 3316, height: 1866 }),
-  });
+  }));
   assert.equal(snap, 23.6, '4K 快照传的是画布尺寸');
 
   // 4K 直拷：源尺寸 rgba16float = 63.3MB，是快照的 2.7 倍
-  const copy = calc.call({
+  const copy = calc.call(mk({
     useExternalTexture: false,
     settings: { capturePath: 'copy' },
     _autoSnapshot: false,
     video: { videoWidth: 3840, videoHeight: 2160 },
     hdrMode: 1,
-  });
+  }));
   assert.equal(copy, 63.3, '4K 直拷传源尺寸，16float 双倍');
   assert.ok(copy > snap * 2.5, '4K 下直拷的带宽必须显著高于快照');
 
   // 1080p SDR 直拷：7.9MB（MiB），这就是它平时便宜的原因
-  assert.equal(calc.call({
+  assert.equal(calc.call(mk({
     useExternalTexture: false,
     settings: { capturePath: 'copy' },
     _autoSnapshot: false,
     video: { videoWidth: 1920, videoHeight: 1080 },
     hdrMode: 0,
-  }), 7.9);
+  })), 7.9);
 
   // 尺寸缺失不能除零/NaN
-  assert.equal(calc.call({
+  assert.equal(calc.call(mk({
     useExternalTexture: false, settings: { capturePath: 'copy' }, video: {}, hdrMode: 0,
-  }), 0);
+  })), 0);
 });
 
 test('1.2.59 契约：取帧路径行必须报出 uploadMB，诊断字段不能漏', () => {

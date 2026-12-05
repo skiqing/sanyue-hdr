@@ -40,11 +40,12 @@ const S = ctx.HDRSettings;
 
 const swSrc = read('src/background/service-worker.js');
 
-// 造一份带账本的 settings（autoTune 可指定）
-function makeSettings(autoTune) {
+// 造一份带账本的 settings（autoTune 可指定；denoiseEnabled 默认 true —— 与
+// 存量测试口径一致，自动开/关的用例显式传 false）
+function makeSettings(autoTune, denoiseEnabled) {
   return {
     _version: 19,
-    denoise: { enabled: true, strength: 0.6 },
+    denoise: { enabled: denoiseEnabled !== false, strength: 0.6 },
     deband: { enabled: true, threshold: 0.012 },
     hdrPeakNits: 1000,
     autoTune: autoTune || S.emptyAutoTune(),
@@ -52,8 +53,8 @@ function makeSettings(autoTune) {
 }
 
 // 连续读数链：上次的 next 串回下次输入（纯函数的状态传递口径）
-function chain(autoTune) {
-  let current = makeSettings(autoTune);
+function chain(autoTune, denoiseEnabled) {
+  let current = makeSettings(autoTune, denoiseEnabled);
   return {
     step(noise, evidence) {
       const r = S.computeAutoTune(current, evidence || {}, noise);
@@ -172,6 +173,59 @@ test('行为：noise 缺省 / 非法读数 → 零动作（正向证据原则延
   }
 });
 
+// ============ 总开关（自动开 / 自动关） ============
+// 背景：只写 strength 不写 enabled 时参数没有消费者 —— 账本记「已调参」而画面
+// 毫无变化，诊断面板还会显示「源噪声 → 去噪」，与 popup 的开关状态互相打架。
+test('行为：默认关 + 连续高噪声 → 自动开启前置去噪，并在同一事务里收紧强度', () => {
+  const c = chain(null, false);
+  const r1 = c.step({ srcKey: 'a.mp4', score: 5 });
+  assert.equal(r1.changed, true, '连击 1 落盘');
+  assert.equal(c.state.denoise.enabled, false, '单次读数不动开关（迟滞同样适用于开关）');
+  const r2 = c.step({ srcKey: 'a.mp4', score: 5 });
+  assert.equal(c.state.denoise.enabled, true, '连击 2 → 自动开');
+  const own = r2.applied['denoise.enabled'];
+  assert.equal(own && own.value, true, '账本记录开关是我们开的（撤销/释放的依据）');
+  assert.equal(own && own.srcKey, 'a.mp4', '账本带源键（换源后可追溯）');
+  assert.ok(Math.abs(c.state.denoise.strength - 0.56) < 1e-9, '同一次写盘里 strength 一起到位');
+  assert.ok(r2.warnings.some((w) => w.includes('自动开启')), '告警留痕');
+});
+
+test('行为：用户碰过总开关 → 永不自动开；未开启时 strength 跳过（无消费者）', () => {
+  const c = chain({ ...S.emptyAutoTune(), userTouched: { 'denoise.enabled': true } }, false);
+  c.step({ srcKey: 'a.mp4', score: 8 });
+  const r = c.step({ srcKey: 'a.mp4', score: 8 });
+  assert.equal(c.state.denoise.enabled, false, '开关不动');
+  assert.equal(r.applied['denoise.strength'], undefined, '未开启不写强度');
+  assert.ok(r.skipped.some((x) => x.includes('前置去噪未开启')), '跳过原因可解释');
+});
+
+test('行为：源变干净 → 自动开的开关一并收起，强度回默认', () => {
+  const c = chain(null, false);
+  c.step({ srcKey: 'a.mp4', score: 8 });
+  c.step({ srcKey: 'a.mp4', score: 8 });   // 开 + 0.8
+  assert.equal(c.state.denoise.enabled, true, '前置条件：已自动开');
+  c.step({ srcKey: 'a.mp4', score: 0.8 });
+  const r = c.step({ srcKey: 'a.mp4', score: 0.8 });
+  assert.equal(c.state.denoise.enabled, false, '自动开的关回去（干净源零变化）');
+  assert.equal(c.state.denoise.strength, 0.6, '强度回 schema 默认');
+  assert.equal(c.state.autoTune.applied['denoise.enabled'], undefined, '账本清开关记录');
+  assert.equal(c.state.autoTune.applied['denoise.strength'], undefined, '账本清强度记录');
+  assert.equal(r.previous['denoise.enabled'], true, 'previous 留撤销线索');
+  assert.ok(r.warnings.some((w) => w.includes('关闭')), '告警留痕');
+});
+
+test('行为：用户自己开的开关不会被自动关（只收我们开的那一个）', () => {
+  const c = chain(null, true);   // 用户手动开：账本里没有 applied['denoise.enabled']
+  c.step({ srcKey: 'a.mp4', score: 8 });
+  c.step({ srcKey: 'a.mp4', score: 8 });
+  assert.equal(c.state.denoise.enabled, true, '收紧强度不动开关');
+  c.step({ srcKey: 'a.mp4', score: 0.8 });
+  const r2 = c.step({ srcKey: 'a.mp4', score: 0.8 });
+  assert.equal(c.state.denoise.enabled, true, '释放时也不动用户自己的开关');
+  assert.ok(!r2.warnings.some((w) => w.includes('关闭')), '不产生关闭告警');
+  assert.equal(r2.previous['denoise.strength'], 0.8, '强度仍按释放口径留痕');
+});
+
 // ============ 所有权 ============
 test('行为：userTouched denoise.strength → 永久免疫（用户手调）', () => {
   const c = chain({ ...S.emptyAutoTune(), userTouched: { 'denoise.strength': true } });
@@ -196,6 +250,21 @@ test('行为：denoise.enabled 用户关闭 → strength 免疫（SW applyUserDi
   c.step({ srcKey: 'a.mp4', score: 8 });
   const r = c.step({ srcKey: 'a.mp4', score: 8 });
   assert.equal(r.applied['denoise.strength'], undefined, '免疫生效');
+});
+
+test('行为：用户动总开关（任一方向）→ D1 不再自动开/关它', () => {
+  const swBody = swSrc.slice(
+    swSrc.indexOf('async function applyUserDiff'),
+    swSrc.indexOf('// 写盘 + badge + 广播的共用尾部'));
+  assert.match(swBody, /denoiseBefore !== denoiseAfter/, '任一方向跳变都记所有权');
+  assert.match(swBody, /ledger\.userTouched\['denoise\.enabled'\] = true;/,
+    '开关所有权落到账本（开的方向也要记，否则干净源上会被自动关掉）');
+  // 决策侧：账本里有 userTouched['denoise.enabled'] → 高噪声也不自动开
+  const c = chain({ ...S.emptyAutoTune(), userTouched: { 'denoise.enabled': true } }, false);
+  c.step({ srcKey: 'a.mp4', score: 8 });
+  const r = c.step({ srcKey: 'a.mp4', score: 8 });
+  assert.equal(c.state.denoise.enabled, false, '用户开过的开关不被自动改');
+  assert.equal(r.applied['denoise.enabled'], undefined, '无开关写入');
 });
 
 test('行为：改回默认值归还所有权（与 v1 deband 同口径）', () => {

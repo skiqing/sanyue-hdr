@@ -201,14 +201,15 @@ class SharedVideoResources {
 
   getProbeTargets() {
     if (!this._probeTexture) {
+      const T = NOISE_PROBE_TILE;   // 与 renderers 的回读步进、shader 的 uv 分母同一常量
       this._probeTexture = this.device.createTexture({
-        size: [32, 32, 1],
+        size: [T, T, 1],
         format: 'rgba16float',
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
       });
-      // 32 × 8 = 256 字节/行，满足 copyTextureToBuffer 的对齐要求
+      // rgba16float = 8 字节/像素；T×8 必须满足 256 字节行对齐（T=32 → 256 ✓）
       this._probeReadback = this.device.createBuffer({
-        size: 32 * 32 * 8,
+        size: T * T * 8,
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
       });
     }
@@ -304,6 +305,12 @@ class SharedVideoResources {
     try { this.toneLut?.destroy(); } catch {}
     try { this._probeTexture?.destroy(); } catch {}
     try { this._probeReadback?.destroy(); } catch {}
+    // 1.3.36：sampler **没有** destroy() —— 实测 Chrome/D3D11：
+    //   `GPUSampler.prototype.destroy === undefined`，调用只抛 TypeError（被空
+    //   catch 吞掉 = 安慰剂）。它与 shaderModule 同类：显式置空引用即可，GPU 侧
+    //   没有需要确定性回收的独立分配。与 ToneLutManager.destroy 同口径
+    //   （那边 texture.destroy() + view/sampler 置 null）。
+    this.sampler = null;
     this._probeTexture = null;
     this._probeReadback = null;
     this._probePipelineExt = null;
@@ -394,6 +401,9 @@ class SharedImageResources {
   destroy() {
     this._disposed = true;
     try { this.toneLut?.destroy(); } catch {}
+    // 与视频端同口径：sampler 无 destroy()，置空引用即可
+    // （见 SharedVideoResources.destroy 的实测说明）
+    this.sampler = null;
     this.pipelineSDR = null;
     this.pipelineHDR = null;
     this.shaderModule = null;

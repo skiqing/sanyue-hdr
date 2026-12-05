@@ -146,11 +146,16 @@ window.__run = async function () {
     if (errs.length) continue;
     try {
       device.pushErrorScope('validation');
+      // 与生产 layout 同形（shared-resources 的 bindGroupLayout*）：0 视频纹理 /
+      // 1 sampler / 2 uniform / 3 LUT 纹理 / 4 LUT sampler。少给 3/4 会让这里
+      // 比线上更宽松 —— 校验通过而线上 draw 报绑定缺失，就成假绿了。
       const entries = name === 'noiseExt'
         ? [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, externalTexture: {} }]
         : [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } }];
       entries.push({ binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } });
       entries.push({ binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } });
+      entries.push({ binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } });
+      entries.push({ binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } });
       const bgl = device.createBindGroupLayout({ entries });
       device.createRenderPipeline({
         layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),

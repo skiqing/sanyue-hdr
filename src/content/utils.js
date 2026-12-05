@@ -131,6 +131,11 @@ const AUTO_TUNE_STABLE_MS = 10_000;
 // （毫秒级），但太密没意义 —— 噪声分随场景内容缓变，5s 足够跟上换场。
 const NOISE_PROBE_INTERVAL_MS = 5_000;
 
+// ★ 1.3.35（D1 v2）：探针 tile 尺寸。三处消费者必须一致：shaders.js 的
+// `vec2<f32>(32.0, 32.0)`（WGSL 里没法插值，由测试守着）、这里的回读尺寸、
+// shared-resources 的探针纹理。改一处不改另一处 = 回读错行、读数全废。
+const NOISE_PROBE_TILE = 32;
+
 // 码率证据（Resource Timing）：仅同源直链有效。
 //   - blob:/data:（MSE 常见载体）没有资源条目 → null
 //   - 跨源无 TAO → transferSize 为 0 → null
@@ -170,7 +175,7 @@ function collectAutoTuneEvidence(video, probe, settings) {
   const w = probe?.visibleWidth || video.videoWidth || 0;
   const h = probe?.visibleHeight || video.videoHeight || 0;
   return {
-    srcKey: (video.currentSrc || video.src || '').slice(0, 96),
+    srcKey: videoSrcKey(video),
     resolutionTier: HDRSettings.resolutionTier(w, h),
     transfer: probe?.transfer || 0,
     hdrDisplay: typeof HDR_DISPLAY_AVAILABLE !== 'undefined'
@@ -184,6 +189,22 @@ function collectAutoTuneEvidence(video, probe, settings) {
 // 只有「不处理（原画直通）」才跳过 HDR 源
 function shouldSkipHDRSource(settings) {
   return (settings?.hdrSourceMode || 'auto') === 'off';
+}
+
+// ★ 片源标识（自动调参的幂等键 / 迟滞状态键）。三端口径统一：
+//   currentSrc 优先、src 兜底、截断 96 字符（chrome.storage 与消息载荷都有限额，
+//   长 CDN 查询串不能把键撑爆）。调用点散在 renderers（v1 证据 / 噪声探针 /
+//   换源检测）与本文件 collectAutoTuneEvidence —— 收敛到一处，避免某天只改了两处。
+function videoSrcKey(video) {
+  return (video?.currentSrc || video?.src || '').slice(0, 96);
+}
+
+// ★ 视频是否处于「可采集」的播放状态：未暂停 / 未 seek / 未结束 / 已出帧 / 已起播。
+//   v1 证据采集与 D1 v2 噪声探针共用同一判据（两处独立演化必然漂移 ——
+//   一边加了 video.ended 判定、另一边没加，暂停行为就分叉了）。
+function isVideoPlaying(video) {
+  return !!(video && !video.paused && !video.seeking && !video.ended
+    && video.readyState >= 2 && video.currentTime > 0);
 }
 
 // ★ 跨域污染检测：某些站点（如斗鱼）用无 CORS 头的直链播放，
