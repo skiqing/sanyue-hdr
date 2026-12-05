@@ -16,7 +16,7 @@
 (function (global) {
   'use strict';
 
-  const CURRENT_SETTINGS_VERSION = 17;
+  const CURRENT_SETTINGS_VERSION = 18;
 
   // ==================== 预设 ====================
   const POWER_PRESETS = {
@@ -147,6 +147,9 @@
     // 画质增强
     debandThreshold: { min: 0.002, max: 0.03, step: 0.001 },
     sharpenStrength: { min: 0.0, max: 1.0, step: 0.01 },
+    // 1.3.34：A2 颗粒（amount 编码空间幅度 / scale 颗粒粗细 texel:px）
+    grainAmount: { min: 0, max: 0.5, step: 0.01 },
+    grainScale: { min: 8, max: 64, step: 1 },
   };
 
   // Windows SDR 亮度滑块 → nits（popup 读数与渲染端 headroom 必须同一口径）
@@ -908,6 +911,10 @@
     dualLayer: { enabled: false, layers: 1, mode: 'local', radius: 12, detail: 1.10, split: 0.5, soft: 0.15 },
     deband: { enabled: true, threshold: 0.012 },
     sharpen: { enabled: false, strength: 0.5 },
+    // ★ 1.3.34：A1 输出抖动（默认开，8bit 画布自动生效）+ A2 胶片颗粒
+    //   （默认关 —— 干净源不该被加噪，用户显式开）。
+    dither: { enabled: true },
+    grain: { enabled: false, amount: 0.15, scale: 32 },
     // 系统 SDR 亮度同步记录：null 表示从未同步（旧配置 / 新装默认）
     calibration: null,
     // 自动调参所有权账本（§4）：applied/previous/userTouched 由 computeAutoTune
@@ -1068,6 +1075,13 @@
       // v17：自动调参所有权账本上线。只初始化账本，不写任何参数 ——
       // 旧配置的 deband 阈值 / 峰值原样保留，首次证据到达时再按所有权判定。
       s.autoTune = emptyAutoTune();
+    }
+    if (from < 18) {
+      // v18：A1 输出抖动 + A2 胶片颗粒上线。只补缺省，不动任何参数 ——
+      // dither 默认开（8bit 画布治输出端台阶）、grain 默认关（干净源不加噪），
+      // 旧配置显式存过的值原样保留。
+      if (!s.dither || typeof s.dither !== 'object') s.dither = { enabled: true };
+      if (!s.grain || typeof s.grain !== 'object') s.grain = { enabled: false, amount: 0.15, scale: 32 };
     }
 
     delete s.compareSplit;
@@ -1233,6 +1247,20 @@
         if (typeof raw.sharpen.enabled === 'boolean') merged.sharpen.enabled = raw.sharpen.enabled;
         if (raw.sharpen.strength !== undefined) {
           merged.sharpen.strength = clampField('sharpenStrength', raw.sharpen.strength, merged.sharpen.strength);
+        }
+      }
+      // 1.3.34：A1 抖动（仅开关）+ A2 颗粒（开关/幅度/粗细）。deepMerge 已带默认值，
+      // 这里只对显式提供的值做域 clamp。
+      if (raw.dither && typeof raw.dither === 'object') {
+        if (typeof raw.dither.enabled === 'boolean') merged.dither.enabled = raw.dither.enabled;
+      }
+      if (raw.grain && typeof raw.grain === 'object') {
+        if (typeof raw.grain.enabled === 'boolean') merged.grain.enabled = raw.grain.enabled;
+        if (raw.grain.amount !== undefined) {
+          merged.grain.amount = clampField('grainAmount', raw.grain.amount, merged.grain.amount);
+        }
+        if (raw.grain.scale !== undefined) {
+          merged.grain.scale = Math.round(clampField('grainScale', raw.grain.scale, merged.grain.scale));
         }
       }
       // 1.2.26：校准记录来自导入快照时必须逐字段校验，不能整包接收

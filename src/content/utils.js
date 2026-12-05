@@ -456,6 +456,13 @@ function computeUniformData(
   out[U.dualLayerMode] = dual.mode === 'zone' ? 0.0 : 1.0;
   out[U.dualLayerRadius] = clampUnit('dualRadius', dual.radius ?? 12, 12);
   out[U.dualLayerDetail] = clampUnit('dualDetail', dual.detail ?? 1.0, 1.0);
+  // ★ 1.3.34：A1/A2 输出端附加（video 路径；图片路径 uniform 同为 0 ——
+  //   image shader 不含 outputNoiseFunctions，这些字段在那里无消费者）。
+  //   RANGES 提供域（grainAmount 0~0.5 / grainScale 8~64），缺失走 fallback。
+  out[U.ditherEnabled] = settings.dither?.enabled ? 1.0 : 0.0;
+  out[U.grainEnabled] = settings.grain?.enabled ? 1.0 : 0.0;
+  out[U.grainAmount] = clampUnit('grainAmount', settings.grain?.amount ?? 0.15, 0.15);
+  out[U.grainScale] = clampUnit('grainScale', settings.grain?.scale ?? 32, 32);
 }
 // ============ 1D 色调 LUT（阶段 2）============
 // r16float 纹理，6 行：0/1 单层 SDR/HDR，2/3 8bit 双层，4/5 16float 双层。

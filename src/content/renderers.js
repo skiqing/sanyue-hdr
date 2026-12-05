@@ -2066,8 +2066,11 @@ class VideoRenderer {
     if (this.video.readyState < 2) return this._skip('notready');
 
     try {
-      // ★ 种子只服务 deband 抖动；关闭时保持常量，让 uniform 比较得以命中去重
-      if (this.settings?.deband?.enabled) {
+      // ★ 种子服务输出端时变噪声（A1 抖动 / A2 颗粒的帧间游动；1.3.34 前是
+      //   deband 预留槽位，着色器从未消费）。任一开启时每帧递增；全关时保持
+      //   常量，让 uniform 比较得以命中去重。
+      if (this.settings?.deband?.enabled || this.settings?.dither?.enabled
+        || this.settings?.grain?.enabled) {
         this._frameSeed = (this._frameSeed + 1) % 1000;
       }
       // ★ 每个片源检测一次顶部绿条（源帧自带时裁掉）；换源必须重新判定（P1-1）

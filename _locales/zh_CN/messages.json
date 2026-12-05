@@ -199,6 +199,46 @@
       "description": "Capability note: only applied to video, not images",
       "message": "仅视频：图片走独立渲染路径，不执行 CAS 锐化"
    },
+   "ditherEnabled": {
+      "description": "Quality (1.3.34) \u2014 ditherEnabled",
+      "message": "输出抖动"
+   },
+   "ditherEnabledDesc": {
+      "description": "Quality (1.3.34) \u2014 ditherEnabledDesc",
+      "message": "写入 8bit 画布前加蓝噪声，打破色调映射产生的输出端台阶；16bit HDR 画布无操作"
+   },
+   "ditherVideoOnly": {
+      "description": "Quality (1.3.34) \u2014 ditherVideoOnly",
+      "message": "仅视频：输出端附加对图片路径不生效"
+   },
+   "grainEnabled": {
+      "description": "Quality (1.3.34) \u2014 grainEnabled",
+      "message": "胶片颗粒"
+   },
+   "grainEnabledDesc": {
+      "description": "Quality (1.3.34) \u2014 grainEnabledDesc",
+      "message": "默认关闭。叠加低幅颗粒补回质感、掩盖残余量化噪声；干净片源建议保持关闭"
+   },
+   "grainVideoOnly": {
+      "description": "Quality (1.3.34) \u2014 grainVideoOnly",
+      "message": "仅视频：一次性渲染的图片没有时基，颗粒不游动，效果接近噪声"
+   },
+   "grainAmountLabel": {
+      "description": "Quality (1.3.34) \u2014 grainAmountLabel",
+      "message": "颗粒幅度"
+   },
+   "grainAmountDesc": {
+      "description": "Quality (1.3.34) \u2014 grainAmountDesc",
+      "message": "0–0.50（编码空间幅度）。推荐 **0.15**：中间调约 ±4 码值，质感可见但不过噪"
+   },
+   "grainScaleLabel": {
+      "description": "Quality (1.3.34) \u2014 grainScaleLabel",
+      "message": "颗粒粗细"
+   },
+   "grainScaleDesc": {
+      "description": "Quality (1.3.34) \u2014 grainScaleDesc",
+      "message": "8–64（噪声纹素 : 输出像素）。越大颗粒越粗；推荐 **32**（约等于一个输出像素一粒）"
+   },
    "shaderInitFailed": {
       "description": "Localized UI text (Stage 4 / P3-5)",
       "message": "着色器/管线初始化失败（详见扩展控制台）"

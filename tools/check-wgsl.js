@@ -147,7 +147,9 @@ async function main() {
   const structBlock = (shaders.copy.match(/struct Uniforms \{([\s\S]*?)\}/) || [])[1] || '';
   const fieldCount = (structBlock.match(/^\s*\w+: f32,$/gm) || []).length;
   // 1.3.32：legacy 曲线删除后 48 → 44（bt2446aBoost / pHDR / logPHDR / midToneLift）
-  const EXPECTED_FIELDS = 44;
+  // 1.3.34：A1/A2 输出端附加 4 字段（ditherEnabled / grainEnabled / grainAmount /
+  //   grainScale），44 → 48。写入点：computeUniformData（utils.js）。
+  const EXPECTED_FIELDS = 48;
   console.log('uniform 字段数:', fieldCount, '(期望 ' + EXPECTED_FIELDS + ')');
   if (fieldCount !== EXPECTED_FIELDS) {
     console.error('uniform 字段数异常，跳过 GPU 编译');

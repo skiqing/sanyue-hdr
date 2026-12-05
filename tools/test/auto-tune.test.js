@@ -461,17 +461,19 @@ test('行为：账本版本不匹配 → 全新账本（不继承旧所有权）
 });
 
 // ---------- v17 迁移 ----------
-test('行为：v16 → v17 只初始化账本，不动任何参数', () => {
+test('行为：v16 → v18 依次初始化账本 + 补输出端缺省，不动任何参数', () => {
   const s = S.migrateSettings({ _version: 16, deband: { threshold: 0.02 }, hdrPeakNits: 2000 });
-  assert.equal(s._version, 17);
+  assert.equal(s._version, 18);
   assert.equal(s.deband.threshold, 0.02); // 原样保留
   assert.equal(s.hdrPeakNits, 2000);
-  assert.equal(s.autoTune.version, 1);
+  assert.equal(s.autoTune.version, 1);   // v17：账本
+  assert.equal(s.dither.enabled, true);  // v18：缺省补（不覆盖显式值）
+  assert.equal(s.grain.enabled, false);
   assert.equal(s.autoTune.enabled, true);
   assert.deepEqual([...Object.keys(s.autoTune.applied)], []);
   // 幂等：再迁一次不炸不丢
   const s2 = S.migrateSettings(s);
-  assert.equal(s2._version, 17);
+  assert.equal(s2._version, 18);
   assert.equal(s2.autoTune.enabled, true);
 });
 

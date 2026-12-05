@@ -199,6 +199,46 @@
       "description": "Capability note: only applied to video, not images",
       "message": "Video only: images use a separate path and skip CAS sharpening"
    },
+   "ditherEnabled": {
+      "description": "Quality (1.3.34) \u2014 ditherEnabled",
+      "message": "Output dithering"
+   },
+   "ditherEnabledDesc": {
+      "description": "Quality (1.3.34) \u2014 ditherEnabledDesc",
+      "message": "Blue-noise dither before writing the 8bit canvas; breaks output-side banding from tone mapping (no-op on 16bit HDR canvas)"
+   },
+   "ditherVideoOnly": {
+      "description": "Quality (1.3.34) \u2014 ditherVideoOnly",
+      "message": "Video only: output-stage additions do not apply to the image path"
+   },
+   "grainEnabled": {
+      "description": "Quality (1.3.34) \u2014 grainEnabled",
+      "message": "Film grain"
+   },
+   "grainEnabledDesc": {
+      "description": "Quality (1.3.34) \u2014 grainEnabledDesc",
+      "message": "Off by default: adds texture and masks residual quantization noise; keep off for clean sources"
+   },
+   "grainVideoOnly": {
+      "description": "Quality (1.3.34) \u2014 grainVideoOnly",
+      "message": "Video only: one-shot image renders have no time base, grain would not animate"
+   },
+   "grainAmountLabel": {
+      "description": "Quality (1.3.34) \u2014 grainAmountLabel",
+      "message": "Grain amount"
+   },
+   "grainAmountDesc": {
+      "description": "Quality (1.3.34) \u2014 grainAmountDesc",
+      "message": "0–0.50 encoded-space amplitude. Recommended 0.15: visible texture without noise"
+   },
+   "grainScaleLabel": {
+      "description": "Quality (1.3.34) \u2014 grainScaleLabel",
+      "message": "Grain scale"
+   },
+   "grainScaleDesc": {
+      "description": "Quality (1.3.34) \u2014 grainScaleDesc",
+      "message": "8–64 noise texels per output pixel; larger = coarser grain; recommended 32"
+   },
    "shaderInitFailed": {
       "description": "Localized UI text (Stage 4 / P3-5)",
       "message": "Shader / pipeline init failed (see extension console)"

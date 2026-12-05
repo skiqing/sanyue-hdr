@@ -148,6 +148,18 @@
     sharpenStrengthItem: document.getElementById('sharpen-strength-item'),
     sharpenToggleItem: document.getElementById('sharpen-toggle-item'),
 
+    // 1.3.34：A1 输出抖动 + A2 胶片颗粒
+    ditherToggle: document.getElementById('dither-toggle'),
+    ditherToggleItem: document.getElementById('dither-toggle-item'),
+    grainToggle: document.getElementById('grain-toggle'),
+    grainToggleItem: document.getElementById('grain-toggle-item'),
+    grainAmount: document.getElementById('grain-amount'),
+    grainAmountValue: document.getElementById('grain-amount-value'),
+    grainAmountItem: document.getElementById('grain-amount-item'),
+    grainScale: document.getElementById('grain-scale'),
+    grainScaleValue: document.getElementById('grain-scale-value'),
+    grainScaleItem: document.getElementById('grain-scale-item'),
+
     renderScale: document.getElementById('render-scale'),
     renderScaleValue: document.getElementById('render-scale-value'),
     enhanceImages: document.getElementById('enhance-images'),
@@ -954,6 +966,17 @@
     el.sharpenStrength.value = settings.sharpen.strength;
     el.sharpenStrengthValue.textContent = settings.sharpen.strength.toFixed(2);
 
+    // 1.3.34：A1 抖动 + A2 颗粒（输出端附加，与 deband/sharpen 互斥无关）
+    el.ditherToggle.checked = settings.dither.enabled;
+    el.grainToggle.checked = settings.grain.enabled;
+    el.grainAmount.value = settings.grain.amount;
+    el.grainAmountValue.textContent = settings.grain.amount.toFixed(2);
+    el.grainScale.value = settings.grain.scale;
+    el.grainScaleValue.textContent = String(settings.grain.scale);
+    // 颗粒参数项仅颗粒开启时展开（避免两个死滑块常驻）
+    el.grainAmountItem.classList.toggle('hidden', !settings.grain.enabled);
+    el.grainScaleItem.classList.toggle('hidden', !settings.grain.enabled);
+
     // 1.3.29：HDR 源路径的说明。1.3.28 及之前这两个开关在 HDR 源上完全不执行，
     // 界面也不说 —— 用户会以为「开了没用是 bug」。现在生效了，但作用在解码前的
     // 编码值上，与 SDR 路径的位置不同，需要写明。
@@ -1405,6 +1428,33 @@
     el.sharpenToggle.addEventListener('change', () => {
       settings.sharpen.enabled = el.sharpenToggle.checked;
       updateMutexState();
+      markDirty();
+    });
+
+    // 1.3.34：A1/A2 —— 输出端附加，不参与 deband/sharpen 互斥
+    el.ditherToggle.addEventListener('change', () => {
+      settings.dither.enabled = el.ditherToggle.checked;
+      markDirty();
+    });
+
+    el.grainToggle.addEventListener('change', () => {
+      settings.grain.enabled = el.grainToggle.checked;
+      el.grainAmountItem.classList.toggle('hidden', !settings.grain.enabled);
+      el.grainScaleItem.classList.toggle('hidden', !settings.grain.enabled);
+      markDirty();
+    });
+
+    el.grainAmount.addEventListener('input', () => {
+      const v = parseFloat(el.grainAmount.value);
+      settings.grain.amount = v;
+      el.grainAmountValue.textContent = v.toFixed(2);
+      markDirty();
+    });
+
+    el.grainScale.addEventListener('input', () => {
+      const v = parseInt(el.grainScale.value, 10);
+      settings.grain.scale = v;
+      el.grainScaleValue.textContent = String(v);
       markDirty();
     });
 

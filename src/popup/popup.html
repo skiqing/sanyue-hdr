@@ -369,6 +369,43 @@
           <p class="setting-desc" data-i18n="sharpenStrengthDesc">0–1.00。推荐 **0.50**；与「去色带」互斥，建议只开一个</p>
         </div>
 
+        <!-- ★ 1.3.34：A1 输出抖动 + A2 胶片颗粒 -->
+        <div class="setting-item" id="dither-toggle-item">
+          <div class="setting-header">
+            <label for="dither-toggle" data-i18n="ditherEnabled">输出抖动</label>
+            <input type="checkbox" id="dither-toggle" style="width:auto;">
+          </div>
+          <p class="setting-desc" data-i18n="ditherEnabledDesc">推荐开启。写入 8bit 画布前加蓝噪声，打破色调映射产生的输出端台阶；16bit HDR 画布无操作</p>
+          <p class="setting-desc" data-i18n="ditherVideoOnly">仅视频：输出端附加对图片路径不生效</p>
+        </div>
+
+        <div class="setting-item" id="grain-toggle-item">
+          <div class="setting-header">
+            <label for="grain-toggle" data-i18n="grainEnabled">胶片颗粒</label>
+            <input type="checkbox" id="grain-toggle" style="width:auto;">
+          </div>
+          <p class="setting-desc" data-i18n="grainEnabledDesc">默认关闭。叠加低幅颗粒补回质感、掩盖残余量化噪声；干净片源建议保持关闭</p>
+          <p class="setting-desc" data-i18n="grainVideoOnly">仅视频：一次性渲染的图片没有时基，颗粒不游动，效果接近噪声</p>
+        </div>
+
+        <div class="setting-item hidden" id="grain-amount-item">
+          <div class="setting-header">
+            <label for="grain-amount" data-i18n="grainAmountLabel">颗粒幅度</label>
+            <span class="setting-value" id="grain-amount-value">0.15</span>
+          </div>
+          <input type="range" id="grain-amount" value="0.15" data-range="grainAmount">
+          <p class="setting-desc" data-i18n="grainAmountDesc">0–0.50（编码空间幅度）。推荐 **0.15**：中间调约 ±4 码值，质感可见但不过噪</p>
+        </div>
+
+        <div class="setting-item hidden" id="grain-scale-item">
+          <div class="setting-header">
+            <label for="grain-scale" data-i18n="grainScaleLabel">颗粒粗细</label>
+            <span class="setting-value" id="grain-scale-value">32</span>
+          </div>
+          <input type="range" id="grain-scale" value="32" data-range="grainScale">
+          <p class="setting-desc" data-i18n="grainScaleDesc">8–64（噪声纹素 : 输出像素）。越大颗粒越粗；推荐 **32**（约等于一个输出像素一粒）</p>
+        </div>
+
         <div class="subsection-title" data-i18n="performanceSection">性能</div>
 
         <div class="setting-item">
