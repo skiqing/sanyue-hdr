@@ -471,6 +471,26 @@
       "description": "Diagnostics (1.2.38)",
       "message": "Last save"
    },
+   "diagAutoTuneMaster": {
+      "description": "Diagnostics (1.3.34)",
+      "message": "Auto-tune"
+   },
+   "diagAutoTune": {
+      "description": "Diagnostics (1.3.34)",
+      "message": "Recent write"
+   },
+   "diagAutoTuneOff": {
+      "description": "Diagnostics (1.3.34)",
+      "message": "Off"
+   },
+   "diagAutoTuneIdle": {
+      "description": "Diagnostics (1.3.34)",
+      "message": "On · no writes yet"
+   },
+   "diagAutoTuneUndo": {
+      "description": "Diagnostics (1.3.34)",
+      "message": "Undo"
+   },
    "diagUnknown": {
       "description": "Diagnostics (1.2.38)",
       "message": "—"

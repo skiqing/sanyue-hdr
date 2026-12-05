@@ -56,6 +56,9 @@
     diagErrorRow: document.getElementById('diag-error-row'),
     diagCopy: document.getElementById('diag-copy'),
     diagSave: document.getElementById('diag-save'),
+    autoTuneToggle: document.getElementById('auto-tune-toggle'),
+    diagAutoTune: document.getElementById('diag-auto-tune'),
+    diagAutoTuneUndo: document.getElementById('diag-auto-tune-undo'),
     hdrToggle: document.getElementById('hdr-toggle'),
     modeCards: document.querySelectorAll('.mode-card'),
     presetList: document.getElementById('preset-list'),
@@ -172,6 +175,8 @@
   // 1.2.39：state = idle | ok | timeout | no_receiver | unsupported
   let lastConn = { state: 'idle', version: '' };
   let lastSave = { state: 'idle', text: '' };
+  // 自动调参：最近一次写入的账本（撤销按钮的数据源，随 GET_STATUS 刷新）
+  let lastAutoTuneApplied = null;
   // P0-4：读取失败时禁止写盘，避免覆盖用户配置。
   // 1.3.12：初值改为 true —— 监听器现在先于 loadSettings 绑定，
   //   「加载尚未完成」这段窗口里同样不能写盘，否则会用默认值盖掉真实配置。
@@ -292,12 +297,14 @@
       if (!response || !response.settings) throw new Error('空设置响应');
       settings = normalize(response.settings);
       settingsLoadFailed = false;
+      if (el.autoTuneToggle) el.autoTuneToggle.checked = !!settings.autoTune.enabled;
     } catch (e) {
       // P0-4：加载失败时只展示默认值用于阅读，禁止任何写盘路径，
       // 否则一次瞬时故障就会把 storage 里的真实配置覆盖成默认值。
       console.error('Failed to load settings:', e);
       settingsLoadFailed = true;
       settings = HDRSettings.deepClone(DEFAULT_SETTINGS);
+      if (el.autoTuneToggle) el.autoTuneToggle.checked = true;
     }
     if (_dirtyVersion !== dirtyAtStart) {
       // 加载期间用户已经改过参数：保留界面上的值，不去覆盖，也不谎报「已保存」。
@@ -1099,6 +1106,25 @@
   // 滑块就把参数改了，还会触发「松手即保存」直接落盘。
   // 现在不挂 wheel、也不 preventDefault —— 滚轮只负责滚动页面。
 
+  // 自动调参撤销（§4.6）：previous 写回 + applied 移除。
+  // 走用户保存路径（SET_SETTINGS → applyUserDiff），所有权按 diff 语义
+  // 重判 —— 改回默认值归还所有权，非默认值记为用户手调，语义自洽。
+  // previous 为 undefined 的字段（如峰值原本缺失→修复为 1000）写回后
+  // normalize 仍会落回默认值，效果等同清除记录，但 applied 已被移除。
+  async function undoAutoTune() {
+    const applied = lastAutoTuneApplied && lastAutoTuneApplied.applied;
+    if (!applied || !Object.keys(applied).length) return;
+    const prev = (lastAutoTuneApplied.previous || {});
+    for (const field of Object.keys(applied)) {
+      if (field === 'deband.threshold') settings.deband.threshold = prev[field];
+      else if (field === 'hdrPeakNits') settings.hdrPeakNits = prev[field];
+    }
+    settings.autoTune = { ...(settings.autoTune || {}), applied: {} };
+    lastAutoTuneApplied = null;
+    await save();
+    renderDiagnostics();
+  }
+
   function setupListeners() {
     // 自动调参（§4.3）：service worker 直写 storage 绕过 popup。popup 打开期间
     // 若内存副本陈旧，用户一点保存就会把自动调参静默回滚 —— 监听外部写盘：
@@ -1128,6 +1154,31 @@
     // 复制诊断只读不写盘，不属于「设置入口」，不会与护栏②的单入口规则冲突
     if (el.diagCopy) {
       el.diagCopy.addEventListener('click', () => { copyDiagnostics(); });
+    }
+
+    // 自动调参撤销（§4.6）：previous 写回 + applied 移除。走用户保存路径
+    // （SET_SETTINGS → applyUserDiff），所有权按 diff 语义重判：改回默认
+    // 值归还所有权，非默认值记为用户手调 —— 与用户手动改值的后果一致。
+    if (el.diagAutoTuneUndo) {
+      el.diagAutoTuneUndo.addEventListener('click', () => { undoAutoTune(); });
+    }
+
+    // 自动调参总开关：以 storage 现值为准（popup 内存副本可能陈旧），
+    // 只翻 enabled，其余字段原样回传，走用户保存路径。
+    if (el.autoTuneToggle) {
+      el.autoTuneToggle.addEventListener('change', async () => {
+        const want = el.autoTuneToggle.checked;
+        try {
+          const stored = await chrome.storage.local.get('hdr_vision_global');
+          const fresh = HDRSettings.normalizeSettings(stored.hdr_vision_global || {});
+          fresh.autoTune = { ...fresh.autoTune, enabled: want };
+          settings = fresh;
+          await save();
+        } catch (e) {
+          console.error('自动调参开关切换失败:', e);
+          el.autoTuneToggle.checked = !want; // UI 回滚，不留假状态
+        }
+      });
     }
 
     el.hdrToggle.addEventListener('change', async () => {
@@ -1995,6 +2046,7 @@
     // ⑧ 自动调参（§4.6）：账本来自内容脚本侧 settings.autoTune（随 GET_STATUS
     //   的 diag 回来）。静默的参数改动不可接受 —— 这一行让每次自动写入可见：
     //   写了什么、从什么改成什么。关闭态也要显示，否则用户不知道它存在。
+    //   lastAutoTuneApplied 供「撤销」按钮使用（previous 写回 + applied 移除）。
     const at = diag && diag.autoTune;
     let autoText = '';
     if (at) {
@@ -2011,7 +2063,8 @@
         autoText = parts.join(' · ');
       }
     }
-    add('diagAutoTune', tr('diagAutoTune', '自动调参'), autoText, { hideIfEmpty: false });
+    lastAutoTuneApplied = at && at.applied && Object.keys(at.applied).length ? at : null;
+    add('diagAutoTune', tr('diagAutoTune', '最近写入'), autoText, { hideIfEmpty: false });
 
     // ⑨ 最近保存：本地状态，不依赖内容脚本
     add('diagSave', tr('diagSave', '最近保存'),
@@ -2029,6 +2082,11 @@
       if (row.rowId && el[row.rowId]) {
         el[row.rowId].classList.toggle('hidden', !row.value);
       }
+    }
+    // 撤销按钮只在「有写入记录」时出现（记录来自内容脚本账本，
+    // buildDiagRows 已暂存到 lastAutoTuneApplied）
+    if (el.diagAutoTuneUndo) {
+      el.diagAutoTuneUndo.classList.toggle('hidden', !lastAutoTuneApplied);
     }
   }
 

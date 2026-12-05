@@ -471,6 +471,26 @@
       "description": "Diagnostics (1.2.38)",
       "message": "最近保存"
    },
+   "diagAutoTuneMaster": {
+      "description": "Diagnostics (1.3.34)",
+      "message": "自动调参"
+   },
+   "diagAutoTune": {
+      "description": "Diagnostics (1.3.34)",
+      "message": "最近写入"
+   },
+   "diagAutoTuneOff": {
+      "description": "Diagnostics (1.3.34)",
+      "message": "已关闭"
+   },
+   "diagAutoTuneIdle": {
+      "description": "Diagnostics (1.3.34)",
+      "message": "开启 · 暂无写入记录"
+   },
+   "diagAutoTuneUndo": {
+      "description": "Diagnostics (1.3.34)",
+      "message": "撤销"
+   },
    "diagUnknown": {
       "description": "Diagnostics (1.2.38)",
       "message": "—"

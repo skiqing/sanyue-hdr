@@ -74,6 +74,9 @@ const core = read('src/content/core.js');
 const sw = read('src/background/service-worker.js');
 const renderers = read('src/content/renderers.js');
 const popup = read('src/popup/popup.js');
+const html = read('src/popup/popup.html');
+const localeEn = read('_locales/en/messages.json');
+const localeZh = read('_locales/zh_CN/messages.json');
 
 // ---------- 分型矩阵 ----------
 test('行为：分型：证据不足 / 非法输入一律 nominal', () => {
@@ -535,4 +538,49 @@ test('行为：自动写过 → 用户改回默认 → applied 清除 → 下次
 
 test('行为：SW applyUserDiff 改回默认时清除 applied（锚点）', () => {
   assert.match(sw, /delete ledger\.applied\[key\];/);
+});
+
+// ---------- 缺口补齐：撤销按钮 + 总开关 + i18n ----------
+test('行为：popup.html 有自动调参开关行与撤销按钮', () => {
+  assert.match(html, /id="auto-tune-toggle"/);
+  assert.match(html, /id="diag-auto-tune"/);
+  assert.match(html, /id="diag-auto-tune-undo"/);
+  assert.match(html, /data-i18n="diagAutoTuneMaster"/);
+});
+
+test('行为：el 映射覆盖三个新元素（此前 diagAutoTune 无映射，行从未渲染）', () => {
+  assert.match(popup, /autoTuneToggle: document\.getElementById\('auto-tune-toggle'\)/);
+  assert.match(popup, /diagAutoTune: document\.getElementById\('diag-auto-tune'\)/);
+  assert.match(popup, /diagAutoTuneUndo: document\.getElementById\('diag-auto-tune-undo'\)/);
+});
+
+test('行为：撤销 = previous 写回 + applied 移除，走用户保存路径', () => {
+  assert.match(popup, /async function undoAutoTune/);
+  assert.match(popup, /settings\.deband\.threshold = prev\[field\]/);
+  assert.match(popup, /settings\.autoTune = \{ \.\.\.\(settings\.autoTune/);
+  assert.match(popup, /applied: \{\}/);
+  assert.match(popup, /el\.diagAutoTuneUndo\.addEventListener\('click'/);
+});
+
+test('行为：总开关以 storage 现值为准切换，失败回滚 UI', () => {
+  assert.match(popup, /el\.autoTuneToggle\.addEventListener\('change'/);
+  assert.match(popup, /chrome\.storage\.local\.get\('hdr_vision_global'\)/);
+  assert.match(popup, /fresh\.autoTune = \{ \.\.\.fresh\.autoTune, enabled: want \}/);
+  assert.match(popup, /el\.autoTuneToggle\.checked = !want/);
+});
+
+test('行为：loadSettings 同步总开关状态（成功与失败两路径）', () => {
+  assert.match(popup, /el\.autoTuneToggle\.checked = !!settings\.autoTune\.enabled/);
+  assert.match(popup, /el\.autoTuneToggle\.checked = true;/);
+});
+
+test('行为：renderDiagnostics 按账本切换撤销按钮可见性', () => {
+  assert.match(popup, /el\.diagAutoTuneUndo\.classList\.toggle\('hidden', !lastAutoTuneApplied\)/);
+});
+
+test('行为：i18n 键进两个 locale 文件', () => {
+  for (const key of ['diagAutoTuneMaster', 'diagAutoTune', 'diagAutoTuneOff', 'diagAutoTuneIdle', 'diagAutoTuneUndo']) {
+    assert.match(localeEn, new RegExp('"' + key + '"'));
+    assert.match(localeZh, new RegExp('"' + key + '"'));
+  }
 });

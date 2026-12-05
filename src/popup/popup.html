@@ -47,6 +47,15 @@
         <div class="diag-row diag-row-error hidden" id="diag-error-row">
           <span data-i18n="diagPipeline">管线错误</span><b id="diag-error">—</b>
         </div>
+        <div class="diag-row">
+          <span data-i18n="diagAutoTuneMaster">自动调参</span>
+          <label class="switch"><input type="checkbox" id="auto-tune-toggle"><span class="slider"></span></label>
+        </div>
+        <div class="diag-row">
+          <span data-i18n="diagAutoTune">最近写入</span><b id="diag-auto-tune">—</b>
+          <button class="ghost-btn mini hidden" id="diag-auto-tune-undo" type="button"
+                  data-i18n="diagAutoTuneUndo">撤销</button>
+        </div>
         <div class="diag-row"><span data-i18n="diagSave">最近保存</span><b id="diag-save">—</b></div>
         <button class="ghost-btn mini diag-copy" id="diag-copy" type="button"
                 data-i18n="diagCopy">复制诊断</button>
