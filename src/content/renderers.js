@@ -319,10 +319,11 @@ class VideoRenderer {
     }
 
     this._createUniformBuffer();
-    // ★ 1.3.35：探针管线在 setup 期预建 —— 此时还没起播，同步编译几毫秒无感；
-    //   等到 T+10s 首探再建，就是在播放中的渲染主线程上编译（P4-1 同类卡顿）。
+    // ★ 1.3.35：探针管线在 setup 期预建 —— 构建走 createPipelineCheckedAsync
+    //   （与主管线同口径），不在 setup 同步编译，也不留到 T+10s 首探在播放中的
+    //   渲染主线程上首次编译。失败只是「本次无读数」，探针本体自己降级停用。
     if (this.settings?.autoTune?.enabled !== false) {
-      try { this.shared.getNoiseProbePipeline(this.useExternalTexture); } catch {}
+      try { void this.shared.getNoiseProbePipeline(this.useExternalTexture); } catch {}
     }
     this._updateCanvasSize();
 
@@ -397,17 +398,19 @@ class VideoRenderer {
     });
   }
 
-  // nijiLucidCanvas（第三方 overlay）在场时，copy 路径拷的就是它 —— 尺寸以它为准。
-  //   三处消费者（目标尺寸 / 画布尺寸 / 上传量估算）共用一份，避免「overlay 在场
-  //   但某处仍按 video 尺寸算」这类只在一处发生的分叉。
-  _nijiSourceWH() {
+  // 源尺寸（nijiLucidCanvas 在场时 copy 路径拷的就是它 —— 以它为准，否则回退
+  //   video 尺寸）。三处消费者（目标尺寸 / 画布尺寸 / 上传量估算）共用一份，
+  //   避免「overlay 在场但某处仍按 video 尺寸算」这类只在一处发生的分叉。
+  //   1.5.0：返回形状与 _getTargetSize 对齐（{width, height}）—— 两个尺寸
+  //   helper 不再各用一套键名，调用点解构不再做 w↔width 映射。
+  _sourceSize() {
     const n = this.nijiLucidCanvas;
-    if (n) return { w: n.width, h: n.height };
-    return { w: this.video?.videoWidth || 0, h: this.video?.videoHeight || 0 };
+    if (n) return { width: n.width, height: n.height };
+    return { width: this.video?.videoWidth || 0, height: this.video?.videoHeight || 0 };
   }
 
   _getTargetSize() {
-    const { w: srcW, h: srcH } = this._nijiSourceWH();
+    const { width: srcW, height: srcH } = this._sourceSize();
     if (!srcW || !srcH) return { width: 0, height: 0 };
 
     // ★ 1.2.51：画布不必比「它在屏幕上实际占的像素」更大。
@@ -578,7 +581,7 @@ class VideoRenderer {
   // 跑不起来时返回 null（不是 0）—— 0 是「数过了，没有」，两者不能混。
   async _probePadStrip(dir) {
     const shared = this.shared;
-    const pipeline = shared.getProbePipeline(this.useExternalTexture);
+    const pipeline = await shared.getProbePipeline(this.useExternalTexture);
     if (!pipeline) return null;
     const W = PAD_PROBE_COLS;
     const H = PAD_PROBE_ROWS;
@@ -703,7 +706,7 @@ class VideoRenderer {
     // P2-8：共享轮询结果，缺少 resize 时也能发现 overlay canvas
     this.nijiLucidCanvas = pollNijiLucid();
 
-    const { w: srcW, h: srcH } = this._nijiSourceWH();
+    const { width: srcW, height: srcH } = this._sourceSize();
     if (!srcW || !srcH) return;
 
     const videoRect = video.getBoundingClientRect();
@@ -1000,7 +1003,7 @@ class VideoRenderer {
     if (this.destroyed || this.failed) return null;
     const shared = this.shared;
     if (!shared || shared._disposed) return null;
-    const pipeline = shared.getProbePipeline(this.useExternalTexture);
+    const pipeline = await shared.getProbePipeline(this.useExternalTexture);
     if (!pipeline) return null;
 
     const W = NOISE_PROBE_TILE;   // 与 getProbeTargets() 的纹理尺寸同一常量
@@ -1565,7 +1568,7 @@ class VideoRenderer {
       // 快照纹理固定 rgba8unorm（2D canvas 是 8bit）
       return Math.round((width * height * 4 / 1048576) * 10) / 10;
     }
-    const { w: srcW, h: srcH } = this._nijiSourceWH();
+    const { width: srcW, height: srcH } = this._sourceSize();
     if (!(srcW > 0 && srcH > 0)) return 0;
     const bytesPerPixel = this.hdrMode > 0 ? 8 : 4;
     return Math.round((srcW * srcH * bytesPerPixel / 1048576) * 10) / 10;
@@ -1927,7 +1930,7 @@ class VideoRenderer {
     if (this.destroyed || this.failed) return;
     const shared = this.shared;
     if (!shared || shared._disposed) return;
-    const pipeline = shared.getNoiseProbePipeline(this.useExternalTexture);
+    const pipeline = await shared.getNoiseProbePipeline(this.useExternalTexture);
     if (!pipeline) {
       this._noiseProbeBroken = true;   // 管线缺失 = 结构性失败，本页停用
       return;

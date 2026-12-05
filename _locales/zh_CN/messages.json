@@ -223,6 +223,10 @@
       "description": "Quality (1.3.36) — denoiseAutoApplied",
       "message": "源噪声 {score} → 去噪 {strength}"
    },
+   "denoiseAutoAppliedP90": {
+      "description": "Quality (1.5.0) — denoiseAutoAppliedP90（带 p90 读数时）",
+      "message": "源噪声 {score}（p90 {p90}）→ 去噪 {strength}"
+   },
    "ditherEnabled": {
       "description": "Quality (1.3.34) \u2014 ditherEnabled",
       "message": "输出抖动"

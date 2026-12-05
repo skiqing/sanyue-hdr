@@ -76,11 +76,15 @@ test('行为：诊断行 —— denoise.strength 带噪声读数时用人话格�
   // 带读数：源噪声 x → 去噪 y（tf 占位符插值，locale 键真用）
   const rowStart = popup.indexOf("const parts = Object.keys(at.applied).map((field)");
   assert.ok(rowStart >= 0, '诊断行组装代码必须存在');
-  const rowSrc = popup.slice(rowStart, rowStart + 1400);
+  const rowSrc = popup.slice(rowStart, rowStart + 2200);
   assert.match(rowSrc, /field === 'denoise\.strength' && at\.noise/,
     'denoise.strength 分支要读 at.noise 读数');
-  assert.match(rowSrc, /tf\('denoiseAutoApplied', '源噪声 \{score\} → 去噪 \{strength\}',/,
-    '走 tf 占位符插值（locale 键真用）');
+  assert.match(rowSrc, /tf\(hasP90 \? 'denoiseAutoAppliedP90' : 'denoiseAutoApplied',/,
+    'p90 有读数用 P90 模板、无读数回退旧模板（locale 键真用）');
+  assert.match(rowSrc, /'源噪声 \{score\}（p90 \{p90\}）→ 去噪 \{strength\}'/,
+    'P90 模板带 {p90} 占位符');
+  assert.match(rowSrc, /vars\.p90 = at\.noise\.p90;/,
+    'p90 只在有读数时进插值变量（没有时 {p90} 不能留成字面量）');
   // 无读数（旧脚本/探针未跑）→ 退回通用 field: from→to 格式
   assert.match(rowSrc, /return field \+ ': ' \+ \(from === undefined \? '缺失' : from\) \+ '→' \+ to;/,
     '无读数退回通用格式');
@@ -118,9 +122,10 @@ test('行为：controller diag.autoTune 带 noise 读数（只读展示，整体
 });
 
 // ---------- i18n ----------
-test('行为：六键进两个 locale', () => {
+test('行为：七键进两个 locale', () => {
   for (const key of ['denoiseEnabled', 'denoiseEnabledDesc', 'denoiseVideoOnly',
-    'denoiseStrengthLabel', 'denoiseStrengthDesc', 'denoiseAutoApplied']) {
+    'denoiseStrengthLabel', 'denoiseStrengthDesc', 'denoiseAutoApplied',
+    'denoiseAutoAppliedP90']) {
     assert.ok(localeEn.includes(`"${key}"`), `en 缺 ${key}`);
     assert.ok(localeZh.includes(`"${key}"`), `zh_CN 缺 ${key}`);
   }
@@ -128,5 +133,7 @@ test('行为：六键进两个 locale', () => {
   for (const loc of [localeEn, localeZh]) {
     assert.match(loc, /"denoiseAutoApplied": \{[\s\S]*?\{score\}[^\n]*\{strength\}/,
       'denoiseAutoApplied 必须带 {score}/{strength} 占位符');
+    assert.match(loc, /"denoiseAutoAppliedP90": \{[\s\S]*?\{score\}[^\n]*\{p90\}[^\n]*\{strength\}/,
+      'denoiseAutoAppliedP90 必须带 {score}/{p90}/{strength} 占位符');
   }
 });

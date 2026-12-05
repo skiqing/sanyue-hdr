@@ -91,8 +91,18 @@ test('行为：探针每像素 3×3 luma 采样，metric = 平均绝对偏差写
 });
 
 test('行为：探针管线输出格式是 rgba16float（8bit 会把干净源读数压成 0/1）', () => {
-  assert.match(sharedSrc, /entryPoint: 'noiseProbeMain',[\s\S]{0,40}?format: 'rgba16float' \}\]/,
-    'shared-resources 的探针管线必须输出 rgba16float');
+  // 1.5.0：描述符从两个 getter 抽进共用构建器 _buildProbePipeline（异步编译），
+  // rgba16float 断言跟着搬到构建器体内；入口点名仍在 getNoiseProbePipeline 的
+  // 实参里（构建器按 entryPoint 参数实例化两个探针）。
+  const builderAt = sharedSrc.indexOf('async _buildProbePipeline(');
+  assert.ok(builderAt >= 0, '共用构建器 _buildProbePipeline 必须存在');
+  const builderEnd = sharedSrc.indexOf('getProbePipeline(useExternal)', builderAt);
+  assert.ok(builderEnd > builderAt, '构建器后要有 getProbePipeline');
+  assert.match(sharedSrc.slice(builderAt, builderEnd),
+    /targets: \[\{ format: 'rgba16float' \}\]/,
+    '探针管线必须输出 rgba16float');
+  assert.match(sharedSrc, /'noiseShaderModuleExt' : 'noiseShaderModuleCopy', 'noiseProbeMain',/,
+    '噪声探针入口 = noiseProbeMain（构建器实参）');
   assert.match(sharedSrc, /\/\/ ★ 1\.3\.35（D1 v2）：噪声探针管线/, '探针与校准探针共用说明在位');
 });
 

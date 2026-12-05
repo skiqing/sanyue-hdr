@@ -5076,8 +5076,7 @@ test('1.2.58 契约：续订写在 catch 之后，诊断能回答「谁没出帧
 test('1.2.59 行为：uploadMB 按路径算 —— external 0，snapshot 画布尺寸，copy 源尺寸', () => {
   const R = loadRenderRuntime();
   const calc = R.VideoRenderer.prototype._estimateUploadMB;
-  // _estimateUploadMB 经 _nijiSourceWH 取尺寸（overlay 在场以它为准）——
-  // 假对象必须带上这个方法，否则 this._nijiSourceWH is not a function。
+  // _estimateUploadMB 经 _sourceSize 取尺寸（overlay 在场以它为准）——
   // 直接借真实原型方法，不在测试里手抄一份逻辑：抄一份就会与生产漂移，
   // 测试仍然绿而真实取值路径已经不同（这是「假对象」最典型的失真方式）。
   const mk = (over) => Object.assign(

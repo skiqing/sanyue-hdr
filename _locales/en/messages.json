@@ -223,6 +223,10 @@
       "description": "Quality (1.3.36) \u2014 denoiseAutoApplied",
       "message": "source noise {score} \u2192 denoise {strength}"
    },
+   "denoiseAutoAppliedP90": {
+      "description": "Quality (1.5.0) \u2014 denoiseAutoAppliedP90 (shown when a p90 reading is available)",
+      "message": "source noise {score} (p90 {p90}) \u2192 denoise {strength}"
+   },
    "ditherEnabled": {
       "description": "Quality (1.3.34) \u2014 ditherEnabled",
       "message": "Output dithering"

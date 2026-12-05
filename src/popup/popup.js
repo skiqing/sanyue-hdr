@@ -2148,10 +2148,21 @@
           if (field === 'denoise.strength' && at.noise
             && typeof at.noise.score === 'number' && isFinite(at.noise.score)) {
             const to = at.applied[field];
+            // 1.5.0：p90 有读数时一起显示 —— median 与 p90 的差距是「整帧均匀
+            //   噪声」与「字幕/台标局部污染」的唯一区分手段，渲染器算好、controller
+            //   整体转发到这里，没有理由再藏起来。无 p90（旧脚本/读数未带）回退
+            //   旧模板，{p90} 不会被 tf 插值成字面量。
+            const hasP90 = typeof at.noise.p90 === 'number' && isFinite(at.noise.p90);
+            const vars = { score: at.noise.score, strength: Number(to).toFixed(2) };
+            if (hasP90) vars.p90 = at.noise.p90;
             return typeof tf === 'function'
-              ? tf('denoiseAutoApplied', '源噪声 {score} → 去噪 {strength}',
-                  { score: at.noise.score, strength: Number(to).toFixed(2) })
-              : ('源噪声 ' + at.noise.score + ' → 去噪 ' + Number(to).toFixed(2));
+              ? tf(hasP90 ? 'denoiseAutoAppliedP90' : 'denoiseAutoApplied',
+                  hasP90 ? '源噪声 {score}（p90 {p90}）→ 去噪 {strength}'
+                         : '源噪声 {score} → 去噪 {strength}',
+                  vars)
+              : (hasP90
+                ? '源噪声 ' + at.noise.score + '（p90 ' + at.noise.p90 + '）→ 去噪 ' + Number(to).toFixed(2)
+                : '源噪声 ' + at.noise.score + ' → 去噪 ' + Number(to).toFixed(2));
           }
           const from = at.previous[field];
           const to = at.applied[field];

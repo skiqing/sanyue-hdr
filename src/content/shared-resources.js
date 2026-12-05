@@ -174,29 +174,60 @@ class SharedVideoResources {
   }
 
   // ★ 校准探测：输出到离屏 rgba16float（与显示画布无关，始终可用）
-  getProbePipeline(useExternal) {
+  //   1.5.0：构建改走 createPipelineCheckedAsync（与主管线 _buildPath 同口径），
+  //   不再在调用方（setup 预建 / 播放中首次探针）同步编译。Promise 缓存 +
+  //   一次重试额度：编译失败回滚、下次请求再试，两次都失败才认定本页停用。
+  async _buildProbePipeline(key, useExternal, moduleKey, entryPoint, label) {
+    if (this._disposed) return null;
+    if (!this._probeBuilds) this._probeBuilds = {};
+    if (this._probeBroken[key]) return null;
+    if (this._probeBuilds[key]) return this._probeBuilds[key];
+    const attempt = (this._probeRetries[key] = (this._probeRetries[key] || 0) + 1);
+    if (attempt > 2) {
+      this._probeBroken[key] = true;
+      console.warn('[HDR Vision] ' + label + ' 管线连续编译失败，本页不再尝试');
+      return null;
+    }
+    const build = (async () => {
+      try {
+        const module = this[moduleKey];
+        const layout = useExternal ? this.pipelineLayoutExternal : this.pipelineLayoutCopy;
+        const pipeline = await createPipelineCheckedAsync(this.device, {
+          layout,
+          vertex: { module, entryPoint: 'vertexMain' },
+          fragment: {
+            module,
+            entryPoint,
+            targets: [{ format: 'rgba16float' }],
+          },
+          primitive: { topology: 'triangle-list' },
+        }, label);
+        if (this._disposed) return null;
+        if (pipeline && !invalidPipelines.has(pipeline)) {
+          this[key] = pipeline;
+          return pipeline;
+        }
+        this[key] = null;
+        return null;
+      } catch (e) {
+        console.warn('[HDR Vision] ' + label + ' 管线创建失败:', e && e.message ? e.message : e);
+        this[key] = null;
+        return null;
+      }
+    })();
+    // 失败清 Promise 缓存：下次请求还能再试一次（额度由 attempt 计数管）
+    build.then((p) => { if (!p) this._probeBuilds[key] = null; });
+    this._probeBuilds[key] = build;
+    return build;
+  }
+
+  // 已建好的管线直接返回（缓存命中路径，不重复走构建）
+  async getProbePipeline(useExternal) {
     const key = useExternal ? '_probePipelineExt' : '_probePipelineCopy';
-    if (this[key] !== undefined) {
-      return (this[key] && !invalidPipelines.has(this[key])) ? this[key] : null;
-    }
-    try {
-      const module = useExternal ? this.shaderModuleExternal : this.shaderModuleCopy;
-      const layout = useExternal ? this.pipelineLayoutExternal : this.pipelineLayoutCopy;
-      this[key] = createPipelineChecked(this.device, {
-        layout,
-        vertex: { module, entryPoint: 'vertexMain' },
-        fragment: {
-          module,
-          entryPoint: 'fragmentMain',
-          targets: [{ format: 'rgba16float' }],
-        },
-        primitive: { topology: 'triangle-list' },
-      }, useExternal ? 'probe/external' : 'probe/copy');
-    } catch (e) {
-      console.warn('[HDR Vision] Probe pipeline creation failed:', e);
-      this[key] = null;
-    }
-    return this[key];
+    if (this[key] && !invalidPipelines.has(this[key])) return this[key];
+    return this._buildProbePipeline(key, useExternal,
+      useExternal ? 'shaderModuleExt' : 'shaderModuleCopy', 'fragmentMain',
+      useExternal ? 'probe/external' : 'probe/copy');
   }
 
   getProbeTargets() {
@@ -220,29 +251,12 @@ class SharedVideoResources {
   //   32×32 rgba16float 纹理与回读缓冲 —— withProbeLock 已把它们串行化，
   //   两个探针不会同时写同一张纹理。输出格式必须 rgba16float（§shaders.js：
   //   8bit 会把干净源的 0.5~1.5 码值读数压成 0/1）。
-  getNoiseProbePipeline(useExternal) {
+  async getNoiseProbePipeline(useExternal) {
     const key = useExternal ? 'noiseProbePipelineExt' : 'noiseProbePipelineCopy';
-    if (this[key] !== undefined) {
-      return (this[key] && !invalidPipelines.has(this[key])) ? this[key] : null;
-    }
-    try {
-      const module = useExternal ? this.noiseShaderModuleExt : this.noiseShaderModuleCopy;
-      const layout = useExternal ? this.pipelineLayoutExternal : this.pipelineLayoutCopy;
-      this[key] = createPipelineChecked(this.device, {
-        layout,
-        vertex: { module, entryPoint: 'vertexMain' },
-        fragment: {
-          module,
-          entryPoint: 'noiseProbeMain',
-          targets: [{ format: 'rgba16float' }],
-        },
-        primitive: { topology: 'triangle-list' },
-      }, useExternal ? 'noise/ext' : 'noise/copy');
-    } catch (e) {
-      console.warn('[HDR Vision] Noise probe pipeline creation failed:', e);
-      this[key] = null;
-    }
-    return this[key];
+    if (this[key] && !invalidPipelines.has(this[key])) return this[key];
+    return this._buildProbePipeline(key, useExternal,
+      useExternal ? 'noiseShaderModuleExt' : 'noiseShaderModuleCopy', 'noiseProbeMain',
+      useExternal ? 'noise/ext' : 'noise/copy');
   }
 
   // P2-2：读取管线时容忍「异步校验判失效」——重建一次，避免一次驱动抖动
