@@ -74,8 +74,8 @@ const manifest = JSON.parse(read('manifest.json'));
 
 // ---------- P0-2：单一来源 ----------
 test('schema 版本与默认值自洽', () => {
-  assert.equal(S.CURRENT_SETTINGS_VERSION, 18);
-  assert.equal(S.DEFAULT_SETTINGS._version, 18);
+  assert.equal(S.CURRENT_SETTINGS_VERSION, 19);
+  assert.equal(S.DEFAULT_SETTINGS._version, 19);
   assert.equal(S.DEFAULT_SETTINGS.presetByMode.bt2446a, 'highDynamic');
   assert.equal(S.DEFAULT_SETTINGS.bt2446a.targetWhite, 1.4);
   assert.equal(S.DEFAULT_SETTINGS.outputGain, 1.0);
@@ -122,7 +122,7 @@ test('v12 → v13：旧默认 sdr / 被夹过的 1.25 被修正', () => {
   assert.equal(s.canvasMode, 'auto');
   assert.equal(s.bt2446a.targetWhite, 1.4);
   assert.equal(s.bt2446a.targetMid, 0.50);
-  assert.equal(s._version, 18);
+  assert.equal(s._version, 19);
 });
 
 test('v12 → v13：手调过的白点不被覆盖', () => {
@@ -161,7 +161,7 @@ test('v5 老配置链式迁移到当前版本且幂等', () => {
     presetByMode: { bt2446a: 'faithful' },
     bt2446a: { peakBrightness: 1.7, boost: 1, midToneLift: 0.35 },
   });
-  assert.equal(once._version, 18);
+  assert.equal(once._version, 19);
   const twice = S.migrateSettings(once);
   assert.deepEqual(twice, once);
 });
@@ -173,7 +173,7 @@ test('v13 → v14：twoLayer 指针改指 highDynamic，观感值原样保留', 
     presetByMode: { power: 'standard', bt2446a: 'twoLayer' },
     bt2446a: { exposure: 0, saturation: 1.12, targetWhite: 1.45, targetMid: 0.48 },
   });
-  assert.equal(s._version, 18);
+  assert.equal(s._version, 19);
   assert.equal(s.presetByMode.bt2446a, 'highDynamic');
   assert.equal(s.presetByMode.power, 'standard', '另一个模式的指针不应被动');
   assert.equal(s.bt2446a.targetWhite, 1.45, '观感应保留，不回灌 1.40');
@@ -546,8 +546,9 @@ test('P3-1 / P3-2：fragment 与 uniform/LUT 单一来源', () => {
   // 1.3.32：删掉 legacy 曲线的四个字段（bt2446aBoost/pHDR/logPHDR/midToneLift），48 → 44。
   // 1.3.34：加 A1/A2 输出端附加四个字段（ditherEnabled/grainEnabled/grainAmount/
   //   grainScale），44 → 48。写入点在 computeUniformData（utils.js 单源）。
+  // 1.3.35：加 B1 前置去噪两个字段（denoiseEnabled/denoiseStrength），48 → 50。
   // 这个数是有意冻结的：加减字段必须同时确认着色器结构体与所有写入点。
-  assert.equal((fields.match(/'/g) || []).length / 2, 48);
+  assert.equal((fields.match(/'/g) || []).length / 2, 50);
   assert.ok(!/out\[\d+\]/.test(content));
   assert.ok(content.includes('out[U.outputGain]'));
   assert.ok(content.includes('${LUT_SIZE}.0'));
@@ -2609,7 +2610,7 @@ test('P3-7 行为：v7 旧配置的取帧方式经完整迁移链抬到 auto 且
   assert.equal(s.cropTopPx, 3);
   const s2 = S.migrateSettings(s);
   assert.equal(s2.capturePath, 'auto');
-  assert.equal(s._version, 18);
+  assert.equal(s._version, 19);
 });
 
 test('P3-7 行为：非法枚举值退回默认，合法枚举值保留', () => {

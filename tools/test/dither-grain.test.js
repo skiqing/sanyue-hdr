@@ -148,9 +148,9 @@ test('行为：RANGES 域 —— grainAmount 0~0.5 / grainScale 8~64', () => {
   assert.equal(S.RANGES.grainScale.max, 64);
 });
 
-test('行为：v18 迁移只补缺省，不动既有参数', () => {
+test('行为：v19 迁移只补缺省，不动既有参数', () => {
   const s = S.migrateSettings({ _version: 17, deband: { threshold: 0.02 }, dither: { enabled: false } });
-  assert.equal(s._version, 18);
+  assert.equal(s._version, 19);
   assert.equal(s.dither.enabled, false, '显式存过的值原样保留');
   assert.equal(s.deband.threshold, 0.02, '既有参数不动');
   const s2 = S.migrateSettings({ _version: 17 });
@@ -160,7 +160,7 @@ test('行为：v18 迁移只补缺省，不动既有参数', () => {
   assert.equal(s2.grain.scale, 32);
   // v16 直接跳 v18 也补
   const s3 = S.migrateSettings({ _version: 16 });
-  assert.equal(s3._version, 18);
+  assert.equal(s3._version, 19);
   assert.equal(s3.dither.enabled, true);
 });
 

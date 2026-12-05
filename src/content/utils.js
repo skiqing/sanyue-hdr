@@ -467,6 +467,11 @@ function computeUniformData(
   out[U.grainEnabled] = settings.grain?.enabled ? 1.0 : 0.0;
   out[U.grainAmount] = clampUnit('grainAmount', settings.grain?.amount ?? 0.15, 0.15);
   out[U.grainScale] = clampUnit('grainScale', settings.grain?.scale ?? 32, 32);
+  // ★ 1.3.35（B1）：前置去噪（video 路径；image shader 不含 applyPreDenoise，
+  //   这两个字段在那里无消费者）。基线 harness 的 BASE 不含新字段 → 零初始化
+  //   天然旁路（管线级改动的红线：B1 开启时基线必然红，不许动阈值迁就）。
+  out[U.denoiseEnabled] = settings.denoise?.enabled ? 1.0 : 0.0;
+  out[U.denoiseStrength] = clampUnit('denoiseStrength', settings.denoise?.strength ?? 0.6, 0.6);
 }
 // ============ 1D 色调 LUT（阶段 2）============
 // r16float 纹理，6 行：0/1 单层 SDR/HDR，2/3 8bit 双层，4/5 16float 双层。

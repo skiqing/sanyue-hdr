@@ -16,7 +16,7 @@
 (function (global) {
   'use strict';
 
-  const CURRENT_SETTINGS_VERSION = 18;
+  const CURRENT_SETTINGS_VERSION = 19;
 
   // ==================== 预设 ====================
   const POWER_PRESETS = {
@@ -150,6 +150,8 @@
     // 1.3.34：A2 颗粒（amount 编码空间幅度 / scale 颗粒粗细 texel:px）
     grainAmount: { min: 0, max: 0.5, step: 0.01 },
     grainScale: { min: 8, max: 64, step: 1 },
+    // 1.3.35：B1 前置去噪强度（0~1；σ/门控常量固定在 shader 的 DETAIL 区）
+    denoiseStrength: { min: 0, max: 1, step: 0.01 },
   };
 
   // Windows SDR 亮度滑块 → nits（popup 读数与渲染端 headroom 必须同一口径）
@@ -915,6 +917,10 @@
     //   （默认关 —— 干净源不该被加噪，用户显式开）。
     dither: { enabled: true },
     grain: { enabled: false, amount: 0.15, scale: 32 },
+    // ★ 1.3.35：B1 前置去噪。默认关 —— 噪声 vs 胶片颗粒在单帧空间统计上
+    //   不可分（设计稿 §1.3），干净源零变化是底线；低码率源由 D1 v2 像素
+    //   实测（噪声分高于颗粒基线）驱动开启，或用户手动开。
+    denoise: { enabled: false, strength: 0.6 },
     // 系统 SDR 亮度同步记录：null 表示从未同步（旧配置 / 新装默认）
     calibration: null,
     // 自动调参所有权账本（§4）：applied/previous/userTouched 由 computeAutoTune
@@ -1082,6 +1088,18 @@
       // 旧配置显式存过的值原样保留。
       if (!s.dither || typeof s.dither !== 'object') s.dither = { enabled: true };
       if (!s.grain || typeof s.grain !== 'object') s.grain = { enabled: false, amount: 0.15, scale: 32 };
+    }
+    if (from < 19) {
+      // v19：B1 前置去噪上线。只补缺省，不动任何参数 —— denoise 默认关
+      // （噪声 vs 颗粒不可分，干净源零变化是底线），strength 缺省 0.6。
+      if (!s.denoise || typeof s.denoise !== 'object') {
+        s.denoise = { enabled: false, strength: 0.6 };
+      } else {
+        if (typeof s.denoise.enabled !== 'boolean') s.denoise.enabled = false;
+        if (typeof s.denoise.strength !== 'number' || !isFinite(s.denoise.strength)) {
+          s.denoise.strength = 0.6;
+        }
+      }
     }
 
     delete s.compareSplit;
@@ -1261,6 +1279,14 @@
         }
         if (raw.grain.scale !== undefined) {
           merged.grain.scale = Math.round(clampField('grainScale', raw.grain.scale, merged.grain.scale));
+        }
+      }
+      // 1.3.35：B1 前置去噪（开关 + 强度）。deepClone 已带默认值，这里只对显式
+      // 提供的值做域 clamp（与 deband/sharpen 同款口径）。
+      if (raw.denoise && typeof raw.denoise === 'object') {
+        if (typeof raw.denoise.enabled === 'boolean') merged.denoise.enabled = raw.denoise.enabled;
+        if (raw.denoise.strength !== undefined) {
+          merged.denoise.strength = clampField('denoiseStrength', raw.denoise.strength, merged.denoise.strength);
         }
       }
       // 1.2.26：校准记录来自导入快照时必须逐字段校验，不能整包接收

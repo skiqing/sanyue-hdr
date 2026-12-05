@@ -12,6 +12,11 @@ const UNIFORM_FIELDS = [
   //   固定 ±0.5 LSB（正确剂量，不暴露强度滑块）。基线 harness 零初始化 uniform，
   //   这两个字段天然为 0 —— 基线自动旁路输出端附加。
   'ditherEnabled', 'grainEnabled', 'grainAmount', 'grainScale',
+  // ★ 1.3.35（B1）：前置去噪（video 路径；image shader 不含此函数，字段无消费者）。
+  //   denoiseEnabled 是守卫，strength 是强度；基线 harness 的 BASE 不含这两个
+  //   字段 → 零初始化天然旁路（B1 是管线级改动，开启时基线必然红，红线 §5：
+  //   不许动阈值迁就噪声）。
+  'denoiseEnabled', 'denoiseStrength',
 ];
 const U = Object.fromEntries(UNIFORM_FIELDS.map((name, i) => [name, i]));
 
@@ -49,6 +54,17 @@ const DETAIL = Object.freeze({
   layer2Gain: 0.25,      // 0.5r 中频探针权重；2/3/4 层共用，保证层数严格单调
   layer3Gain: 0.35,      // 3 层探针权重（1.3.29：0.55 → 0.35，压缩源过冲）
   layer4ExtraGain: 0.20, // 4 层在同一频段再加的权重（1.3.29：0.35 → 0.20）
+  // ★ 1.3.35（B1）：前置去噪 —— deband 之前的 8 环彩色双边 + 幅度门控。
+  //   σ≈2 码值（0.008）：只压白噪高频，不碰颗粒的低频结构（σ 大 = 肉感，
+  //   和 deband 一样的老问题）。彩色双边按 RGB 距离加权 —— 4:2:0 的色度噪声
+  //   在亮度过过渡区表现为彩色斑点，亮度双边治不了。
+  //   门控上下界初版 0.05/0.12（真机校准后只降不升）：环方差落在噪声带以下
+  //   才平滑，纹理/边缘（方差 > 0.12）不碰 —— 噪声 vs 颗粒空间不可分，
+  //   强度上限保守 + 默认关是底线（设计稿 §1.3）。
+  denoiseRadiusPx: 1.0,   // 源 texel 半径（固定 1px —— 半径暴露只会制造坏配置）
+  denoiseSigma: 0.008,
+  denoiseGuardLo: 0.05,
+  denoiseGuardHi: 0.12,
 });
 const wgslNum = (x) => (Number.isInteger(x) ? x.toFixed(1) : String(x));
 
@@ -670,6 +686,29 @@ r.samples = array<vec3<f32>, 8>(s0, s1, s2, s3, s4, s5, s6, s7);
 return r;
 }
 
+// ★ 1.3.35（B1）：前置去噪 —— deband 之前压量化噪声（低码率源 ±1~3 码值白噪）。
+//   放在 deband 之前是全部价值所在：噪声会让 deband 的方差检测误判为「纹理」
+//   而保护性放行，再被 CAS 放大、被 detail 层捡回来（1.3.25 教训）——
+//   先压噪声，deband / CAS / detail 的参考源全部拿到干净输入。
+//   域一致性沿用 1.3.29 约定：环采样读 videoTexture（原始编码值），center 用
+//   调用方传入的处理后值 —— 全程编码域，PQ/HLG/sRGB 同构（PQ/HLG 都是感知编码，
+//   0..1 均匀分布，阈值语义与 SDR 源一致）。
+//   彩色双边（按 RGB 距离加权）治色噪点；幅度门控按环方差 —— 纹理/边缘不碰。
+fn applyPreDenoise(uv: vec2<f32>, centerColor: vec3<f32>) -> vec3<f32> {
+  let ring = sampleRingWithStats(uv, ${wgslNum(DETAIL.denoiseRadiusPx)});
+  var wSum = 0.0;
+  var acc = vec3<f32>(0.0);
+  for (var i = 0; i < 8; i = i + 1) {
+    let d = ring.samples[i] - centerColor;
+    let w = exp(-dot(d, d) / (2.0 * ${wgslNum(DETAIL.denoiseSigma)} * ${wgslNum(DETAIL.denoiseSigma)}));
+    acc += w * ring.samples[i];
+    wSum += w;
+  }
+  let smoothed = acc / max(wSum, 1e-6);
+  let guard = 1.0 - smoothstep(${wgslNum(DETAIL.denoiseGuardLo)}, ${wgslNum(DETAIL.denoiseGuardHi)}, ring.variance);
+  return mix(centerColor, smoothed, uniforms.denoiseStrength * guard);
+}
+
 // ★ 三级 8 方向自适应多尺度 deband（保留原版效果 + 四尺度细节保护）
 struct DebandResult {
 color: vec3<f32>,
@@ -1210,6 +1249,17 @@ var ring12Samples = array<vec3<f32>, 8>(
   vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0),
   vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
 var hasRing12 = 0.0;
+
+// ★ 1.3.35（B1）：前置去噪 —— deband 之前压量化噪声。SDR 路径与 HDR 分支
+//   共用这一个插入点：HDR 分支的 hdrIn = color 拿到的就是去噪后的值（§1.1
+//   域约定：环读原始纹理、center 用去噪值，全程编码域）。debandOnlyColor
+//   同步更新 —— deband 关闭时 3/4 层 detail 的参考源也拿到去噪值（§2.3
+//   正向受益）。守卫与 CAS 的 strength < 0.01 早退同构：uniform 分支，
+//   整 draw 控制流一致。
+if (uniforms.denoiseEnabled > 0.5 && uniforms.denoiseStrength >= 0.01) {
+  color = applyPreDenoise(uv, color);
+  debandOnlyColor = color;
+}
 
 // ★ HDR 源：走 PQ/HLG 解码专线，不套逆色调映射（避免二次映射）。
 //   1.3.29：deband / CAS 在这条路径上也生效 —— 两者只做空间滤波，与传输函数无关，
