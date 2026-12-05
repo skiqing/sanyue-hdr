@@ -510,3 +510,29 @@ test('行为：诊断面板自动调参行（账本可见）', () => {
   assert.match(ctrl, /autoTune: \(\(\) =>/);
   assert.match(popup, /diagAutoTune/);
 });
+
+// ---------- 改回默认归还所有权（端到端推演抓出的 bug 回归） ----------
+test('行为：自动写过 → 用户改回默认 → applied 清除 → 下次低码率源重新收紧', () => {
+  // A 源收紧
+  let s = baseSettings();
+  const a = S.computeAutoTune(s, lowEvidence(2000, '1080p', 4000));
+  assert.equal(a.changed, true);
+  s = a.next;
+  assert.equal(s.deband.threshold, 0.008);
+  assert.equal(s.autoTune.applied['deband.threshold'].value, 0.008);
+
+  // 用户改回默认（SW applyUserDiff 语义：delete userTouched + delete applied）
+  s.deband.threshold = 0.012;
+  delete s.autoTune.userTouched['deband.threshold'];
+  delete s.autoTune.applied['deband.threshold'];
+
+  // 换到 D 源（低码率）→ 应重新收紧，而不是永久免疫
+  const d = S.computeAutoTune(s, lowEvidence(1500, '1080p', 4000));
+  assert.equal(d.changed, true);
+  assert.equal(d.next.deband.threshold, 0.008); // 1500/4000 → 0.0045 → 下限 0.008
+  assert.equal(d.applied['deband.threshold'].srcKey !== 'A', true);
+});
+
+test('行为：SW applyUserDiff 改回默认时清除 applied（锚点）', () => {
+  assert.match(sw, /delete ledger\.applied\[key\];/);
+});

@@ -82,7 +82,11 @@ async function applyUserDiff(incoming) {
     if (after === undefined || before === after) continue; // 缺字段不当作用户改动
     touched = true;
     if (after === acc.def()) {
-      delete ledger.userTouched[key]; // 改回默认 → 重新获得所有权
+      // 改回默认 = 归还所有权：userTouched 与 applied 一起清，只删 userTouched
+      // 不够 —— applied 里还留着上次自动写的值，autoTuneOwns 会走
+      // 「现值 ≠ 我们写的值」分支，把改回默认误判成用户改动而永久免疫。
+      delete ledger.userTouched[key];
+      delete ledger.applied[key];
     } else {
       ledger.userTouched[key] = true;
     }
