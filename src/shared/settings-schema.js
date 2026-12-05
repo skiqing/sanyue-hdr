@@ -486,11 +486,25 @@
   //   或 applied 里没有且现值仍等于 schema 默认）。
   // 用户手调过的字段永久免疫，直到自己改回默认值（沿用 computeCalibration 先例）。
 
-  const AUTO_TUNE_VERSION = 1;
+  const AUTO_TUNE_VERSION = 2;
 
   // 自动调参可写字段白名单。新增字段必须同时补所有权判定与测试 ——
   // 「自动改善」与「自动覆盖」只隔一条白名单。
-  const AUTO_TUNE_WRITABLE = ['deband.threshold', 'hdrPeakNits'];
+  // D1 v2：+ 'denoise.strength'（噪声分驱动，账本按字段隔离，v1 两字段路径零改动）
+  const AUTO_TUNE_WRITABLE = ['deband.threshold', 'hdrPeakNits', 'denoise.strength'];
+
+  // D1 v2 噪声决策常量（score 域 = 编码域 luma 3×3 MAD ×255 ≈ 码值：
+  // 干净 remux 0.5~1.5，低码率源 3~8。真机校准后只降不升）。
+  const NOISE_HI = 2.5;   // 连续 NOISE_STREAK 次 > hi → 收紧 strength
+  const NOISE_LO = 1.2;   // 连续 NOISE_STREAK 次 < lo → 释放回 schema 默认
+  const NOISE_STREAK = 2; // 迟滞：单次读数不动，防参数在阈值附近震荡
+
+  // score → strength 映射：3~8 线性内插到 0.4~0.8，clamp [0.3, 0.9]。
+  // 上限保守（§1.3：误伤颗粒的代价高于压不净噪声）。纯函数。
+  function noiseStrengthForScore(score) {
+    const t = Math.max(0, Math.min(1, (score - 3) / 5));
+    return Math.max(0.3, Math.min(0.9, 0.4 + t * 0.4));
+  }
 
   // 字段访问器：账本键是点分路径，settings 是嵌套结构，集中一处避免
   // get/set 散落两处后漂移。valid 判「用户意图」：缺失/NaN/越界都属可修复态。
@@ -507,17 +521,31 @@
       def: () => DEFAULT_SETTINGS.hdrPeakNits,
       valid: (v) => isFiniteNumber(v) && v >= RANGES.hdrPeakNits.min && v <= RANGES.hdrPeakNits.max,
     },
+    // D1 v2：噪声分驱动的去噪强度。valid 判「用户意图」：缺失/NaN/越界属可修复态。
+    // 注意 enabled 用户关闭时 strength 无消费者 —— 免疫判定在 computeAutoTune 里
+    // 额外查 denoise.enabled（accessor 只管 strength 本身）。
+    'denoise.strength': {
+      get: (s) => (s && s.denoise) ? s.denoise.strength : undefined,
+      set: (s, v) => { if (s && s.denoise) s.denoise.strength = v; },
+      def: () => DEFAULT_SETTINGS.denoise.strength,
+      valid: (v) => isFiniteNumber(v) && v >= RANGES.denoiseStrength.min && v <= RANGES.denoiseStrength.max,
+    },
   };
 
   function emptyAutoTune() {
-    return { version: AUTO_TUNE_VERSION, enabled: true, applied: {}, previous: {}, userTouched: {} };
+    return {
+      version: AUTO_TUNE_VERSION, enabled: true, applied: {}, previous: {}, userTouched: {},
+      // D1 v2 迟滞状态：换源 / 死区读数时清零；落盘是「连续 N 次」的前提
+      noise: { srcKey: null, hiStreak: 0, loStreak: 0 },
+    };
   }
 
   // 导入快照 / storage 里的账本逐字段重建，不整包接收（与 normalizeCalibration 同款）。
+  // v1 账本（version 1）兼容读：只增 noise 字段，不重排 —— 升级用户不丢 applied 记录。
   function normalizeAutoTune(raw) {
     const clean = emptyAutoTune();
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return clean;
-    if (raw.version !== AUTO_TUNE_VERSION) return clean; // 账本不可信 → 从头来
+    if (raw.version !== AUTO_TUNE_VERSION && raw.version !== 1) return clean; // 账本不可信 → 从头来
     if (typeof raw.enabled === 'boolean') clean.enabled = raw.enabled;
     const cleanMap = (obj, pick) => {
       const out = {};
@@ -540,6 +568,14 @@
     clean.applied = cleanMap(raw.applied, 'applied');
     clean.previous = cleanMap(raw.previous, 'previous');
     clean.userTouched = cleanMap(raw.userTouched, 'userTouched');
+    // noise 迟滞状态：srcKey 截断，streak 非负整数且封顶（防脏数据放大）
+    if (raw.noise && typeof raw.noise === 'object' && !Array.isArray(raw.noise)) {
+      const n = raw.noise;
+      clean.noise.srcKey = typeof n.srcKey === 'string' ? n.srcKey.slice(0, 96) : null;
+      const parseStreak = (v) => (isFiniteNumber(v) && v >= 0 ? Math.min(99, Math.floor(v)) : 0);
+      clean.noise.hiStreak = parseStreak(n.hiStreak);
+      clean.noise.loStreak = parseStreak(n.loStreak);
+    }
     return clean;
   }
 
@@ -567,9 +603,15 @@
    *   lowBitrate            → deband.threshold 按实测码率在 0.008~0.012 内插收紧
    *                          （deband 已关闭则跳过 —— 调一个不起作用的参数无意义）
    *   hdrScreenMissingPeak  → hdrPeakNits 修复为 schema 默认（物理事实缺失，不是猜值）
+   *   noise.score（D1 v2）   → denoise.strength 迟滞调参，独立于片源分型
+   *                          （MSE/跨源码率不可见 = v1 盲区，像素实测对所有片源有效）
    *   其余字段一律不动。
+   *
+   * @param settings 现值（storage 读出，已 normalize）
+   * @param evidence v1 片源证据（可空 —— noise 分支不依赖它）
+   * @param noise    { srcKey, score, p90 } | null（D1 v2 噪声读数，可空）
    */
-  function computeAutoTune(settings, evidence) {
+  function computeAutoTune(settings, evidence, noise) {
     const base = settings && typeof settings === 'object' ? settings : DEFAULT_SETTINGS;
     const ledger = normalizeAutoTune(base.autoTune);
     const cls = classifySource(evidence || {});
@@ -579,7 +621,6 @@
     });
 
     if (!ledger.enabled) return noop('自动调参已关闭');
-    if (cls.id === 'nominal') return noop('片源无需调参');
 
     const next = deepClone(base);
     next.autoTune = ledger;
@@ -588,6 +629,92 @@
     const skipped = [];
     const warnings = [];
     const at = Date.now();
+    // 迟滞状态变化（streak 增减 / 换源清零）也要落盘 —— 否则「连续 2 次」
+    // 跨消息永远凑不满，迟滞形同虚设。字段值未变但状态变了 = 一次真实写盘。
+    let noiseDirty = false;
+
+    // ★ D1 v2：噪声分驱动的 denoise.strength。必须在 nominal 早退之前 ——
+    //   MSE/跨源片源 cls.id === 'nominal'（码率证据不可得），恰是 v2 的核心增量。
+    //   noiseRan：读数有效且进了分支。nominal 早退只挡「噪声没读数」的情况，
+    //   否则本分支的 skipped（免疫/已是目标值/源变干净）会被 noop 的空数组吞掉。
+    let noiseRan = false;
+    if (noise && typeof noise === 'object' && isFiniteNumber(noise.score)) {
+      noiseRan = true;
+      const srcKey = typeof noise.srcKey === 'string' ? noise.srcKey.slice(0, 96) : null;
+      const n = ledger.noise;
+      if (n.srcKey !== srcKey) {
+        n.srcKey = srcKey;
+        n.hiStreak = 0;
+        n.loStreak = 0;
+        noiseDirty = true; // 换源：连击清零（新源的「连续」从头数）
+      }
+      const score = noise.score;
+      if (score > NOISE_HI) {
+        if (n.loStreak > 0) { n.loStreak = 0; noiseDirty = true; }
+        if (n.hiStreak < NOISE_STREAK) { n.hiStreak += 1; noiseDirty = true; }
+        if (n.hiStreak >= NOISE_STREAK && next.denoise) {
+          if (!autoTuneOwns(next, ledger, 'denoise.strength')) {
+            skipped.push('denoise.strength（用户已手调，自动调参免疫）');
+          } else {
+            const acc = AUTO_TUNE_ACCESSORS['denoise.strength'];
+            const target = noiseStrengthForScore(score);
+            const cur = acc.get(next);
+            if (cur === undefined) {
+              skipped.push('denoise.strength（配置缺 denoise 段，跳过）');
+            } else if (Math.abs(cur - target) < 1e-9) {
+              skipped.push('denoise.strength（已是目标值）');
+            } else {
+              // 变好不追：对比的是「上次自动写的值」，不是当前字段值 ——
+              // 首写（从未自动写过）允许任何方向（初始检测，f(score) 是实测
+              // 校准值，低于默认也照写）；写过之后再变干净（target 低于上次
+              // 自动值）不回写，避免把参数来回拉扯。
+              const lastAuto = ledger.applied['denoise.strength'];
+              if (lastAuto && target < lastAuto.value) {
+                skipped.push('denoise.strength（源变干净，不回写）');
+              } else {
+                previous['denoise.strength'] = cur;
+                applied['denoise.strength'] = { value: target, at, srcKey: srcKey || '' };
+                acc.set(next, target);
+                warnings.push('源噪声 ' + score + ' → 去噪强度 ' + cur + ' → ' + target);
+              }
+            }
+          }
+        }
+      } else if (score < NOISE_LO) {
+        if (n.hiStreak > 0) { n.hiStreak = 0; noiseDirty = true; }
+        if (n.loStreak < NOISE_STREAK) { n.loStreak += 1; noiseDirty = true; }
+        if (n.loStreak >= NOISE_STREAK && next.denoise) {
+          if (!autoTuneOwns(next, ledger, 'denoise.strength')) {
+            skipped.push('denoise.strength（用户已手调，自动调参免疫）');
+          } else {
+            const acc = AUTO_TUNE_ACCESSORS['denoise.strength'];
+            const cur = acc.get(next);
+            if (cur === undefined) {
+              skipped.push('denoise.strength（配置缺 denoise 段，跳过）');
+            } else if (cur === acc.def()) {
+              skipped.push('denoise.strength（已是默认值）');
+            } else {
+              // 释放：写回 schema 默认并移除 applied（字段回到「从未写过」状态，
+              // 下次收紧重新累计所有权）
+              previous['denoise.strength'] = cur;
+              acc.set(next, acc.def());
+              delete ledger.applied['denoise.strength'];
+              warnings.push('源噪声 ' + score + ' → 去噪强度释放回默认 ' + acc.def());
+            }
+          }
+        }
+      } else {
+        // 死区（lo ≤ score ≤ hi）：两边连击清零 —— 迟滞的核心，
+        // 阈值附近的单次读数不推动参数
+        if (n.hiStreak > 0 || n.loStreak > 0) {
+          n.hiStreak = 0;
+          n.loStreak = 0;
+          noiseDirty = true;
+        }
+      }
+    }
+
+    if (cls.id === 'nominal' && !noiseRan && !noiseDirty) return noop('片源无需调参');
 
     if (cls.id === 'lowBitrate') {
       const b = evidence && evidence.bitrate;
@@ -628,11 +755,14 @@
     }
 
     // 账本合并：本次写入并入 next.autoTune —— 后续所有权判定要能看到
-    // 「上次是我们写的」（否则换源重写时会把自己的写入误判为用户改动）
+    // 「上次是我们写的」（否则换源重写时会把自己的写入误判为用户改动）。
+    // noise 迟滞状态直接写在 ledger 上（next.autoTune === ledger），无需合并。
     next.autoTune.applied = { ...ledger.applied, ...applied };
     next.autoTune.previous = { ...ledger.previous, ...previous };
 
-    const changed = Object.keys(applied).length > 0;
+    // changed = 字段写入 或 迟滞状态变化（状态变化也要落盘，否则「连续 2 次」
+    // 跨消息永远凑不满）
+    const changed = Object.keys(applied).length > 0 || noiseDirty;
     if (!changed) {
       return {
         ok: true, changed: false, reason: cls.reasons[0] || '无需调参', next: null,
@@ -1344,5 +1474,7 @@
     normalizeAutoTune,
     autoTuneOwns,
     computeAutoTune,
+    // D1 v2：噪声分 → strength 映射（纯函数，诊断展示与测试共用）
+    noiseStrengthForScore,
   };
 })(typeof globalThis !== 'undefined' ? globalThis : self);

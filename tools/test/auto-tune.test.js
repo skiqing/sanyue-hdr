@@ -466,7 +466,7 @@ test('行为：v16 → v19 依次初始化账本 + 补输出端缺省，不动�
   assert.equal(s._version, 19);
   assert.equal(s.deband.threshold, 0.02); // 原样保留
   assert.equal(s.hdrPeakNits, 2000);
-  assert.equal(s.autoTune.version, 1);   // v17：账本
+  assert.equal(s.autoTune.version, 2);   // v17 初始化账本，v2（D1 v2 + noise 迟滞状态）
   assert.equal(s.dither.enabled, true);  // v18：缺省补（不覆盖显式值）
   assert.equal(s.grain.enabled, false);
   assert.equal(s.autoTune.enabled, true);

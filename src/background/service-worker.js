@@ -93,6 +93,15 @@ async function applyUserDiff(incoming) {
       ledger.userTouched[key] = true;
     }
   }
+  // D1 v2：用户关掉 denoise 总开关 → strength 免疫（明确意图，D1 不得重新启用）。
+  // denoise.enabled 不在可写白名单里（自动调参从不写总开关），所以这里单独检测
+  // 开关跳变。免疫沿用 v1 口径：永久生效，直到用户把 strength 改回默认值。
+  const denoiseBefore = !!(current.denoise && current.denoise.enabled);
+  const denoiseAfter = !!(incoming.denoise && incoming.denoise.enabled);
+  if (denoiseBefore === true && denoiseAfter === false) {
+    ledger.userTouched['denoise.strength'] = true;
+    touched = true;
+  }
   if (touched) incoming.autoTune = ledger;
 }
 
@@ -160,14 +169,24 @@ async function handleMessage(message, sender) {
       return { success: true };
     }
     case MESSAGE_TYPES.NOISE_SCORE: {
-      // D1 v2 第一步：只接收记录。决策（噪声分驱动的调参 + 迟滞）在第三步接入
-      // —— 第一步不动任何设置，链路先通，读数可观测。
+      // D1 v2 第三步：读数 → computeAutoTune（迟滞 + 所有权）→ 写盘 → 广播。
+      // 读 + 算 + 写整体进队列，与用户保存互斥（同 AUTO_TUNE_EVIDENCE 口径）。
       const { srcKey, score, p90 } = data || {};
       if (!srcKey || typeof score !== 'number' || !isFinite(score)) {
         return { error: 'Noise score is required' };
       }
-      console.info('[HDR Vision] 噪声探针: src=' + String(srcKey).slice(0, 48)
-        + ' score=' + score + ' p90=' + (typeof p90 === 'number' ? p90 : '?'));
+      const job = _settingsChain.then(async () => {
+        const current = await getSettings();
+        const result = computeAutoTune(current, {}, { srcKey, score, p90 });
+        console.info('[HDR Vision] 噪声调参: ' + (result.warnings.length
+          ? result.warnings.join('; ') : '读数在死区内/已是目标值')
+          + (result.skipped.length ? '（跳过: ' + result.skipped.join('; ') + '）' : ''));
+        if (result.ok && result.changed && result.next) {
+          await persistSettings(result.next);
+        }
+        return result;
+      });
+      _settingsChain = job.catch(() => {});
       return { success: true };
     }
     default:

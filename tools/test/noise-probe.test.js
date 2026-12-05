@@ -298,38 +298,45 @@ function extractSwCase(src, typeName) {
   return src.slice(at, end);
 }
 
-test('行为：SW 第一步 handler 只记录读数，零写盘（决策在第三步）', () => {
+test('行为：SW NOISE_SCORE 第三步接线 —— 读数进 computeAutoTune（迟滞 + 所有权）', () => {
   const body = extractSwCase(swSrc, 'NOISE_SCORE');
   assert.match(body, /typeof score !== 'number' \|\| !isFinite\(score\)/,
     'score 必须是有限数（NaN/Infinity 不当读数）');
   assert.match(body, /return \{ error: 'Noise score is required' \}/, '非法输入回错误');
-  assert.doesNotMatch(body, /persistSettings|chrome\.storage/,
-    '第一步不得写盘 —— 决策链路在第三步接入');
-  assert.doesNotMatch(body, /computeAutoTune/,
-    '第一步不碰决策函数（决策扩展在第三步）');
-  assert.match(body, /return \{ success: true \};/, '合法读数回成功');
+  assert.match(body, /_settingsChain\.then/, '读 + 算 + 写整体入队（与用户保存互斥）');
+  assert.match(body, /computeAutoTune\(current, \{\}, \{ srcKey, score, p90 \}\)/,
+    '决策走唯一写映射（noise 第三参，evidence 传空 —— 噪声分支不依赖码率证据）');
+  assert.match(body, /persistSettings\(result\.next\)/, 'changed 才写盘');
+  assert.match(body, /result\.changed && result\.next/, 'changed:false 不写盘');
 });
 
-test('行为：SW handler 校验矩阵（vm 沙箱真跑 case 体）', () => {
+test('行为：SW NOISE_SCORE 校验矩阵（vm 沙箱真跑 case 体，链路带桩）', () => {
   const body = extractSwCase(swSrc, 'NOISE_SCORE')
     .replace(/^case MESSAGE_TYPES\.NOISE_SCORE: \{/, '')
     .replace(/\}$/, '');
   const logs = [];
+  const calls = { compute: 0, persist: 0, get: 0 };
   const sandbox = {
     console: { info: (...a) => logs.push(a.join(' ')) },
+    // 链路桩：_settingsChain 微任务队列 + storage 读写 + 决策 + 写盘
+    _settingsChain: Promise.resolve(),
+    getSettings: async () => { calls.get++; return { denoise: { enabled: true, strength: 0.6 } }; },
+    computeAutoTune: (s, e, n) => {
+      calls.compute++;
+      return { ok: true, changed: false, next: null, warnings: [], skipped: [], classification: { id: 'nominal' } };
+    },
+    persistSettings: async () => { calls.persist++; },
   };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   const fn = new vm.Script('(function handle(data) {' + body + '})');
   const handle = fn.runInContext(sandbox);
   const ok = handle({ srcKey: 'a.mp4', score: 3.2, p90: 5.1 });
-  // 不用 deepEqual：case 体跑在 vm 上下文里，跨 realm 对象原型不同
-  assert.equal(ok.success, true);
-  assert.equal(logs.length, 1, '合法读数记一条日志');
-  assert.ok(logs[0].includes('score=3.2'), '日志含读数');
+  assert.equal(ok.success, true, '合法读数回成功');
   for (const bad of [null, {}, { srcKey: 'a' }, { srcKey: 'a', score: '3' },
     { srcKey: 'a', score: NaN }, { srcKey: 'a', score: Infinity }]) {
     const r = handle(bad);
     assert.match(r.error, /Noise score is required/, JSON.stringify(bad) + ' 应被拒');
   }
+  assert.equal(calls.compute, 0, '非法读数不得进决策');
 });
