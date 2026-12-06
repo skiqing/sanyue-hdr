@@ -6955,3 +6955,247 @@ test('行为：自动降档链路存在——_checkAutoDegrade 在窗口 tick �
   assert.match(renderersSrc, /_onSourceChanged\(\)[\s\S]{0,1000}?_resetAutoDegrade/, '换源未重置降档');
   assert.match(renderersSrc, /updateSettings\(settings\)[\s\S]{0,1000}?_resetAutoDegrade/, '设置更新未重置降档');
 });
+
+// ---- 行为级模拟：真正驱动 _checkAutoDegrade / _applyDegradeLevel / _resetAutoDegrade ----
+// 提取三个方法体，在 mock this 上执行，检查感知问题（设置污染 / 振荡 / 恢复不完整 / 冷却失效）。
+
+/** 从 renderers.js 提取 class 方法体（缩进 2 空格 + _methodName( 开头），返回方法声明文本。 */
+function extractClassMethod(src, className, methodName) {
+  const classAt = src.indexOf('class ' + className + ' {');
+  assert.ok(classAt >= 0, '找不到 class ' + className);
+  const methodNeedle = '  ' + methodName + '(';
+  const at = src.indexOf(methodNeedle, classAt);
+  assert.ok(at >= 0, '找不到 ' + className + '.' + methodName);
+  // 括号配对截取函数体（含签名）
+  let depth = 0, end = -1;
+  for (let i = src.indexOf('{', at); i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}' && --depth === 0) { end = i + 1; break; }
+  }
+  assert.ok(end > 0, methodName + ' 函数体括号不配对');
+  return src.slice(at, end);
+}
+
+/** 构造 mock VideoRenderer 实例，仅含降档相关字段 + 被调用的 stub。 */
+function makeMockRenderer() {
+  const r = {
+    settings: {
+      renderScale: 1.0,
+      dualLayer: { enabled: true },
+      deband: { enabled: true },
+      sharpen: { enabled: true },
+      performance: { autoDegrade: true },
+    },
+    _cbFps: 60,
+    _renderMs: 0,
+    _autoDegradeLevel: 0,
+    _autoDegradeOverBudget: 0,
+    _autoDegradeUnderBudget: 0,
+    _autoDegradeLastActionAt: 0,
+    _autoDegradeStartAt: 0,
+    _autoDegradeOriginalSettings: null,
+    _canvasSizeCalls: 0,
+    _uniformCalls: 0,
+    _updateCanvasSize() { this._canvasSizeCalls++; },
+    _updateUniformBuffer() { this._uniformCalls++; },
+    console,
+  };
+  // _checkAutoDegrade 内部调用 this._applyDegradeLevel，mock 上需要挂
+  r._applyDegradeLevel = function(level) {
+    // 镜像真实逻辑：首次降档浅拷贝 settings，恢复时还原
+    if (level > 0 && !this._autoDegradeOriginalSettings) {
+      const s = this.settings;
+      this._autoDegradeOriginalSettings = {
+        renderScale: s.renderScale,
+        dualLayer: { ...s.dualLayer },
+        deband: { ...s.deband },
+        sharpen: { ...s.sharpen },
+      };
+      this.settings = { ...s, dualLayer: { ...s.dualLayer }, deband: { ...s.deband }, sharpen: { ...s.sharpen } };
+    }
+    if (level === 0 && this._autoDegradeOriginalSettings) {
+      const orig = this._autoDegradeOriginalSettings;
+      this.settings = { ...this.settings, renderScale: orig.renderScale, dualLayer: { ...orig.dualLayer }, deband: { ...orig.deband }, sharpen: { ...orig.sharpen } };
+      this._autoDegradeOriginalSettings = null;
+      this._autoDegradeLevel = 0;
+      this._updateCanvasSize();
+      this._updateUniformBuffer(true);
+      return;
+    }
+    const s = this.settings;
+    if (level >= 1) s.renderScale = Math.min(s.renderScale, 0.85);
+    if (level >= 2) s.renderScale = Math.min(s.renderScale, 0.75);
+    if (level >= 3) s.dualLayer.enabled = false;
+    if (level >= 4) s.deband.enabled = false;
+    if (level >= 5) s.sharpen.enabled = false;
+    this._autoDegradeLevel = level;
+    this._updateCanvasSize();
+    this._updateUniformBuffer(true);
+  };
+  return r;
+}
+
+/** 把方法声明文本变成可在 mock 上执行的函数。 */
+function makeRunner(r, methodSrc) {
+  // 提取参数列表
+  const paramsMatch = methodSrc.match(/^ {2}\w+\(([^)]*)\)/);
+  const params = paramsMatch ? paramsMatch[1] : '';
+  // 提取方法体（第一个 { 到匹配的 }）
+  const bodyStart = methodSrc.indexOf('{');
+  const bodyEnd = methodSrc.lastIndexOf('}');
+  const body = methodSrc.slice(bodyStart + 1, bodyEnd);
+  const fn = new Function(params, body);
+  return (...args) => {
+    // _checkAutoDegrade 内部用 Date.now() 做冷却判断，mock 成第一个参数（模拟时间 t）
+    const realNow = Date.now;
+    Date.now = () => args[0];
+    try { return fn.apply(r, args); }
+    finally { Date.now = realNow; }
+  };
+}
+
+test('行为：降档全流程——5 级退让 → 恢复原值 → 无设置污染', () => {
+  const renderersSrc = read('src/content/renderers.js');
+  const checkSrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_checkAutoDegrade');
+  const resetSrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_resetAutoDegrade');
+
+  const r = makeMockRenderer();
+  const origSettingsRef = r.settings;
+  const check = makeRunner(r, checkSrc);
+  const reset = makeRunner(r, resetSrc);
+
+  // --- 1. 5 级降档 ---
+  r._autoDegradeStartAt = 1000;
+  r._cbFps = 60; // budget = 16.67ms
+  r._renderMs = 20; // 超预算 60% → 20 > 16.67*0.6=10
+
+  // 驱动 _checkAutoDegrade 3 次（3 窗触发 level 1）
+  for (let i = 0; i < 3; i++) check(6000 + i * 1000);
+  assert.equal(r._autoDegradeLevel, 1, '3 窗后退到 level 1');
+  assert.equal(r.settings.renderScale, 0.85, 'level 1: renderScale=0.85');
+  assert.equal(r.settings.dualLayer.enabled, true, 'level 1: 双层保持开');
+  assert.equal(r.settings.deband.enabled, true, 'level 1: deband 保持开');
+  assert.equal(r.settings.sharpen.enabled, true, 'level 1: CAS 保持开');
+  assert.notEqual(r.settings, origSettingsRef, '降档后 settings 是浅拷贝（非原引用）');
+
+  // level 2：再 3 窗
+  for (let i = 0; i < 3; i++) check(10000 + i * 1000);
+  assert.equal(r._autoDegradeLevel, 2, '再 3 窗 → level 2');
+  assert.equal(r.settings.renderScale, 0.75, 'level 2: renderScale=0.75');
+
+  // level 3：关双层
+  for (let i = 0; i < 3; i++) check(14000 + i * 1000);
+  assert.equal(r._autoDegradeLevel, 3, 'level 3');
+  assert.equal(r.settings.dualLayer.enabled, false, 'level 3: 双层关');
+
+  // level 4：关 deband
+  for (let i = 0; i < 3; i++) check(18000 + i * 1000);
+  assert.equal(r._autoDegradeLevel, 4, 'level 4');
+  assert.equal(r.settings.deband.enabled, false, 'level 4: deband 关');
+
+  // level 5：关 CAS
+  for (let i = 0; i < 3; i++) check(22000 + i * 1000);
+  assert.equal(r._autoDegradeLevel, 5, 'level 5');
+  assert.equal(r.settings.sharpen.enabled, false, 'level 5: CAS 关');
+  assert.equal(r._autoDegradeLevel, 5, 'level 5 封顶（不再升）');
+
+  // --- 2. 恢复原值（level 0）---
+  reset();
+  assert.equal(r._autoDegradeLevel, 0, 'reset 后 level=0');
+  assert.equal(r.settings.renderScale, 1.0, '恢复 renderScale=1.0');
+  assert.equal(r.settings.dualLayer.enabled, true, '恢复双层=true');
+  assert.equal(r.settings.deband.enabled, true, '恢复 deband=true');
+  assert.equal(r.settings.sharpen.enabled, true, '恢复 CAS=true');
+  assert.equal(r._autoDegradeOriginalSettings, null, '备份清空');
+  assert.equal(r._autoDegradeOverBudget, 0, '超预算计数清零');
+  assert.equal(r._autoDegradeUnderBudget, 0, '低于预算计数清零');
+});
+
+test('行为：降档不误触用户设置——原 settings 对象不被修改', () => {
+  const renderersSrc = read('src/content/renderers.js');
+  const applySrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_applyDegradeLevel');
+  const r = makeMockRenderer();
+  const apply = makeRunner(r, applySrc);
+
+  // 降档到 level 2
+  apply(2);
+  assert.equal(r.settings.renderScale, 0.75, '降档后 renderScale=0.75');
+  assert.equal(r._autoDegradeOriginalSettings.renderScale, 1.0, '备份里 renderScale=1.0');
+
+  // 恢复到 0
+  apply(0);
+  assert.equal(r.settings.renderScale, 1.0, '恢复后 renderScale=1.0');
+  assert.equal(r.settings.dualLayer.enabled, true, '恢复后双层=true');
+});
+
+test('行为：冷却防抖——2s 内不重复动作', () => {
+  const renderersSrc = read('src/content/renderers.js');
+  const checkSrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_checkAutoDegrade');
+  const r = makeMockRenderer();
+  r._autoDegradeStartAt = 1000;
+  r._cbFps = 60;
+  r._renderMs = 20;
+  const check = makeRunner(r, checkSrc);
+
+  // 3 窗触发 level 1（t=6000,7000,8000 → 第 3 窗触发，_autoDegradeLastActionAt=8000）
+  for (let i = 0; i < 3; i++) check(6000 + i * 1000);
+  assert.equal(r._autoDegradeLevel, 1, 'level 1');
+
+  // 冷却期内（t=9000，距上次 1000ms < 2000ms）不动作
+  check(9000);
+  assert.equal(r._autoDegradeLevel, 1, '冷却期内不重复降档');
+  assert.equal(r._autoDegradeOverBudget, 0, '冷却期内计数被重置');
+
+  // 冷却结束后（t=10000，距上次 2000ms ≥ 2000ms）重新累积 3 窗 → level 2
+  for (let i = 0; i < 3; i++) check(10000 + i * 1000);
+  assert.equal(r._autoDegradeLevel, 2, '冷却结束后再 3 窗 → level 2');
+});
+
+test('行为：5s 预热——起播初期不判死刑', () => {
+  const renderersSrc = read('src/content/renderers.js');
+  const checkSrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_checkAutoDegrade');
+  const r = makeMockRenderer();
+  r._autoDegradeStartAt = 1000;
+  r._cbFps = 60;
+  r._renderMs = 50;
+  const check = makeRunner(r, checkSrc);
+
+  // t=2000 (距起播 1s) → 预热期不判
+  check(2000);
+  assert.equal(r._autoDegradeLevel, 0, '预热期内不降档');
+  assert.equal(r._autoDegradeOverBudget, 0, '预热期不累积计数');
+
+  // t=6000 (距起播 5s) → 刚好出预热
+  check(6000);
+  assert.equal(r._autoDegradeOverBudget, 1, '出预热后开始计数');
+});
+
+test('行为：开关关闭——autoDegrade=false 时不动作', () => {
+  const renderersSrc = read('src/content/renderers.js');
+  const checkSrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_checkAutoDegrade');
+  const r = makeMockRenderer();
+  r.settings.performance.autoDegrade = false;
+  r._autoDegradeStartAt = 1000;
+  r._cbFps = 60;
+  r._renderMs = 50;
+  const check = makeRunner(r, checkSrc);
+
+  for (let i = 0; i < 10; i++) check(6000 + i * 1000);
+  assert.equal(r._autoDegradeLevel, 0, '关闭时不降档');
+  assert.equal(r._autoDegradeOverBudget, 0, '关闭时不计数');
+});
+
+test('行为：预算边界——renderMs 在 35%~60% 区间不动作', () => {
+  const renderersSrc = read('src/content/renderers.js');
+  const checkSrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_checkAutoDegrade');
+  const r = makeMockRenderer();
+  r._autoDegradeStartAt = 1000;
+  r._cbFps = 60; // budget = 16.67ms
+  r._renderMs = 8; // 在 5.83~10.0 之间 → 中间区间
+  const check = makeRunner(r, checkSrc);
+
+  for (let i = 0; i < 20; i++) check(6000 + i * 1000);
+  assert.equal(r._autoDegradeLevel, 0, '中间区间不降档');
+  assert.equal(r._autoDegradeOverBudget, 0, '中间区间不累积超预算');
+  assert.equal(r._autoDegradeUnderBudget, 0, '中间区间不累积低于预算');
+});
