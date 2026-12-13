@@ -2,7 +2,8 @@
 
 > 目标：消除「HDR 无脑拉亮暗部」—— 纯黑发灰、暗部细节与纯黑混为一谈、提亮后画面整体发平。
 > 依据：`tone-math.js` / `shaders.js` 源码走查 + 用 `HdrToneMath` **实算**的码值表（本文所有数字都可用纯 Node 复现，不需要 GPU）。
-> 硬约束：`shadowDetail.enabled = false` 时画面**逐位等价现状**（48 张基线零差异）。
+> 硬约束：`shadowDetail.enabled = false` 时画面与 1.6.x **逐位等价**（`shadow-zones.test.js` 256 点守着）。
+> 默认档按方案 C **开启**，因此 1.7.0 的 48 张基线是按新曲线重新定标的（不是"零差异"那一版）。
 
 本文是 v1 的修正版。v1 的 5 条需求方向成立，但公式与三条锚定断言在现有代码上跑不通，
 第 0 节列出实测反驳，第 1 节给出修正后的设计。**修正点集中在四处：增量尺度、窗函数形状、
@@ -55,7 +56,7 @@ detail 门控必须留在 `shaders.js`**（`gain` 在那里算）。另外 v1 �
 
 | 参数 | 范围 | 默认 | 语义 |
 |---|---|---|---|
-| `shadowDetail.enabled` | bool | **false** | 关 = 现状逐位等价；开 = 下面三个动作全部生效 |
+| `shadowDetail.enabled` | bool | **true** | 开 = 下面三个动作全部生效；关 = 与 1.6.x 逐位等价（有测试守着） |
 | `shadowDetail.liftAmount` | `0 ~ 0.60` | `0.30` | 暗部**相对提亮**强度（仅在 enabled 时生效） |
 | `shadowDetail.detailBoost` | `1.0 ~ 1.5` | `1.0` | 可选的额外 detail 增益，默认不加（见 1.5） |
 | `shadowDetail.midPress` | `0 ~ 2` 档 | `0` | 中调联动，默认关（见 1.6） |
@@ -80,7 +81,7 @@ f(x) = max( (base(x) - (base(x) - x) * b(x)) * (1 + amount * w(x)), 0 )
 - `x < 0.03`：`b=1, w=0` ⇒ `f(x) = x`（**黑点真正恒等**，不是「相对 base 恒等」）；
 - `x ≥ 0.34`：`b=0, w=0` ⇒ `f(x) = base(x)`（上锚，逐位）；
 - `0.10 ~ 0.14`：`w=1` ⇒ 斜率 ×`(1+amount)`（**对比度与亮度同向上升**，这是「细节」而非「提亮」的关键）；
-- `enabled = false`：直接返回 `base(x)` ⇒ 48/48 零差异。
+- `enabled = false`：直接返回 `base(x)` ⇒ 与 1.6.x 逐位相同（回退路径可测）。
 
 窗的右肩从 0.14 一路衰减到 0.34，是因为「上锚固定 + 暗部抬高」必然在 18–34% 产生压缩
 （数学上不可避免）。实测三组候选的斜率比（`amount=0.30`）：
@@ -179,12 +180,12 @@ v1 要求在 `[0.40,0.70]` 做「轻微 S 压平」，δ 与 amount 耦合。两
 
 | # | 步骤 | 落点 | 产出/门禁 |
 |---|---|---|---|
-| 1 | `zoneLift` + `blackReclaim` 两个纯函数，`enabled=false` 直通 | `tone-math.js` | `shadow-zones.test.js`：四条锚 + 单调性 + 等价 |
+| 1 | `applyShadowDetail`（回压 + 乘性提亮），`enabled=false` 直通 | `tone-math.js` | `shadow-zones.test.js`：四条锚 + 单调性 + 等价 |
 | 2 | `buildDualLut` 六行全部走新口径；指纹纳入新参数 | `tone-math.js` | 六行逐行断言（8bit 三行 + 16float 三行） |
 | 3 | `shadowDetail` 设置组 + 白名单 + 弹窗 UI（开关 + 一个滑块 + 说明） | `settings-schema.js`、`popup/` | 非法值夹紧、`false` 能存能读、UI 回填 |
 | 4 | detail 暗部门控 + 新 uniform | `shaders.js`、`core.js` | parity / dual-output 不变；uniform 字段显式初始化 |
 | 5 | 诊断加一行：「暗部提亮 30% · 黑点回压 · 质感 ×1.0」 | `popup/popup.js`、`_locales` | 中英成对；**行必须有承载节点**（1.6.9 的教训，加进 `runtime-load.test.js` 的通用守卫） |
-| 6 | 全链验证 | `npm run check` | 486 + 新增用例全绿；`enabled=false` 时 48/48 零差异 |
+| 6 | 全链验证 | `npm run check` | 494 用例全绿；48 张 1.7.0 基线 0 差异 |
 | 7 | 若默认开：重建基线并记录逐张差异 | `baseline.js` | 见 §5 待拍板 |
 
 ---
@@ -193,7 +194,8 @@ v1 要求在 `[0.40,0.70]` 做「轻微 S 压平」，δ 与 amount 耦合。两
 
 | 维度 | 判据 | 工具 |
 |---|---|---|
-| 默认等价 | `enabled=false` 时 48 张基线**逐位零差异** | `npm run check` 的 baseline 段 |
+| 默认等价 | `enabled=false` 时与 `base(x)` **逐位相同**（256 点，`shadow-zones.test.js`） | `npm run test` |
+| 新基线一致 | 默认档 48 张与 `tools/baseline/1.7.0` 零差异 | `npm run check` 的 baseline 段 |
 | 黑点纯净 | `x ≤ 0.03` 时 `\|f−x\| ≤ 2 码`；`x=0.05` 时 `≤ 3 码` | `shadow-zones.test.js`（纯 Node） |
 | 上锚 | `x ≥ 0.34` 时 `f(x) === base(x)`（逐位） | 同上 |
 | 斜率锚 | `x ≥ 0.34` 时相对斜率 = 1 ± 1e-4（中心差分 h=1e-4） | 同上 |
@@ -210,13 +212,12 @@ v1 要求在 `[0.40,0.70]` 做「轻微 S 压平」，δ 与 amount 耦合。两
 
 ## 5. 待拍板（实施前必须定，否则验收数字对不上）
 
-**⑤ 默认档策略** —— 决定「48/48 零差异」还是「48 张逐张重定标」：
+**⑤ 默认档策略 —— 已定：C（2026-12-13）**
 
-| 方案 | 默认 | 基线 | 效果 |
-|---|---|---|---|
-| A 全默认关 | `enabled=false` | 不动 | 最保守；用户抱怨的默认画面**依旧无脑拉亮**，要手动开 |
-| B 默认开 | `enabled=true, amount=0.30` | **必须重定标** | 默认就不再发灰，但「零差异」门禁失效 |
-| C 双门禁（推荐） | `enabled=true` | 重定标 + 保留 `enabled=false` 的等价测试 | 等价性仍可测（回归保护），目标也达成 |
+`shadowDetail.enabled` 默认 **true**、`liftAmount` 默认 **0.30**；48 张基线已按新曲线
+重新定标到 `tools/baseline/1.7.0`（`npm run verify` 0/48 超阈、最大差异 0.00000）。
+同时保留 `enabled=false` 的等价测试（`shadow-zones.test.js` 第 1 条，256 点逐位相同），
+所以「回退到 1.6.x 观感」这条路仍然可测，只是不再是默认。
 
 **⑥ 中调联动是否保留**：1.6 的公式已就绪且保 0.50 不动；但曲线自带 18–34% 压缩，
 再压一次可能过度。建议 `band` 扫频后再决定，默认 0。

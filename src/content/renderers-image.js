@@ -475,7 +475,7 @@ class ImageRenderer {
       const data = this._drawUniformData;
       const texelW = 1.0 / canvasW;
       const texelH = 1.0 / canvasH;
-      const lutReady = this.shared.toneLut.update(this.settings.bt2446a);
+      const lutReady = this.shared.toneLut.update(this.settings.bt2446a, this.settings.shadowDetail);
       computeUniformData(
         this.settings, canvasW, canvasH, texelW, texelH, 0, uv, data,
         {

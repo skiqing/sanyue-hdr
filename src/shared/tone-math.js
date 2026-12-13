@@ -62,8 +62,9 @@
     return out;
   }
 
-  function outputAt(encoded, peak, boost, lift, hdrCanvas) {
-    return liftAndCompress(lumaAt(encoded, peak, boost), peak, boost, lift, hdrCanvas);
+  function outputAt(encoded, peak, boost, lift, hdrCanvas, shadowDetail) {
+    return applyShadowDetail(encoded,
+      liftAndCompress(lumaAt(encoded, peak, boost), peak, boost, lift, hdrCanvas), shadowDetail);
   }
 
   // 单调递增 → 二分求解：让输入 0.5 的输出等于目标中调
@@ -125,7 +126,7 @@
   // ============ 1D LUT 生成（阶段 2）============
   // 只烘焙「BT.2446a 逆映射 + midToneLift」，不烘焙 8bit 高光压缩。
   // 压缩仍留在 shader 的 OKLab 之后做，保持原有管线顺序、避免两级压缩。
-  function outputRaw(encoded, peak, boost, lift) {
+  function outputRaw(encoded, peak, boost, lift, shadowDetail) {
     let out = lumaAt(encoded, peak, boost);
     if (lift > 0.001 && out > 1e-5) {
       const effectivePeak = Math.min(peak * boost, 5.0);
@@ -133,7 +134,7 @@
       const gamma = 1.0 / (1.0 + lift * 0.7);
       out = Math.max(Math.pow(norm, gamma) * effectivePeak, out);
     }
-    return out;
+    return applyShadowDetail(encoded, out, shadowDetail);
   }
 
   const _f32 = new Float32Array(1);
@@ -161,6 +162,44 @@
   // 为什么必须按画布拆两套：8bit 画布白点被 resolveTargets 收敛到 ≤1.25，
   // 且渲染末端还有 compressSDRHeadroom 把 >0.95 的部分压回 1.0；
   // 若 8bit 也走 HDR 那套（白点 1.5），亮部层全部落在压缩区里，收益被抹平。
+  // ============ 1.7.0 暗部细节（区间提亮 + 黑点回压）============
+  // 现状的问题不在「提亮太多」，而在 lift 是全局幂律：为了把中调锚到 targetMid，
+  // 它把 0~0.34 整段一起抬了（实测 0.05 处 +7.7 码），于是纯黑发灰、暗部与纯黑混在一起。
+  // 这里只做两件事，且都由 shadowDetail.enabled 控制（关 = 逐位等价现状）：
+  //   ① 黑点回压：把 base 相对输入的「超出量」在 0~9% 内按窗抵消 → 0~3% 输出等于输入；
+  //   ② 区间提亮：只在 9~25% 做**乘性**提亮，斜率与亮度同向上升。
+  // 加性提亮（v1 方案）会让 Δ 随亮度递减 → 斜率 <1 → 亮度上去、对比反而被压平，
+  // 那正是「拉亮发灰」的数学形式，所以这里必须是乘性。
+  const SHADOW_B_LO = 0.03;      // 黑点回压窗：0.03 起衰减
+  const SHADOW_B_HI = 0.09;      //            0.09 归零
+  const SHADOW_W_LO = 0.05;      // 提亮窗左肩：0.05→0.10 起量
+  const SHADOW_W_HI = 0.10;
+  const SHADOW_FADE_LO = 0.14;   // 右肩：0.14→0.34 衰减
+  const SHADOW_FADE_HI = 0.34;
+  const SHADOW_AMOUNT_MAX = 0.60;
+  const SHADOW_DEFAULT = Object.freeze({ enabled: true, liftAmount: 0.30 });
+
+  function smoothstep(lo, hi, x) {
+    const t = Math.min(Math.max((x - lo) / (hi - lo), 0), 1);
+    return t * t * (3 - 2 * t);
+  }
+
+  /**
+   * 输入编码 x、现状曲线输出 out，返回暗部处理后的输出（同一域）。
+   * enabled=false 或 amount=0 时原样返回 out —— 这是「48 张基线零差异」的唯一开关。
+   */
+  function applyShadowDetail(encoded, out, opts) {
+    if (!opts || opts.enabled !== true) return out;
+    const amount = Math.min(Math.max(Number(opts.liftAmount) || 0, 0), SHADOW_AMOUNT_MAX);
+    if (amount <= 0) return out;
+    const x = Math.min(Math.max(encoded, 0), 1);
+    const reclaim = 1 - smoothstep(SHADOW_B_LO, SHADOW_B_HI, x);
+    const weight = smoothstep(SHADOW_W_LO, SHADOW_W_HI, x)
+      * (1 - smoothstep(SHADOW_FADE_LO, SHADOW_FADE_HI, x));
+    const reclaimed = out - (out - x) * reclaim;
+    return Math.max(reclaimed * (1 + amount * weight), 0);
+  }
+
   const DUAL_DARK = { targetWhite: 1.15, targetMid: 0.46 };
   const DUAL_BRIGHT = { targetWhite: 1.5, targetMid: 0.48 };
   const DUAL_ROWS = 6;
@@ -170,7 +209,7 @@
   //   γ=1.4 是实测最优点：暗部 0~0.1 从 26 格增到 49 格，插值误差 7.17e-5 → 7.69e-7；
   //   γ 更大时暗部收益不再增加，高光代价却持续上升（γ1.8 高光误差 3.3 倍）。
   const LUT_GAMMA = 1.4;
-  function buildDualLut(bt, size) {
+  function buildDualLut(bt, size, shadowDetail) {
     const n = Math.max(2, Math.min(1024, Math.round(size || 256)));
     const sdr = resolveTargets(bt, false);
     const hdr = resolveTargets(bt, true);
@@ -183,26 +222,30 @@
     for (let i = 0; i < n; i++) {
       // 线性 x = i/(n-1) → 幂律 x = (i/(n-1))^GAMMA（暗部加密）
       const x = Math.pow(i / (n - 1), LUT_GAMMA);
-      out[i] = toHalf(outputRaw(x, sdr.white, 1.0, sdr.lift));
-      out[n + i] = toHalf(outputRaw(x, hdr.white, 1.0, hdr.lift));
-      out[2 * n + i] = toHalf(outputRaw(x, darkSdr.white, 1.0, darkSdr.lift));
-      out[3 * n + i] = toHalf(outputRaw(x, brightSdr.white, 1.0, brightSdr.lift));
-      out[4 * n + i] = toHalf(outputRaw(x, darkHdr.white, 1.0, darkHdr.lift));
-      out[5 * n + i] = toHalf(outputRaw(x, brightHdr.white, 1.0, brightHdr.lift));
+      out[i] = toHalf(outputRaw(x, sdr.white, 1.0, sdr.lift, shadowDetail));
+      out[n + i] = toHalf(outputRaw(x, hdr.white, 1.0, hdr.lift, shadowDetail));
+      out[2 * n + i] = toHalf(outputRaw(x, darkSdr.white, 1.0, darkSdr.lift, shadowDetail));
+      out[3 * n + i] = toHalf(outputRaw(x, brightSdr.white, 1.0, brightSdr.lift, shadowDetail));
+      out[4 * n + i] = toHalf(outputRaw(x, darkHdr.white, 1.0, darkHdr.lift, shadowDetail));
+      out[5 * n + i] = toHalf(outputRaw(x, brightHdr.white, 1.0, brightHdr.lift, shadowDetail));
     }
     return out;
   }
 
   // LUT 指纹：P3-2 起把 DUAL_* 常量的实际值也纳入指纹，
   // 改双层曲线参数时不再需要手动升级 'L6|' 前缀。
-  function lutFingerprint(bt) {
+  function lutFingerprint(bt, shadowDetail) {
     const sdr = resolveTargets(bt, false);
     const hdr = resolveTargets(bt, true);
+    // 暗部参数必须进指纹：否则改了 amount 会复用旧 LUT，画面不刷新
+    const sd = shadowDetail && shadowDetail.enabled === true
+      ? 's' + Math.min(Math.max(Number(shadowDetail.liftAmount) || 0, 0), SHADOW_AMOUNT_MAX).toFixed(3)
+      : 'soff';
     return 'L' + DUAL_ROWS + '|g' + LUT_GAMMA + '|'
       + DUAL_DARK.targetWhite + '|' + DUAL_DARK.targetMid + '|'
       + DUAL_BRIGHT.targetWhite + '|' + DUAL_BRIGHT.targetMid + '|'
       + sdr.white.toFixed(4) + '|' + sdr.lift.toFixed(4) + '|'
-      + hdr.white.toFixed(4) + '|' + hdr.lift.toFixed(4);
+      + hdr.white.toFixed(4) + '|' + hdr.lift.toFixed(4) + '|' + sd;
   }
 
   global.HdrToneMath = {
@@ -211,6 +254,8 @@
     outputRaw: outputRaw,
     toHalf: toHalf,
     buildDualLut: buildDualLut,
+    applyShadowDetail: applyShadowDetail,
+    SHADOW_DEFAULT: SHADOW_DEFAULT,
     DUAL_ROWS: DUAL_ROWS,
     LUT_GAMMA: LUT_GAMMA,
     SDR_KNEE: SDR_KNEE,

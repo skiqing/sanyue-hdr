@@ -620,7 +620,7 @@ class VideoRenderer {
       });
     }
     const data = new Float32Array(UNIFORM_FLOATS);
-    const lutReady = shared.toneLut.update(this.settings.bt2446a);
+    const lutReady = shared.toneLut.update(this.settings.bt2446a, this.settings.shadowDetail);
     computeUniformData(this.settings, W, H, 1 / W, 1 / H, 0, null, data, {
       outputIsHDR: true,
       hdrMode: this.hdrMode,
@@ -930,7 +930,7 @@ class VideoRenderer {
     x.sourceTexelHeight = srcH > 0 ? 1 / srcH : 0;
     // 指纹不变时 update 是空操作；上传失败时置 useLUT=0，跳过色调映射避免黑屏
     x.lutReady = this.shared?.toneLut
-      ? this.shared.toneLut.update(this.settings.bt2446a) : false;
+      ? this.shared.toneLut.update(this.settings.bt2446a, this.settings.shadowDetail) : false;
     return x;
   }
 
@@ -1046,7 +1046,7 @@ class VideoRenderer {
         });
       }
       const data = new Float32Array(UNIFORM_FLOATS);
-      const lutReady = this.shared.toneLut.update(this.settings.bt2446a);
+      const lutReady = this.shared.toneLut.update(this.settings.bt2446a, this.settings.shadowDetail);
       computeUniformData(this.settings, W, H, 1 / W, 1 / H, 0, null, data, {
         outputIsHDR: true,
         hdrMode: this.hdrMode,

@@ -55,6 +55,8 @@
     diagCounts: document.getElementById('diag-counts'),
     diagFrameSlot: document.getElementById('diag-frame-slot'),
     diagFrameSlotRow: document.getElementById('diag-frame-slot-row'),
+    diagShadowDetail: document.getElementById('diag-shadow-detail'),
+    diagShadowDetailRow: document.getElementById('diag-shadow-detail-row'),
     diagError: document.getElementById('diag-error'),
     diagErrorRow: document.getElementById('diag-error-row'),
     diagCopy: document.getElementById('diag-copy'),
@@ -153,6 +155,11 @@
 
     // 1.3.36：B1 前置去噪（开关 + 强度，强度项仅开启时展开）
     denoiseToggle: document.getElementById('denoise-toggle'),
+    shadowDetailToggle: document.getElementById('shadow-detail-toggle'),
+    shadowDetailToggleItem: document.getElementById('shadow-detail-toggle-item'),
+    shadowLift: document.getElementById('shadow-lift'),
+    shadowLiftValue: document.getElementById('shadow-lift-value'),
+    shadowLiftItem: document.getElementById('shadow-lift-item'),
     denoiseToggleItem: document.getElementById('denoise-toggle-item'),
     denoiseStrength: document.getElementById('denoise-strength'),
     denoiseStrengthValue: document.getElementById('denoise-strength-value'),
@@ -984,6 +991,13 @@
 
     // 1.3.36：B1 前置去噪（强度项仅开启时展开，与颗粒同款）
     el.denoiseToggle.checked = settings.denoise?.enabled === true;
+    // 1.7.0：暗部细节。缺省视为「开」——旧配置里没有这个组，不能因此把功能关掉。
+    const sdOn = settings.shadowDetail?.enabled !== false;
+    const sdAmt = settings.shadowDetail?.liftAmount ?? 0.30;
+    if (el.shadowDetailToggle) el.shadowDetailToggle.checked = sdOn;
+    if (el.shadowLift) el.shadowLift.value = sdAmt;
+    if (el.shadowLiftValue) el.shadowLiftValue.textContent = Math.round(sdAmt * 100) + '%';
+    if (el.shadowLiftItem) el.shadowLiftItem.classList.toggle('hidden', !sdOn);
     el.denoiseStrength.value = settings.denoise?.strength ?? 0.6;
     el.denoiseStrengthValue.textContent = (settings.denoise?.strength ?? 0.6).toFixed(2);
     el.denoiseStrengthItem.classList.toggle('hidden', settings.denoise?.enabled !== true);
@@ -1478,6 +1492,21 @@
       const v = parseFloat(el.denoiseStrength.value);
       settings.denoise.strength = v;
       el.denoiseStrengthValue.textContent = v.toFixed(2);
+      markDirty();
+    });
+
+    // 1.7.0：暗部细节。关掉时把强度滑块一起藏起来（与去噪同款交互）
+    el.shadowDetailToggle.addEventListener('change', () => {
+      settings.shadowDetail.enabled = el.shadowDetailToggle.checked;
+      if (el.shadowLiftItem) el.shadowLiftItem.classList.toggle('hidden', !settings.shadowDetail.enabled);
+      markDirty();
+    });
+
+    el.shadowLift.addEventListener('input', () => {
+      const v = clampByRange('shadowLift', parseFloat(el.shadowLift.value), 0.3);
+      settings.shadowDetail.liftAmount = v;
+      el.shadowLift.value = v;
+      el.shadowLiftValue.textContent = Math.round(v * 100) + '%';
       markDirty();
     });
 
@@ -2271,6 +2300,17 @@
     }
     add('diagFrameSlot', tr('diagFrameSlot', 'Frame 名额'), slotText,
       { hideIfEmpty: true, rowId: 'diagFrameSlotRow' });
+
+    // ⑨ 1.7.0：暗部细节。这一行读的是**设置**而不是内容脚本回报 ——
+    //   「为什么暗部和以前不一样」必须在面板上能自解释，否则会被当成渲染 bug。
+    const sdCfg = (typeof settings !== 'undefined' && settings && settings.shadowDetail) || null;
+    const sdOn = !sdCfg || sdCfg.enabled !== false;
+    const sdAmt = sdCfg && typeof sdCfg.liftAmount === 'number' ? sdCfg.liftAmount : 0.30;
+    add('diagShadowDetail', tr('diagShadowDetail', '暗部细节'),
+      sdOn
+        ? diagFill(tr('diagShadowDetailOn', '已开 · 提亮 {p}% · 黑点回压'), { p: Math.round(sdAmt * 100) })
+        : tr('diagShadowDetailOff', '已关闭（与 1.6.x 相同）'),
+      { rowId: 'diagShadowDetailRow' });
 
     // ⑦ 管线错误：非空才占位。
     //   ★ 面板口径：渲染循环里的异常（catch 里救回来的那种）原来只 warn 到控制台，

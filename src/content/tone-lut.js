@@ -26,23 +26,31 @@ class ToneLutManager {
     this._lastBt = null;
     this._lastW = NaN;
     this._lastM = NaN;
+    this._lastSdOn = null;
+    this._lastSdAmt = NaN;
   }
 
-  update(bt) {
+  update(bt, shadowDetail) {
     if (typeof HdrToneMath === 'undefined') return false;
     const w = bt && bt.targetWhite;
     const m = bt && bt.targetMid;
-    // 每帧热路径：settings 对象与两个目标值都没变，直接命中（external 路径每帧调用）
+    // 1.7.0：暗部参数也参与热路径判定。它是独立设置组，不在 bt 里，
+    //   只比 bt 引用会漏掉「只改暗部滑块」这一种情况。
+    const sdOn = !!(shadowDetail && shadowDetail.enabled === true);
+    const sdAmt = sdOn ? Number(shadowDetail.liftAmount) || 0 : 0;
     if (this.fingerprint !== null && bt === this._lastBt &&
-        w === this._lastW && m === this._lastM) return true;
-    const fp = HdrToneMath.lutFingerprint(bt);
+        w === this._lastW && m === this._lastM &&
+        sdOn === this._lastSdOn && sdAmt === this._lastSdAmt) return true;
+    const fp = HdrToneMath.lutFingerprint(bt, shadowDetail);
     if (fp === this.fingerprint) {
       this._lastBt = bt;
       this._lastW = w;
       this._lastM = m;
+      this._lastSdOn = sdOn;
+      this._lastSdAmt = sdAmt;
       return true;
     }
-    const data = HdrToneMath.buildDualLut(bt, this.size);
+    const data = HdrToneMath.buildDualLut(bt, this.size, shadowDetail);
     try {
       this.device.queue.writeTexture(
         { texture: this.texture },
@@ -54,6 +62,8 @@ class ToneLutManager {
       this._lastBt = bt;
       this._lastW = w;
       this._lastM = m;
+      this._lastSdOn = sdOn;
+      this._lastSdAmt = sdAmt;
       return true;
     } catch (e) {
       console.warn('[HDR Vision] LUT 上传失败，本次跳过色调映射:', e);
@@ -61,6 +71,8 @@ class ToneLutManager {
       this._lastBt = null;
       this._lastW = NaN;
       this._lastM = NaN;
+      this._lastSdOn = null;
+      this._lastSdAmt = NaN;
       return false;
     }
   }
@@ -73,5 +85,9 @@ class ToneLutManager {
     this.sampler = null;
     this.fingerprint = null;
     this._lastBt = null;
+    this._lastW = NaN;
+    this._lastM = NaN;
+    this._lastSdOn = null;
+    this._lastSdAmt = NaN;
   }
 }

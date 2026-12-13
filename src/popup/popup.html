@@ -48,6 +48,9 @@
         <div class="diag-row hidden" id="diag-frame-slot-row">
           <span data-i18n="diagFrameSlot">Frame 名额</span><b id="diag-frame-slot">—</b>
         </div>
+        <div class="diag-row" id="diag-shadow-detail-row">
+          <span data-i18n="diagShadowDetail">暗部细节</span><b id="diag-shadow-detail">—</b>
+        </div>
         <div class="diag-row diag-row-error hidden" id="diag-error-row">
           <span data-i18n="diagPipeline">管线错误</span><b id="diag-error">—</b>
         </div>
@@ -390,6 +393,24 @@
           </div>
           <input type="range" id="denoise-strength" value="0.6" data-range="denoiseStrength">
           <p class="setting-desc" data-i18n="denoiseStrengthDesc">0–1.00。越大压噪越强、也越容易抹掉细节。推荐 **0.60**；感知调参在高噪声片源上自动收紧</p>
+        </div>
+
+        <!-- ★ 1.7.0：暗部细节（区间提亮 + 黑点回压） -->
+        <div class="setting-item" id="shadow-detail-toggle-item">
+          <div class="setting-header">
+            <label for="shadow-detail-toggle" data-i18n="shadowDetailEnabled">暗部细节</label>
+            <input type="checkbox" id="shadow-detail-toggle" style="width:auto;">
+          </div>
+          <p class="setting-desc" data-i18n="shadowDetailEnabledDesc">默认开启。只在 9%~25% 的暗部提亮，同时把 0~3% 的纯黑压回纯黑 —— 修复「HDR 无脑拉亮、暗部发灰」。关掉后与 1.6.x 逐位相同</p>
+        </div>
+
+        <div class="setting-item" id="shadow-lift-item">
+          <div class="setting-header">
+            <label for="shadow-lift" data-i18n="shadowLiftLabel">暗部提亮</label>
+            <span class="setting-value" id="shadow-lift-value">30%</span>
+          </div>
+          <input type="range" id="shadow-lift" value="0.3" data-range="shadowLift">
+          <p class="setting-desc" data-i18n="shadowLiftDesc">0~60%。越大暗部越亮、暗部对比也越强；超过 **40%** 后 18%~34% 的过渡区会被压平，容易看出分带</p>
         </div>
 
         <!-- ★ 1.3.34：A1 输出抖动 + A2 胶片颗粒 -->

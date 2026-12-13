@@ -223,6 +223,34 @@
       "description": "Quality (1.3.36) \u2014 denoiseEnabledDesc",
       "message": "Off by default: suppresses coding noise before debanding/sharpening so noise is not mistaken for texture; perception tuning turns it on automatically for noisy sources"
    },
+   "shadowDetailEnabled": {
+      "description": "Quality (1.7.0) — shadowDetailEnabled",
+      "message": "Shadow detail"
+   },
+   "shadowDetailEnabledDesc": {
+      "description": "Quality (1.7.0) — shadowDetailEnabledDesc",
+      "message": "On by default. Lifts only the 9%-25% shadow zone and pulls 0%-3% pure black back to black, fixing washed-out shadows from brute-force HDR lifting. Turn off for bit-exact 1.6.x behaviour"
+   },
+   "shadowLiftLabel": {
+      "description": "Quality (1.7.0) — shadowLiftLabel",
+      "message": "Shadow lift"
+   },
+   "shadowLiftDesc": {
+      "description": "Quality (1.7.0) — shadowLiftDesc",
+      "message": "0%-60%. Higher means brighter shadows with more shadow contrast; above **40%** the 18%-34% transition zone flattens and banding can show"
+   },
+   "diagShadowDetail": {
+      "description": "Quality (1.7.0) — diagShadowDetail",
+      "message": "Shadow detail"
+   },
+   "diagShadowDetailOn": {
+      "description": "Quality (1.7.0) — diagShadowDetailOn",
+      "message": "on · lift {p}% · black reclaimed"
+   },
+   "diagShadowDetailOff": {
+      "description": "Quality (1.7.0) — diagShadowDetailOff",
+      "message": "off (identical to 1.6.x)"
+   },
    "denoiseVideoOnly": {
       "description": "Quality (1.3.36) \u2014 denoiseVideoOnly",
       "message": "Video only: image path skips pre-denoise"

@@ -223,6 +223,34 @@
       "description": "Quality (1.3.36) — denoiseEnabledDesc",
       "message": "默认关闭。在去色带/锐化之前压掉编码噪声，避免噪声被误判为纹理而保护放行；感知调参检测到高噪声片源会自动开启"
    },
+   "shadowDetailEnabled": {
+      "description": "Quality (1.7.0) — shadowDetailEnabled",
+      "message": "暗部细节"
+   },
+   "shadowDetailEnabledDesc": {
+      "description": "Quality (1.7.0) — shadowDetailEnabledDesc",
+      "message": "默认开启。只在 9%~25% 的暗部提亮，同时把 0~3% 的纯黑压回纯黑 —— 修复「HDR 无脑拉亮、暗部发灰」。关掉后与 1.6.x 逐位相同"
+   },
+   "shadowLiftLabel": {
+      "description": "Quality (1.7.0) — shadowLiftLabel",
+      "message": "暗部提亮"
+   },
+   "shadowLiftDesc": {
+      "description": "Quality (1.7.0) — shadowLiftDesc",
+      "message": "0~60%。越大暗部越亮、暗部对比也越强；超过 **40%** 后 18%~34% 的过渡区会被压平，容易看出分带"
+   },
+   "diagShadowDetail": {
+      "description": "Quality (1.7.0) — diagShadowDetail",
+      "message": "暗部细节"
+   },
+   "diagShadowDetailOn": {
+      "description": "Quality (1.7.0) — diagShadowDetailOn",
+      "message": "已开 · 提亮 {p}% · 黑点回压"
+   },
+   "diagShadowDetailOff": {
+      "description": "Quality (1.7.0) — diagShadowDetailOff",
+      "message": "已关闭（与 1.6.x 相同）"
+   },
    "denoiseVideoOnly": {
       "description": "Quality (1.3.36) — denoiseVideoOnly",
       "message": "仅视频：图片路径不执行前置去噪"

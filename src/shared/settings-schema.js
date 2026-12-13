@@ -138,6 +138,8 @@
     maxBoost: { min: 1.0, max: 3.0, step: 0.01 },
     shadowThreshold: { min: 0.05, max: 0.30, step: 0.01, displayScale: 100 },
     shadowCrush: { min: 0.0, max: 1.0, step: 0.01 },
+    // 1.7.0 暗部提亮强度：乘性增益，0.30 ≈ 暗部斜率 ×1.3；上限 0.6（再高 18-34% 压缩可见）
+    shadowLift: { min: 0.0, max: 0.6, step: 0.01, displayScale: 100 },
     // 分层合成：1 = 单层（关闭），2 = 现有 base/detail，3~4 = 多尺度级联
     dualLayers: { min: 1, max: 4, step: 1 },
     dualRadius: { min: 4, max: 32, step: 1 },
@@ -1089,6 +1091,9 @@
     //   不可分（设计稿 §1.3），干净源零变化是底线；低码率源由 D1 v2 像素
     //   实测（噪声分高于颗粒基线）驱动开启，或用户手动开。
     denoise: { enabled: false, strength: 0.6 },
+    // 1.7.0：暗部细节（区间提亮 + 黑点回压）。默认开 —— 这是对「HDR 无脑拉亮」
+    // 的默认修正；enabled=false 时与 1.6.x 逐位等价，供回退与基线对照。
+    shadowDetail: { enabled: true, liftAmount: 0.30 },
     // 系统 SDR 亮度同步记录：null 表示从未同步（旧配置 / 新装默认）
     calibration: null,
     // 自动调参所有权账本（§4）：applied/previous/userTouched 由 computeAutoTune
@@ -1483,6 +1488,18 @@
       if (raw.performance && typeof raw.performance === 'object' &&
           typeof raw.performance.iframeEnhance === 'boolean') {
         merged.performance.iframeEnhance = raw.performance.iframeEnhance;
+      }
+      // 1.7.0：暗部细节。与 autoDegrade / iframeEnhance 同款口径 ——
+      // 布尔只收显式值（否则 storage 里的 false 会被丢弃，等于开关关不掉），
+      // 强度走 clampField 夹到 [0, 0.6]。
+      if (raw.shadowDetail && typeof raw.shadowDetail === 'object') {
+        if (typeof raw.shadowDetail.enabled === 'boolean') {
+          merged.shadowDetail.enabled = raw.shadowDetail.enabled;
+        }
+        if (raw.shadowDetail.liftAmount !== undefined) {
+          merged.shadowDetail.liftAmount = clampField(
+            'shadowLift', raw.shadowDetail.liftAmount, merged.shadowDetail.liftAmount);
+        }
       }
       // 自动调参账本：storage / 快照里的账本逐字段重建（缺省保留 DEFAULT 的全新账本）
       if (raw.autoTune !== undefined) {
