@@ -52,6 +52,8 @@
     diagSource: document.getElementById('diag-source'),
     diagUiVersion: document.getElementById('diag-ui-version'),
     diagCounts: document.getElementById('diag-counts'),
+    diagFrameSlot: document.getElementById('diag-frame-slot'),
+    diagFrameSlotRow: document.getElementById('diag-frame-slot-row'),
     diagError: document.getElementById('diag-error'),
     diagErrorRow: document.getElementById('diag-error-row'),
     diagCopy: document.getElementById('diag-copy'),
@@ -2266,7 +2268,8 @@
         slotText = tr('diagFrameSlotUnsupported', '子 frame · 无法读取名额（按准予处理）');
       }
     }
-    add('diagFrameSlot', tr('diagFrameSlot', 'Frame 名额'), slotText, { hideIfEmpty: true });
+    add('diagFrameSlot', tr('diagFrameSlot', 'Frame 名额'), slotText,
+      { hideIfEmpty: true, rowId: 'diagFrameSlotRow' });
 
     // ⑦ 管线错误：非空才占位。
     //   ★ 面板口径：渲染循环里的异常（catch 里救回来的那种）原来只 warn 到控制台，

@@ -312,6 +312,7 @@ renderScale 0.85（−24%），第二档关 CAS（−12%），两者叠加已覆
 | 生成物 == 拆分源 | **1.6.6 起强制**（`build.js` 落地后自动由 skip 转强制） | `pack-paths.test.js` + `build.test.js` | `build --check` 必须退出 0；`content.js` 必须恰好是 manifest 顺序的拼接；`pack.js` / `build.js` 都不许自己写死版本号 |
 | 资源释放守卫 | **1.6.4 已落地**（T-3） | `resource-lifecycle.test.js` | 每个 `createTexture` / `createBuffer` 都有对应 `destroy`，按 class 分段判定（同名字段在另一个类里销毁过会造成假通过） |
 | **跨 frame 准入配对** | **1.6.7 新增**（E-1） | `frame-budget.test.js` | `all_frames` 打开时必须有 `match_about_blank` / `match_origin_as_fallback` / 名额模块 / SW 准入四处同时到位；`popup` 的 `GET_STATUS` 必须指定 `frameId: 0` |
+| **实机加载五项** | **1.6.9 新增**（`runtime-load.test.js`） | `runtime-load.test.js` + `tools/test/lib/` | 产物在浏览器里跑不跑得起来：popup 按 `<script src>` 顺序真跑、整份 `content.js` 真走到 `requestAdapter`、子 frame 先要名额再申请 device、诊断行文本与显隐、`GET_STATUS` 只问 `frameId: 0` |
 | 行为测试下限 | 已有 | `settings.test.js` P3-13 | 绝对数 ≥ 120 且占比 ≥ 50%，挡住"加一堆静态断言把比例稀释掉" |
 | 覆盖率门槛 | 1.7.0 分支已有，1.6.x 缺 | `package.json` | 线上这批按需补，不要和 1.7.0 重复造 |
 
@@ -332,3 +333,8 @@ renderScale 0.85（−24%），第二档关 CAS（−12%），两者叠加已覆
    功能等于没上。所以守卫不是分别检查两个配置项，而是先看 `all_frames`，再要求
    其余三项到位 —— 单独一条「manifest 里有 all_frames」永远绿，什么也守不住。
 
+4. **静态守卫只能证明「接线写了」，证明不了「值落到了节点上」。** 1.6.9 修的那个
+   诊断行就是反例：`add('diagFrameSlot'` 与 `diagFrameSlotDenied` 两条守卫都绿，
+   但 `popup.html` 里没有那个节点，`renderDiagnostics` 的 `if (node)` 把值默默丢了。
+   这类缺陷只有「真跑一遍、断言界面上出现了什么」抓得住，所以五项实机验证被做成了
+   `runtime-load.test.js`：跑产物树、跑真实脚本顺序、断言可观测结果。

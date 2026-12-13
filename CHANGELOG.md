@@ -8,6 +8,40 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [1.6.9] — 2026-12-13
+
+实机加载验证五项转为自动化用例（+13 条），并在转换过程中抓到一处真缺陷。
+
+### 修复
+
+- **诊断里的「Frame 名额」一行从未显示过**（1.6.7 引入）：`buildDiagRows` 写了
+  `add('diagFrameSlot', …)`、五种状态的文案（主 frame / 已用 / 已满 / 已关闭 / 无法读取）
+  也齐全，但 `popup.html` 里没有承载它的节点、`el` 里也没有引用 —— `renderDiagnostics`
+  的 `if (node)` 于是静默跳过。后果是主 frame 上少一行信息，子 frame 上等于
+  「名额已满、没增强」不给任何提示，只能靠猜。补节点 + `el` 引用 + `rowId`
+  （旧内容脚本不返回 `frameSlot` 时整行隐藏，不显示 0/0 的假状态）。
+  这个缺陷此前三条静态守卫全绿：它们查的是 `add('diagFrameSlot'` 与 `diagFrameSlotDenied`
+  这两个字符串在 `popup.js` 里存不存在，没有一条问过「值最后落在哪个节点上」。
+
+### 测试
+
+- 新增 `runtime-load.test.js`（13 条）：把五项实机验证逐条做成离线代理，全部跑**产物树**而不是源码树 ——
+  ① popup 按 `popup.html` 的 `<script src>` 顺序真跑，断言控件回填为共享 schema 归一后的值、滑杆范围来自
+  共享 `RANGES`、`booting` 已解锁；② 整份 `content.js` 在页面里真跑到 `requestAdapter`，并断言 bundle 里
+  的函数仍是严格函数（访问 `.caller` 抛 `TypeError`）；③ 以子 frame 身份跑同一份 bundle，断言
+  「先要名额、拿到后才申请 device」，且名额被拒时 `requestAdapter` 为 0；④ 诊断行文本与显隐；
+  ⑤ `GET_STATUS` 只问 `frameId: 0`，并让 mock 只对不带 frameId 的请求返回广告 iframe 的答案，
+  断言主状态取的是主 frame 结论。
+- 新增 `tools/test/lib/content-harness.js` / `popup-harness.js`：不引 jsdom，按产物树与
+  `popup.html` 里真实存在的 id / `data-range` / `data-i18n` 造最小 DOM；`innerHTML` 只实现
+  「写一串标签再按 class 查回来」（`renderPresets` 就这么用）。沙箱里的定时器全部 unref ——
+  controller 的 20s 心跳与 3s kick 会让 `node --test` 挂住不退出。
+- 负向验证（逐条破坏，确认会红）：去掉 `build.js` 的 `'use strict'` 注入 → ②转红；
+  去掉 `popup.html` 的 `settings-schema.js` → ①转红；去掉 `GET_STATUS` 的 `frameId: 0` → ⑤转红；
+  而 ④ 是先红后修的（修复前 `diag-frame-slot` 节点为 null）。
+
+---
+
 ## [1.6.8] — 2026-12-13
 
 M-1 文件拆分 + P-5 定标收口。渲染逻辑一行未改 —— 48 张基线 0 差异。
