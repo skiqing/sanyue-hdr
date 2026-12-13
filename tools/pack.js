@@ -7,18 +7,24 @@
  * 版本控制里的文件，是发版链上最脆的一环。这里把它收进仓库，包名跟 manifest 走。
  *
  * 用法：
- *   node tools/pack.js                          # 打当前工作树
- *   node tools/pack.js --src <目录>              # 打另一份源码（配合 git archive 补历史版本）
- *   node tools/pack.js --out <文件>              # 指定输出路径
+ *   node tools/pack.js                 # 先 build 再打包（唯一发布链：src → dist/build → zip）
+ *   node tools/pack.js --src <目录>     # 打一份原始源码树（配合 git archive 补历史版本）
+ *   node tools/pack.js --out <文件>     # 指定输出路径
  *
- * 原则：只读源码、只写 dist/。打包前强制校验「包内文件集 ⊇ 运行时所需文件集」，
- * 少一个文件就报错退出 —— 商店包缺文件不会在本地暴露，装上去才会白屏。
+ * 1.6.6（构建路线统一）：默认路径不再直接从 src 打 zip，而是先跑 tools/build.js
+ * 生成 dist/build，再从产物树打包。这样「合并内容脚本」只改变打包输入，
+ * 不改打包逻辑 —— 两条路径分叉（改了 src 忘了改产物）的可能性被压到一处。
+ * --src 保留给历史版本重打包：那些版本的 manifest 还是多文件内容脚本。
+ *
+ * 原则：只读源码/产物、只写 dist/。打包前强制校验「manifest 引用的文件都在树里」，
+ * 少一个就报错退出 —— 商店包缺文件不会在本地暴露，装上去才会白屏。
  */
 'use strict';
 
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
+const { buildTree, listFiles, DEFAULT_OUT } = require('./build.js');
 
 const ROOT = path.resolve(__dirname, '..');
 
@@ -125,6 +131,41 @@ function checkPopupRefs(src, files) {
   if (missing.length) throw new Error('popup.html 引用了未打包的资源:\n  ' + missing.join('\n  '));
 }
 
+/**
+ * 产物树校验：manifest 自己声明的每个路径都必须在树里。
+ * 这条替代了原来对 RUNTIME_FILES 的核对 —— 因为产物树的清单是 build 生成的，
+ * 手写清单会立刻与事实不符（这也正是 1.3.29 缺包的成因）。
+ */
+function validateTree(dir) {
+  const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+  const missing = [];
+  const need = (rel) => { if (!fs.existsSync(path.join(dir, rel))) missing.push(rel); };
+
+  for (const p of Object.values(manifest.icons || {})) need(p);
+  for (const p of Object.values((manifest.action && manifest.action.default_icon) || {})) need(p);
+  if (manifest.action && manifest.action.default_popup) need(manifest.action.default_popup);
+  if (manifest.background && manifest.background.service_worker) need(manifest.background.service_worker);
+  for (const cs of manifest.content_scripts || []) {
+    for (const p of cs.js || []) need(p);
+    for (const p of cs.css || []) need(p);
+  }
+  if (manifest.default_locale) need('_locales/' + manifest.default_locale + '/messages.json');
+
+  // popup.html 的本地引用（相对 popup 目录）也要落在树里，否则弹窗空白
+  const popupRel = manifest.action && manifest.action.default_popup;
+  if (popupRel) {
+    const html = fs.readFileSync(path.join(dir, popupRel), 'utf8');
+    for (const m of html.matchAll(/(?:src|href)="([^"]+)"/g)) {
+      const url = m[1];
+      if (/^(https?:|data:|#)/.test(url)) continue;
+      const resolved = path.normalize(path.join(path.dirname(popupRel), url)).replace(/\\/g, '/');
+      if (!fs.existsSync(path.join(dir, resolved))) missing.push(popupRel + ' → ' + resolved);
+    }
+  }
+  if (missing.length) throw new Error('产物树缺少被引用的文件:\n  ' + missing.join('\n  '));
+  return manifest;
+}
+
 function main() {
   const argv = process.argv.slice(2);
   const arg = (name, fallback) => {
@@ -132,20 +173,32 @@ function main() {
     return i >= 0 && argv[i + 1] ? argv[i + 1] : fallback;
   };
 
-  const src = path.resolve(arg('--src', ROOT));
-  const manifest = JSON.parse(fs.readFileSync(path.join(src, 'manifest.json'), 'utf8'));
-  const out = path.resolve(arg('--out', path.join(ROOT, 'dist', 'hdr-vision-' + manifest.version + '.zip')));
+  const srcArg = arg('--src', null);
+  let entries;
+  let manifest;
 
-  const absent = RUNTIME_FILES.filter((f) => !fs.existsSync(path.join(src, f)));
-  if (absent.length) throw new Error('缺少运行时文件:\n  ' + absent.join('\n  '));
-  checkPopupRefs(src, RUNTIME_FILES);
+  if (srcArg) {
+    // 历史版本：直接打一棵原始源码树（那时的 manifest 仍是多文件内容脚本）
+    const src = path.resolve(srcArg);
+    manifest = JSON.parse(fs.readFileSync(path.join(src, 'manifest.json'), 'utf8'));
+    const absent = RUNTIME_FILES.filter((f) => !fs.existsSync(path.join(src, f)));
+    if (absent.length) throw new Error('缺少运行时文件:\n  ' + absent.join('\n  '));
+    checkPopupRefs(src, RUNTIME_FILES);
+    entries = RUNTIME_FILES.map((f) => ({ name: f, raw: fs.readFileSync(path.join(src, f)) }));
+  } else {
+    // 唯一发布链：src → dist/build → zip
+    const tree = buildTree(DEFAULT_OUT);
+    manifest = validateTree(tree.dir);
+    entries = listFiles(tree.dir).sort().map((f) => ({ name: f, raw: fs.readFileSync(path.join(tree.dir, f)) }));
+  }
 
-  const entries = RUNTIME_FILES.map((f) => ({ name: f, raw: fs.readFileSync(path.join(src, f)) }));
+  const version = arg('--version', manifest.version);
+  const out = path.resolve(arg('--out', path.join(ROOT, 'dist', 'hdr-vision-' + version + '.zip')));
   fs.mkdirSync(path.dirname(out), { recursive: true });
   fs.writeFileSync(out, buildZip(entries));
 
   const kb = (fs.statSync(out).size / 1024).toFixed(1);
-  console.log('版本: ' + manifest.version);
+  console.log('版本: ' + version);
   console.log('生成: ' + path.relative(process.cwd(), out) + '（' + entries.length + ' 文件 / ' + kb + ' KB）');
 }
 

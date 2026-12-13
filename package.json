@@ -1,11 +1,13 @@
 {
   "name": "hdr-vision",
-  "version": "1.6.5",
+  "version": "1.6.6",
   "private": true,
   "description": "HDR Vision Chrome extension - dev tooling only (node_modules is not part of the extension bundle)",
   "scripts": {
     "test": "node --test tools/test/*.test.js",
     "lint": "eslint src tools",
+    "build": "node tools/build.js",
+    "build:check": "node tools/build.js --check",
     "baseline": "node tools/baseline.js",
     "baseline:check": "node tools/baseline.js --check",
     "band": "node tools/baseline.js --band --radius 12,4",

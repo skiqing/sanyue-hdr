@@ -29,6 +29,7 @@ const { RUNTIME_FILES } = require('../pack.js');
 
 const PACK = path.join(ROOT, 'tools/pack.js');
 const BUILD = path.join(ROOT, 'tools/build.js');
+const { listFiles, DEFAULT_OUT } = require('../build.js');
 
 /**
  * 只属于构建期、不进商店包的目录。新增这类目录必须在此登记 ——
@@ -123,29 +124,32 @@ function pathDivergence(a, b) {
 // A 层：商店包 ⟷ 清单 ⟷ 源文件
 // ==================================================================
 
-test('打包路径 行为：商店包条目集合与顺序等于打包清单（解压目录能跑不代表包能跑）', () => {
+test('打包路径 行为：商店包条目集合与顺序等于产物树（1.6.6 起打包输入是 dist/build）', () => {
   const { files } = packOnce();
-  assert.deepEqual([...files.keys()], RUNTIME_FILES,
-    '包内条目与 RUNTIME_FILES 不一致：漏一个装上就白屏，多一个是死重');
+  const fromTree = listFiles(DEFAULT_OUT).sort();
+  assert.deepEqual([...files.keys()], fromTree,
+    '包内条目与产物树不一致：漏一个装上就白屏，多一个是死重');
+  // 内容脚本必须已合并（多文件形态进包 = 构建没生效）
+  assert.ok(files.has('content.js'), '包里没有 content.js —— 内容脚本合并没生效');
+  const strays = [...files.keys()].filter((f) => f.startsWith('src/content/'));
+  assert.deepEqual(strays, [], '包内仍有未合并的内容脚本：' + strays.join(', '));
 });
 
-test('打包路径 行为：条目内容取自源码树，不存在从 dist/ 读文件的旁路', () => {
-  // 注意这条的效力在哪里：同一棵树上「包内字节 == 工作树字节」天然成立
-  // （实测：改坏 popup.css 后这条仍绿），所以它本身抓不到"打进陈旧产物"。
-  // 真正的牙齿是配对的那条静态断言 —— 只要打包脚本改从 dist/ 取文件，
-  // 上面这个恒等式立刻失效（dist/ 里是上一次的产物）。
+test('打包路径 行为：每次打包前都重建产物树，不吃上一次的残留', () => {
+  // 1.6.6 起打包输入是 dist/build。这里要保证的是「进包的东西是刚 build 出来的」，
+  // 而不是「等于工作树」—— 后者现在天然不成立（content.js 在树里没有同名文件）。
   const src = read('tools/pack.js');
-  const distReads = [...src.matchAll(/(?:readFileSync|createReadStream|readdirSync)\s*\(\s*[^)]*dist/g)];
-  assert.deepEqual(distReads.map((m) => m[0]), [],
-    '打包脚本从 dist/ 读输入：产物路径 A 会吃到产物路径 B 的残留（这正是 1.3.29 没包可发的成因）');
+  assert.match(src, /require\('\.\/build\.js'\)/, '打包脚本必须依赖 build.js，否则可能读陈旧产物');
+  assert.match(src, /buildTree\(/, '默认路径必须先调用 buildTree 再打包');
+  assert.doesNotMatch(src, /hdr-vision-[^']*\.zip'\s*\)\s*;?\s*$/m, '不该读历史 zip');
 
   const { files } = packOnce();
   const bad = [];
   for (const [name, bytes] of files) {
-    const onDisk = fs.readFileSync(path.join(ROOT, name));
+    const onDisk = fs.readFileSync(path.join(DEFAULT_OUT, name));
     if (!bytes.equals(onDisk)) bad.push(name);
   }
-  assert.deepEqual(bad, [], '包内文件与工作树不一致：说明打的是另一棵树');
+  assert.deepEqual(bad, [], '包内文件与产物树不一致：说明打的时候树被改过');
 });
 
 test('打包路径 行为：条目名是 POSIX 相对路径，不带顶层目录', () => {
@@ -164,8 +168,8 @@ test('打包路径 行为：zip 头声明的版本与 manifest 一致（包名�
   assert.match(stdout, new RegExp('版本:\\s*' + version.replace(/\./g, '\\.')),
     '打包脚本报告的版本与 manifest 不符');
   const src = read('tools/pack.js');
-  assert.match(src, /'hdr-vision-'\s*\+\s*manifest\.version/,
-    '包名必须由 manifest.version 派生');
+  assert.match(src, /'hdr-vision-'\s*\+\s*version/,
+    '包名必须由版本号派生（--src 模式下取源 manifest 的 version）');
   assert.doesNotMatch(src, /hdr-vision-\d/,
     '打包脚本里出现了硬编码版本号（1.2.42 那次事故就是这么来的）');
 });

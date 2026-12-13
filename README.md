@@ -71,7 +71,9 @@ npm run check      # 完整门禁：check:node + WGSL 编译 + shader parity + �
 npm run check:node # 纯 Node 子集（CI 用的就是这一条）：lint + 单元测试 + 验收报告
 npm test           # 仅单元测试
 npm run lint       # 仅 eslint
-npm run pack       # 打商店包到 dist/hdr-vision-<version>.zip
+npm run build      # 生成可发布产物树 dist/build/（内容脚本合并成 content.js）
+npm run build:check # 校验 dist/build 与 src 是否一致（改了 src 忘了 build 会红）
+npm run pack       # 先 build 再打商店包到 dist/hdr-vision-<version>.zip
 npm run verify     # 生成跨版本目视验收报告（tools/baseline/report-*.html）
 npm run baseline   # 抓一份当前画质基线（默认按 package.json 版本命名）
 npm run baseline:check # 只比对当前基线，不重抓（check 链里跑的就是这一条）
@@ -94,7 +96,8 @@ npm run perf:frames # 每帧 GPU 耗时采集（4K×画质矩阵，定标余量�
 | `probe-knobs.js` | 实测整体强度与细节增益的真实作用 |
 | `baseline.js` | 抓/比对画质基线；`--band` 频响扫频、`--noise` 压缩退化、`--temporal` 时域实验 |
 | `verify-baseline.js` | 生成跨版本目视验收报告（缺失的基线目录会跳过并在报告里点名） |
-| `pack.js` | 打商店 zip；清单缺文件、`popup.html` 引用的资源不在包内都直接失败 |
+| `build.js` | 生成产物树 `dist/build/`：内容脚本按 manifest 顺序合成 `content.js`；`--check` 比对产物与 src |
+| `pack.js` | 先 build 再打商店 zip；manifest 引用的文件缺一个、`popup.html` 引用的资源不在树里都直接失败 |
 | `perf.js` | 在 Chrome 里测单帧 CPU 耗时（`--samples` 出一组采样） |
 | `perf-frames.js` | 每帧 GPU 耗时采集：4K×画质配置矩阵，submit→done 墙钟，产出定标数据 |
 

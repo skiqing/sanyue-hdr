@@ -17,6 +17,9 @@ _*.svg
 
 # 打包产物（发布时单独生成）
 *.zip
+# 构建产物树（npm run build 生成）。**不进版本库** —— 提交生成物正是 1.7.0
+# 那次「手改生成物导致 build --check 全红」的根源，物理隔开比纪律可靠。
+dist/
 
 # 基线验收报告（派生产物，用 npm run verify 重新生成）
 tools/baseline/report-*.html

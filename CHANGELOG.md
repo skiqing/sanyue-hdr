@@ -8,6 +8,39 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [1.6.6] — 2026-12-13
+
+构建路线统一 + A-1：内容脚本合并为单一 `content.js`。渲染逻辑一行未改 —— 48 张基线 0 差异。
+
+### 构建
+
+- **唯一发布链**：`src/` → `tools/build.js` → `dist/build/` → `tools/pack.js` → `dist/hdr-vision-<ver>.zip`。
+  打包不再直接从源码树打，而是先构建再从产物树打包 —— 合并只改变打包输入，不改打包逻辑。
+  `--src` 保留给历史版本重打包（那些版本的 manifest 仍是多文件内容脚本）。
+- **内容脚本 10 → 1**：按 manifest 顺序拼接成 `content.js`，顺序在构建期定死。收益是
+  去掉「数组顺序错一位就 ReferenceError」这类只在装机后才暴露的失败，以及每个 frame
+  少解析 9 份文件（E-1 支持 iframe 后这个乘数会更大）。
+  **只合并内容脚本**：service worker 的 `importScripts` 与 popup 的 3 个脚本各有 2~3 个文件、
+  加载时机一次性，收益趋近于零而改错会让扩展整体起不来。
+- **严格模式必须由 bundle 顶层补一条**：原来 10 个文件各自以 `'use strict'` 开头、各自是
+  一份 script，拼成一份后只有第一段的指令还在首位，其余 9 段会掉回 sloppy 模式
+  （`this` 在普通函数里从 undefined 变 globalThis、隐式全局不再报错）。这类漂移不会让
+  测试变红，只会让线上行为悄悄变。
+- **`shared` 下的两份不能删**：`settings-schema.js` / `tone-math.js` 既是内容脚本、又被
+  `popup.html` 的 `<script src>` 和 SW 的 `importScripts` 引用。第一次构建就把它们从产物树
+  删掉了 —— 产物树里 popup 一打开就是空白，而本地 `src/` 一直跑得好好的。
+
+### 测试
+
+- 新增 `build.test.js`（7 条）：bundle 必须逐字节等于 manifest 顺序的拼接（多一个少一个都红）、
+  顶层严格模式指令、合并后无重复顶层声明、被 popup/SW 引用的 shared 文件仍在树里、
+  产物 manifest 只改内容脚本入口、不残留旧的多文件内容脚本、`--check` 能抓到手改产物。
+- `pack-paths.test.js` 的打包路径断言改为对齐产物树，并新增「每次打包前必须重建」
+  （`require('./build.js')` + `buildTree(`）与「包内不许有未合并的 `src/content/*.js`」。
+- `build --check` 已接入自查：改了 src 忘了 build，`npm run build:check` 直接红。
+
+---
+
 ## [1.6.5] — 2026-12-13
 
 工程护栏第二批（M-3 / M-4 / T-1 / T-6）。渲染主路径未动 —— 48 张基线 0 差异。
