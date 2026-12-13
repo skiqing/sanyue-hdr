@@ -121,6 +121,58 @@ test('行为：getNoiseProbePipeline 复用主 layout，destroy 清理探针资�
     '探针模块编译错误要上报（静默 null = 排查无门）');
 });
 
+// 1.6.1（F1/F12）行为级回归：真造一个 SharedVideoResources，真跑 getProbePipeline。
+// 文本断言抓不住这两条 —— F1 是构造函数漏初始化（运行时才炸），F12 是字符串写错
+// （运行期 this[moduleKey] 为 undefined，管线静默建不出来）。
+test('行为：F1/F12 —— 探针状态在构造时初始化，且外部路径用 shaderModuleExternal', async () => {
+  let lastDesc = null;
+  const sandbox = {
+    console,
+    LUT_SIZE: 64,
+    NOISE_PROBE_TILE: 32,
+    HDR_DISPLAY_AVAILABLE: false,
+    GPUShaderStage: { FRAGMENT: 1, VERTEX: 2 },
+    GPUBufferUsage: { COPY_DST: 1, MAP_READ: 2, UNIFORM: 4 },
+    GPUTextureUsage: { COPY_SRC: 1, RENDER_ATTACHMENT: 2, TEXTURE_BINDING: 4 },
+    invalidPipelines: new Set(),
+    videoShaderCode: '', videoShaderCodeCopy: '',
+    noiseProbeShaderCode: '', noiseProbeShaderCodeCopy: '',
+    reportShaderErrors: () => {},
+    ToneLutManager: class { update() { return true; } destroy() {} },
+    navigator: { gpu: { getPreferredCanvasFormat: () => 'bgra8unorm' } },
+    createPipelineChecked: () => null,
+    createPipelineCheckedAsync: async (device, desc, label) => {
+      lastDesc = desc;
+      return { label, desc };
+    },
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(sharedSrc + '\nthis.__SVR = SharedVideoResources;', sandbox);
+
+  const device = {
+    createShaderModule: (d) => ({ code: d.code }),
+    createSampler: () => ({}),
+    createBindGroupLayout: () => ({}),
+    createPipelineLayout: () => ({}),
+  };
+  const r = new sandbox.__SVR(device, 'external');
+  // F1：三个状态必须是对象（缺一个，_buildProbePipeline 首句就抛 TypeError）
+  // 注意：对象建在 vm 另一个 realm 里，deepEqual 会因原型不同而失败，改判类型 + 键数
+  for (const k of ['_probeBroken', '_probeRetries', '_probeBuilds']) {
+    assert.equal(typeof r[k], 'object', `F1：${k} 必须在构造时初始化`);
+    assert.ok(r[k] && Object.keys(r[k]).length === 0, `F1：${k} 初始应为空对象`);
+  }
+
+  const pipeline = await r.getProbePipeline(true);
+  assert.ok(pipeline, 'F1/F12：external 探针管线必须能真正建出来（修前这里恒为 null）');
+  // F12：模块必须取自真实属性 shaderModuleExternal（拼错成 shaderModuleExt 时是 undefined）
+  assert.equal(lastDesc.fragment.module, r.shaderModuleExternal,
+    'F12：探针管线必须用 shaderModuleExternal，不能是 undefined');
+  assert.equal(lastDesc.fragment.entryPoint, 'fragmentMain');
+  assert.equal(lastDesc.fragment.targets[0].format, 'rgba16float');
+});
+
 // ============ renderers：节流与重置（vm 沙箱真跑） ============
 const noiseSyncDef = extractMethod(renderersSrc, '_syncNoiseProbe');
 // 定义文本形如「  _syncNoiseProbe(now, dt) { ... }」，把签名改写成函数表达式

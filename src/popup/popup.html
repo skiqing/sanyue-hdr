@@ -427,6 +427,15 @@
 
         <div class="subsection-title" data-i18n="performanceSection">性能</div>
 
+        <!-- 1.6.1（F9）：自适应降档此前只有默认值、没有入口，等于恒开且关不掉 -->
+        <div class="setting-item">
+          <div class="setting-header">
+            <label for="auto-degrade-toggle" data-i18n="autoDegrade">自动降档</label>
+            <input type="checkbox" id="auto-degrade-toggle" style="width:auto;">
+          </div>
+          <p class="setting-desc" data-i18n="autoDegradeDesc">推荐开启。渲染耗时连续超预算时逐级降低渲染缩放、关闭双层 / 去色带 / 锐化；关闭后画质优先，弱机可能掉帧</p>
+        </div>
+
         <div class="setting-item">
           <div class="setting-header">
             <label for="render-scale" data-i18n="renderScale">渲染缩放</label>

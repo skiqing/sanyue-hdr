@@ -1464,6 +1464,13 @@
       }
       // 1.2.26：校准记录来自导入快照时必须逐字段校验，不能整包接收
       merged.calibration = normalizeCalibration(raw.calibration);
+      // ★ 1.6.1 修复（F9）：performance.autoDegrade 此前只有 DEFAULT 定义，
+      //   归一化白名单漏了它 —— storage 里的 false 会被整体丢弃，渲染端读到的
+      //   永远是默认的 true，等于「开关恒开、用户关不掉」。布尔字段按显式值收。
+      if (raw.performance && typeof raw.performance === 'object' &&
+          typeof raw.performance.autoDegrade === 'boolean') {
+        merged.performance.autoDegrade = raw.performance.autoDegrade;
+      }
       // 自动调参账本：storage / 快照里的账本逐字段重建（缺省保留 DEFAULT 的全新账本）
       if (raw.autoTune !== undefined) {
         merged.autoTune = normalizeAutoTune(raw.autoTune);

@@ -167,6 +167,14 @@
       "description": "Render scale label",
       "message": "Render scale"
    },
+   "autoDegrade": {
+      "description": "Auto degrade label",
+      "message": "Auto degrade"
+   },
+   "autoDegradeDesc": {
+      "description": "Auto degrade description",
+      "message": "Recommended on. When render time stays over budget, lowers render scale then disables dual layer / deband / sharpen step by step; turning it off favors quality and may drop frames on weak machines"
+   },
    "enhanceImages": {
       "description": "Enhance images label",
       "message": "Enhance images"

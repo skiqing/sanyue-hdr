@@ -8,6 +8,28 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [1.6.1] — 2026-12-13
+
+三处「已发布但实际不生效」的缺陷修复。渲染主路径未动 —— 48 张基线 0 差异。
+
+### 修复
+
+- **探针从 1.5.1 起从未成功过**（F1 + F12，两个独立缺陷叠加）：
+  - `SharedVideoResources` 构造函数漏初始化 `_probeBroken` / `_probeRetries`，
+    `_buildProbePipeline` 首句读取即 `TypeError`；由于在 async 函数内，异常变成
+    rejected promise —— setup 期的 `void` 拦不住（unhandled rejection），探针侧的
+    `.catch` 又静默吞掉，表现为「永不成功且不报错」。
+  - external 路径传入的模块名写成 `'shaderModuleExt'`，真实属性是
+    `shaderModuleExternal`，`this[moduleKey]` 恒为 `undefined`。
+  - 影响：HDR 校准探测与噪声探针全线失效，D1 感知调参自 1.5.1 起空转，
+    p90 永远无读数。修复后探针恢复，感知调参才真正开始工作。
+- **自适应降档开关关不掉**（F9）：`performance.autoDegrade` 只有
+  `DEFAULT_SETTINGS` 有定义，`normalizeSettings` 白名单漏了它 —— storage 里的
+  `false` 被整体丢弃，渲染端读到的永远是默认 `true`；popup 也没有入口。
+  现已按显式布尔值纳入归一化（非布尔脏值不接收），并在「性能」区加开关。
+
+---
+
 ## [1.6.0] — 2026-12-05
 
 性能优化方案第一、二阶段落地：绿条检测不再阻塞主线程，三处重复开销消除，

@@ -7199,3 +7199,38 @@ test('行为：预算边界——renderMs 在 35%~60% 区间不动作', () => {
   assert.equal(r._autoDegradeOverBudget, 0, '中间区间不累积超预算');
   assert.equal(r._autoDegradeUnderBudget, 0, '中间区间不累积低于预算');
 });
+
+// ============ 1.6.1 F9：自适应降档开关必须能关、能存、有入口 ============
+test('1.6.1 行为：normalizeSettings 保留 performance.autoDegrade=false', () => {
+  // 修前：白名单漏了这个字段，false 被整体丢弃 → 渲染端永远读到 true
+  const off = S.normalizeSettings({ performance: { autoDegrade: false } });
+  assert.equal(off.performance.autoDegrade, false, 'false 必须被保留（否则开关恒开）');
+  const on = S.normalizeSettings({ performance: { autoDegrade: true } });
+  assert.equal(on.performance.autoDegrade, true);
+  // 缺省仍是默认 true
+  assert.equal(S.normalizeSettings({}).performance.autoDegrade, true);
+  // 非布尔脏值不接收（与其它枚举字段同口径）
+  assert.equal(S.normalizeSettings({ performance: { autoDegrade: 'no' } }).performance.autoDegrade, true);
+  assert.equal(S.normalizeSettings({ performance: { autoDegrade: 0 } }).performance.autoDegrade, true);
+  // 往返：归一化后的结果再归一化必须稳定
+  assert.equal(S.normalizeSettings(off).performance.autoDegrade, false, '归一化必须幂等');
+});
+
+test('1.6.1：自动降档有 UI 入口，读写链路完整，双语文案成对', () => {
+  assert.match(popupHtml, /id="auto-degrade-toggle"/, 'popup.html 缺自动降档开关');
+  assert.match(popupHtml, /data-i18n="autoDegrade"/, '开关标签走 i18n');
+  assert.match(popup, /autoDegradeToggle: document\.getElementById\('auto-degrade-toggle'\)/,
+    'popup.js 未取控件引用');
+  assert.match(popup, /el\.autoDegradeToggle\.checked = settings\.performance\?\.autoDegrade !== false/,
+    'UI 回填缺省按开（旧配置无 performance 字段）');
+  assert.match(popup, /settings\.performance = \{[\s\S]{0,120}?autoDegrade: el\.autoDegradeToggle\.checked/,
+    '控件改动必须写回 settings.performance.autoDegrade');
+
+  const zh = JSON.parse(read('_locales/zh_CN/messages.json'));
+  const en = JSON.parse(read('_locales/en/messages.json'));
+  for (const key of ['autoDegrade', 'autoDegradeDesc']) {
+    assert.ok(zh[key] && zh[key].message, 'zh_CN 缺 ' + key);
+    assert.ok(en[key] && en[key].message, 'en 缺 ' + key);
+    assert.notEqual(zh[key].message, en[key].message, key + ' 中英不应同文');
+  }
+});

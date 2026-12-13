@@ -167,6 +167,14 @@
       "description": "Render scale label",
       "message": "渲染缩放"
    },
+   "autoDegrade": {
+      "description": "Auto degrade label",
+      "message": "自动降档"
+   },
+   "autoDegradeDesc": {
+      "description": "Auto degrade description",
+      "message": "推荐开启。渲染耗时连续超预算时逐级降低渲染缩放、关闭双层 / 去色带 / 锐化；关闭后画质优先，弱机可能掉帧"
+   },
    "enhanceImages": {
       "description": "Enhance images label",
       "message": "图片增强"

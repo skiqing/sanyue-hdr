@@ -71,6 +71,14 @@ class SharedVideoResources {
     this._disposed = false;
     // P1-3：探测任务的串行队列（见 withProbeLock）
     this._probeChain = Promise.resolve();
+    // ★ 1.6.1 修复（F1）：探针异步编译的状态必须在这里初始化。
+    //   _buildProbePipeline 首句就读 this._probeBroken[key]，未初始化时抛
+    //   TypeError —— 而它在 async 函数里，异常会变成 rejected promise：
+    //   setup 期的 void 拦不住（unhandled rejection），探针侧的 .catch 又会
+    //   静默吞掉，表现为「探针永不成功且不报错」。三个状态一并显式建好。
+    this._probeBuilds = {};
+    this._probeRetries = {};
+    this._probeBroken = {};
 
     // P4-1：pipeline 必须异步编译。同步 createRenderPipeline 会在渲染主线程上
     // 做完整着色器编译，冷启动 4 条管线累加可达数百毫秒 —— 表现就是视频卡住、
@@ -226,7 +234,7 @@ class SharedVideoResources {
     const key = useExternal ? '_probePipelineExt' : '_probePipelineCopy';
     if (this[key] && !invalidPipelines.has(this[key])) return this[key];
     return this._buildProbePipeline(key, useExternal,
-      useExternal ? 'shaderModuleExt' : 'shaderModuleCopy', 'fragmentMain',
+      useExternal ? 'shaderModuleExternal' : 'shaderModuleCopy', 'fragmentMain',
       useExternal ? 'probe/external' : 'probe/copy');
   }
 

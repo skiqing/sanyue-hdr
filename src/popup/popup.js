@@ -170,6 +170,7 @@
     renderScale: document.getElementById('render-scale'),
     renderScaleValue: document.getElementById('render-scale-value'),
     enhanceImages: document.getElementById('enhance-images'),
+    autoDegradeToggle: document.getElementById('auto-degrade-toggle'),
 
     hdrSourceMode: document.getElementById('hdr-source-mode'),
     canvasMode: document.getElementById('canvas-mode'),
@@ -1007,6 +1008,8 @@
     el.renderScale.value = settings.renderScale;
     el.renderScaleValue.textContent = Math.round(settings.renderScale * 100) + '%';
     el.enhanceImages.checked = settings.enhanceImages;
+    // 1.6.1（F9）：旧配置没有 performance 字段时按默认 true 展示
+    el.autoDegradeToggle.checked = settings.performance?.autoDegrade !== false;
 
     el.hdrSourceMode.value = settings.hdrSourceMode;
     el.hdrPeak.value = settings.hdrPeakNits;
@@ -1511,6 +1514,16 @@
 
     el.enhanceImages.addEventListener('change', () => {
       settings.enhanceImages = el.enhanceImages.checked;
+      markDirty();
+    });
+
+    // 1.6.1（F9）：写回 performance.autoDegrade。归一化已改为显式收这个布尔值，
+    // 否则保存后会被丢弃、开关看起来点了但永远回到开。
+    el.autoDegradeToggle?.addEventListener('change', () => {
+      settings.performance = {
+        ...(settings.performance || {}),
+        autoDegrade: el.autoDegradeToggle.checked,
+      };
       markDirty();
     });
 
