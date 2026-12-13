@@ -278,7 +278,7 @@ class VideoRenderer {
     // P1-5：有的播放器先播放、后建 MediaKeys，_setup 时 mediaKeys 还是 null。
     // encrypted 事件是「这段内容走 EME」的可靠信号，收到就交回原视频。
     this._onEncrypted = () => this._abortForDRM('encrypted 事件');
-    try { video.addEventListener('encrypted', this._onEncrypted); } catch {}
+    try { video.addEventListener('encrypted', this._onEncrypted); } catch (e) { debugWarn('renderers/_setup', e); }
     this.probe = probeSource(video);
     this.sourceIsHDR = this.probe.isHDR;
     // ★ HDR 源不再一律跳过：auto 模式按探测到的传输函数走 PQ/HLG 解码专线
@@ -336,7 +336,7 @@ class VideoRenderer {
     //   （与主管线同口径），不在 setup 同步编译，也不留到 T+10s 首探在播放中的
     //   渲染主线程上首次编译。失败只是「本次无读数」，探针本体自己降级停用。
     if (this.settings?.autoTune?.enabled !== false) {
-      try { void this.shared.getNoiseProbePipeline(this.useExternalTexture); } catch {}
+      try { void this.shared.getNoiseProbePipeline(this.useExternalTexture); } catch (e) { debugWarn('renderers/_setup', e); }
     }
     this._updateCanvasSize();
 
@@ -697,7 +697,7 @@ class VideoRenderer {
       u16 = new Uint16Array(buffer.getMappedRange().slice(0));
     } finally {
       // 读回异常时也必须 unmap，否则缓冲永久 mapped，后续探测全部失败。
-      try { buffer.unmap(); } catch {}
+      try { buffer.unmap(); } catch (e) { debugWarn('renderers/_probePadStrip', e); }
     }
     return this._countGreenRows(u16, W, H);
   }
@@ -749,7 +749,7 @@ class VideoRenderer {
     const elemHeight = video.clientHeight || videoRect.height;
 
     let objectFit = 'contain';
-    try { objectFit = getComputedStyle(video).objectFit || 'contain'; } catch {}
+    try { objectFit = getComputedStyle(video).objectFit || 'contain'; } catch (e) { debugWarn('renderers/_updateCanvasSize', e); }
 
     const videoAspect = srcW / srcH;
     const elemAspect = elemWidth / elemHeight;
@@ -1115,7 +1115,7 @@ class VideoRenderer {
       try {
         u16 = new Uint16Array(buffer.getMappedRange().slice(0));
       } finally {
-        try { buffer.unmap(); } catch {}
+        try { buffer.unmap(); } catch (e) { debugWarn('renderers/_probeFrameStatsLocked', e); }
       }
 
       let above = 0;
@@ -1250,7 +1250,7 @@ class VideoRenderer {
   _unwatchDevicePixelRatio() {
     if (this._dprQuery && this._onDprChange &&
         typeof this._dprQuery.removeEventListener === 'function') {
-      try { this._dprQuery.removeEventListener('change', this._onDprChange); } catch {}
+      try { this._dprQuery.removeEventListener('change', this._onDprChange); } catch (e) { debugWarn('renderers/_unwatchDevicePixelRatio', e); }
     }
     this._dprQuery = null;
   }
@@ -1336,7 +1336,7 @@ class VideoRenderer {
       return;
     }
     if (this.videoTexture) {
-      try { this.videoTexture.destroy(); } catch {}
+      try { this.videoTexture.destroy(); } catch (e) { debugWarn('renderers/_ensureVideoTexture', e); }
       this.videoTexture = null;
     }
     this._copyBindGroup = null;
@@ -1668,7 +1668,7 @@ class VideoRenderer {
       } catch (e) {
         lastErr = e;
         if (this.videoTexture) {
-          try { this.videoTexture.destroy(); } catch {}
+          try { this.videoTexture.destroy(); } catch (e) { debugWarn('renderers/_createCopyBindGroup', e); }
           this.videoTexture = null;
           this._videoTextureW = 0;
           this._videoTextureH = 0;
@@ -1722,7 +1722,7 @@ class VideoRenderer {
     this.bindGroupLayout = this.shared.getExternalLayout();
     this._resetCopyTarget();
     if (this.videoTexture) {
-      try { this.videoTexture.destroy(); } catch {}
+      try { this.videoTexture.destroy(); } catch (e) { debugWarn('renderers/_maybeRestoreExternal', e); }
       this.videoTexture = null;
       this._videoTextureW = 0;
       this._videoTextureH = 0;
@@ -2027,7 +2027,7 @@ class VideoRenderer {
       });
       // 无接收方 / 扩展重载属正常，吞掉不刷面板（与 SW 广播同款限频思路）
       if (pending && typeof pending.catch === 'function') pending.catch(() => {});
-    } catch {}
+    } catch (e) { debugWarn('renderers/_syncAutoTuneEvidence', e); }
   }
 
   // ★ 1.3.35（D1 v2）：噪声探针节流。与 v1 证据采集同一套播放判定（暂停/seek/
@@ -2164,7 +2164,7 @@ class VideoRenderer {
         await buffer.mapAsync(GPUMapMode.READ);
         u16 = new Uint16Array(buffer.getMappedRange().slice(0));
       } finally {
-        try { buffer.unmap(); } catch { /* 已 unmap 时忽略 */ }
+        try { buffer.unmap(); } catch (e) { debugWarn('renderers/_probeNoiseScoreLocked', e); }  // 已 unmap 时忽略
       }
 
       // metric 在 r 通道（rgba16float，每像素 8 字节步进 4）
@@ -2190,7 +2190,7 @@ class VideoRenderer {
         });
         // 无接收方 / 扩展重载属正常，吞掉不刷面板（与 v1 证据同款）
         if (pending && typeof pending.catch === 'function') pending.catch(() => {});
-      } catch { /* chrome 不可用时静默 */ }
+      } catch (e) { debugWarn('renderers/_probeNoiseScoreLocked', e); }  // chrome 不可用时静默
       // 读数留档（诊断面板用）：发送成功与否不影响记录 —— SW 没起来时
       // 面板至少能看到「探针跑过、读数多少」，排查面更大。
       this._lastNoiseReadout = { score, p90: p90Score, srcKey, at: Date.now() };
@@ -2266,7 +2266,7 @@ class VideoRenderer {
     // P1-1：取消上一源尚未触发的延迟绿边检测
     if (this._greenDetectTimer) {
       const cancel = typeof cancelIdleCallback === 'function' ? cancelIdleCallback : clearTimeout;
-      try { cancel(this._greenDetectTimer); } catch {}
+      try { cancel(this._greenDetectTimer); } catch (e) { debugWarn('renderers/_onSourceChanged', e); }
       this._greenDetectTimer = null;
     }
     // P2-6：旧片源的失败与退避状态不适用于新片源
@@ -2440,6 +2440,28 @@ class VideoRenderer {
     return false;
   }
 
+  /**
+   * P-1：帧种子只在**真有消费者**时前进。
+   *
+   * 消费者只有 dither / grain（shaders.js 的 noiseSlide 仅被 blueNoiseAt 调用，
+   * 而 blueNoiseAt 只服务这两个函数），且两者都写在 `outputIsHDR < 0.5` 分支里 ——
+   * 16float 画布没有量化误差，整个输出端附加被跳过。
+   *
+   * 1.6.4 之前条件里还挂着 `deband.enabled`：deband 全文不读种子，可它默认开启，
+   * 于是「抖动/颗粒都关」的用户每帧都会改一次种子，让 _uniformDataEquals 的去重
+   * 永远命不中（每帧固定一次 50 字段重算 + writeBuffer）。摘掉之后种子只在
+   * 8bit 画布的 dither/grain 开启时变化，其余情况保持常量、去重生效。
+   *
+   * 返回是否前进，供测试直接判定，不必去断言渲染循环里的源码文本。
+   */
+  _advanceFrameSeed() {
+    if (this.canvasFormat === 'rgba16float') return false;
+    const s = this.settings;
+    if (!s || !(s.dither?.enabled || s.grain?.enabled)) return false;
+    this._frameSeed = (this._frameSeed + 1) % 1000;
+    return true;
+  }
+
   _renderFrame() {
     if (this.failed || this.destroyed) return this._skip('dead');
     // P2-6：退避窗口内不提交任何绘制（帧回调仍在跑，开销只有一次时间戳比较）
@@ -2452,13 +2474,9 @@ class VideoRenderer {
     if (this.video.readyState < 2) return this._skip('notready');
 
     try {
-      // ★ 种子服务输出端时变噪声（A1 抖动 / A2 颗粒的帧间游动；1.3.34 前是
-      //   deband 预留槽位，着色器从未消费）。任一开启时每帧递增；全关时保持
-      //   常量，让 uniform 比较得以命中去重。
-      if (this.settings?.deband?.enabled || this.settings?.dither?.enabled
-        || this.settings?.grain?.enabled) {
-        this._frameSeed = (this._frameSeed + 1) % 1000;
-      }
+      // ★ 种子服务输出端时变噪声（A1 抖动 / A2 颗粒的帧间游动）。
+      //   P-1：抽成方法后可以行为级测到「deband 开着也不动」，详见 _advanceFrameSeed。
+      this._advanceFrameSeed();
       // ★ 每个片源检测一次顶部绿条（源帧自带时裁掉）；换源必须重新判定（P1-1）
       if (!this._syncSourceState()) return this._skip('source');
 
@@ -2564,7 +2582,7 @@ class VideoRenderer {
     this.isRendering = false;
     this._stopCanvasWatch();
     if (this.videoFrameCallbackId !== null && this.video) {
-      try { this.video.cancelVideoFrameCallback(this.videoFrameCallbackId); } catch {}
+      try { this.video.cancelVideoFrameCallback(this.videoFrameCallbackId); } catch (e) { debugWarn('renderers/stopRendering', e); }
       this.videoFrameCallbackId = null;
     }
     if (this.animationFrameId !== null) {
@@ -2608,7 +2626,7 @@ class VideoRenderer {
     this._unwatchDevicePixelRatio();
     if (this._repaintHandle) {
       const cancel = typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : clearTimeout;
-      try { cancel(this._repaintHandle); } catch {}
+      try { cancel(this._repaintHandle); } catch (e) { debugWarn('renderers/destroy', e); }
       this._repaintHandle = 0;
     }
     // ★ 1.2.64：补齐行探针是延迟任务，销毁后不能再去碰 device
@@ -2619,7 +2637,7 @@ class VideoRenderer {
     // P1-1：延迟绿边检测同理 —— 销毁后不再碰 video/canvas
     if (this._greenDetectTimer) {
       const cancel = typeof cancelIdleCallback === 'function' ? cancelIdleCallback : clearTimeout;
-      try { cancel(this._greenDetectTimer); } catch {}
+      try { cancel(this._greenDetectTimer); } catch (e) { debugWarn('renderers/destroy', e); }
       this._greenDetectTimer = null;
     }
     if (this.video && this._videoResizeHandler) {
@@ -2629,11 +2647,11 @@ class VideoRenderer {
     }
     // P1-5：迟到的 encrypted 事件不再回调（renderer 已销毁）
     if (this.video && this._onEncrypted) {
-      try { this.video.removeEventListener('encrypted', this._onEncrypted); } catch {}
+      try { this.video.removeEventListener('encrypted', this._onEncrypted); } catch (e) { debugWarn('renderers/destroy', e); }
     }
     this._onEncrypted = null;
     if (this.videoTexture) {
-      try { this.videoTexture.destroy(); } catch {}
+      try { this.videoTexture.destroy(); } catch (e) { debugWarn('renderers/destroy', e); }
       this.videoTexture = null;
     }
     if (this.canvas && this.canvas.parentElement) {
@@ -2655,12 +2673,16 @@ class VideoRenderer {
     this.container = null;
     this.nijiLucidCanvas = null;
     this.lastUniformData = null;
+    // ★ 1.6.4（T-3）：uniformBuffer 是每渲染器自己 createBuffer 的显存对象，
+    //   原来只置 null —— GC 只回收 JS 引用，GPUBuffer 要等 device 一起没。
+    //   一个页面反复换源/降档重建渲染器时，这些 4KB 小对象会一直攒到 device 销毁。
+    try { this.uniformBuffer?.destroy(); } catch (e) { debugWarn('renderers/destroy', e); }
     this.uniformBuffer = null;
     // P1-4：释放校准用 buffer 与绿条检测 canvas
-    try { this._probeUniform?.destroy(); } catch {}
+    try { this._probeUniform?.destroy(); } catch (e) { debugWarn('renderers/destroy', e); }
     this._probeUniform = null;
     // 1.3.35：噪声探针的 uniform 同属每渲染器资源，与 _probeUniform 同口径释放
-    try { this._noiseUniform?.destroy(); } catch {}
+    try { this._noiseUniform?.destroy(); } catch (e) { debugWarn('renderers/destroy', e); }
     this._noiseUniform = null;
     // P1-3：撤销尚未触发的校准重试，避免销毁后仍持有 video/device
     if (this._calibrationTimer) {
@@ -2882,7 +2904,7 @@ class ImageRenderer {
     let objectFit = 'fill';
     try {
       objectFit = window.getComputedStyle(img).objectFit || 'fill';
-    } catch {}
+    } catch (e) { debugWarn('renderers/_computeUV', e); }
 
     if (objectFit === 'cover') {
       const s = Math.max(lw / nw, lh / nh);
@@ -3002,7 +3024,7 @@ class ImageRenderer {
   _createTexture(width, height) {
     if (this.texture && this.texture.width === width && this.texture.height === height) return;
     if (this.texture) {
-      try { this.texture.destroy(); } catch {}
+      try { this.texture.destroy(); } catch (e) { debugWarn('renderers/_createTexture', e); }
     }
     this.texture = this.device.createTexture({
       size: [width, height, 1],
@@ -3050,7 +3072,7 @@ class ImageRenderer {
         this._draw();
         this.lastRenderedSrc = src;
         return;
-      } catch (e) { /* fallthrough */ }
+      } catch (e) { debugWarn('renderers/_render', e); }  // 拿不到外部纹理就走下面的快照路径
     }
 
     this._renderViaBitmap(width, height, canUploadDirectly);
@@ -3230,7 +3252,7 @@ class ImageRenderer {
       }
     }
     if (this.texture) {
-      try { this.texture.destroy(); } catch {}
+      try { this.texture.destroy(); } catch (e) { debugWarn('renderers/destroy', e); }
       this.texture = null;
     }
     this._drawBindGroup = null;
@@ -3241,6 +3263,8 @@ class ImageRenderer {
     }
     this.canvas = null;
     this.context = null;
+    // ★ 1.6.4（T-3）：与 VideoRenderer 同口径 —— GPUBuffer 必须显式 destroy
+    try { this.uniformBuffer?.destroy(); } catch (e) { debugWarn('renderers/destroy', e); }
     this.uniformBuffer = null;
     if (this._positionAcquired) {
       releaseRelativeContainer(this.container);

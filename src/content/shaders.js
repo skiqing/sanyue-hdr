@@ -153,7 +153,7 @@ function reportGpuSetupError(label, detail) {
   const text = label + '：' + detail;
   console.error('[HDR Vision] 渲染管线不可用（' + text + '）');
   if (typeof pipelineErrorHandler === 'function') {
-    try { pipelineErrorHandler(label, text); } catch (e) { /* 忽略回调异常 */ }
+    try { pipelineErrorHandler(label, text); } catch (e) { debugWarn('shaders/reportGpuSetupError', e); }  // 回调抛错不能反过来打断上报
   }
 }
 

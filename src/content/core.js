@@ -27,6 +27,38 @@ const STATUS = {
   SHADER_ERROR: 'shader_error',
 };
 
+// ★ 1.6.4（M-2）：静默 catch 的可观测出口。
+//
+// 全仓几十处 `catch {}` 都是为了「旧浏览器无此 API」「降级失败不该炸主流程」而留的，
+// 一个都不留痕本身是对的 —— 但真缺陷会穿着降级的外衣溜过去：F1/F12 就是这样
+// 从 1.5.1 潜伏到 1.6.1 的（噪声探针每 5s 抛一次 TypeError，全被 `.catch(() => {})`
+// 吞掉，表现为「永不成功且不报错」）。
+//
+// 这里刻意不做成 `safe(fn)` 包装：那会给人人都在跑的路径每次调用加一个闭包分配。
+// 只加一次布尔判断 —— 关着的时候等于什么都没发生，打开时把 (标签, 错误) 打出来。
+// 打开方式（二选一，都是现场调试用，不进设置界面）：
+//   DevTools 里 `window.__hdrVisionDebug = true`
+//   或在页面 localStorage 里 `localStorage.hdrVisionDebug = '1'`
+let DEBUG_ON = null;   // null = 还未探测；之后只读
+
+function detectDebugEnabled() {
+  try {
+    if (typeof window !== 'undefined' && window.__hdrVisionDebug) return true;
+  } catch {}
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage.getItem('hdrVisionDebug') === '1') return true;
+  } catch {}
+  return false;
+}
+
+function debugWarn(tag, err) {
+  if (DEBUG_ON === null) DEBUG_ON = detectDebugEnabled();
+  if (!DEBUG_ON) return;
+  try {
+    console.warn('[HDR Vision] ' + tag + ':', err && err.message ? err.message : err);
+  } catch {}
+}
+
 const IMAGE_MIN_PIXELS = 50_000;
 const IMAGE_CONCURRENCY_TIERS = [
   { maxPixels: 1_000_000, max: 60 },

@@ -296,7 +296,7 @@ class HDRController {
     this._dropManagers();
     const old = this.device;
     this.device = null;
-    if (old) { try { old.destroy(); } catch {} }
+    if (old) { try { old.destroy(); } catch (e) { debugWarn('controller/_dropDevice', e); } }
   }
 
   // 幂等启动：设备 + manager + pipeline 编译都在这里，重复调用不会叠加。
@@ -308,7 +308,7 @@ class HDRController {
     // destroy() → bfcache 重入 init() 时，上一轮启动可能还在 await requestDevice。
     // 等它收尾再开始，否则两次申请会互相覆盖（后一次 destroy 掉前一次的 device）。
     if (this._gpuStartPromise) {
-      try { await this._gpuStartPromise; } catch {}
+      try { await this._gpuStartPromise; } catch (e) { debugWarn('controller/_startGpu', e); }
       if (this._destroyed) return;
     }
     if (!this.settings?.enabled || !navigator.gpu) return;
@@ -360,7 +360,7 @@ class HDRController {
       // 放在 await 之后：申请失败时不会把还能用的旧 device 提前弄没。
       const previous = this.device;
       this.device = nextDevice;
-      if (previous && previous !== nextDevice) { try { previous.destroy(); } catch {} }
+      if (previous && previous !== nextDevice) { try { previous.destroy(); } catch (e) { debugWarn('controller/_requestDevice', e); } }
       this._deviceGeneration++;
       this._watchDevice(this.device, this._deviceGeneration);
       this._deviceLost = false;
@@ -479,7 +479,7 @@ class HDRController {
       // P0-1：启动流程可能正在申请 device，先等它结束再判定 —— 否则两个
       // requestDevice 会相互覆盖，后一次把前一次刚拿到的 device destroy 掉。
       if (this._gpuStartPromise) {
-        try { await this._gpuStartPromise; } catch {}
+        try { await this._gpuStartPromise; } catch (e) { debugWarn('controller/_handleDeviceLost', e); }
         if (this._destroyed) return;
         // 启动流程已经拿到可用 device 并建好 manager：这次 lost 属于旧 device，
         // 恢复已完成，不必再申请一次。
@@ -497,7 +497,7 @@ class HDRController {
       // 阶段一#2：await 期间可能发生 pagehide → destroy()，恢复线程醒来后
       // 必须重新确认状态，否则会复活已销毁的 controller（新建 canvas + GPU 资源泄漏）
       if (this._destroyed) {
-        if (newDevice) { try { newDevice.destroy(); } catch {} }
+        if (newDevice) { try { newDevice.destroy(); } catch (e) { debugWarn('controller/_handleDeviceLost', e); } }
         return;
       }
       if (!newDevice) throw new Error('No GPU device during recovery');
@@ -760,7 +760,7 @@ class HDRController {
     this._cleanupFns = [];
     this._dropManagers();
     // P1-4：释放 device 本身（lost 回调收到 reason='destroyed' 会被忽略）
-    try { this.device?.destroy(); } catch {}
+    try { this.device?.destroy(); } catch (e) { debugWarn('controller/destroy', e); }
     this.device = null;
     // 注意：不清 _gpuStartPromise —— 若启动流程仍在 await，下一轮 _startGpu
     // 会先等它收尾，避免两次 requestDevice 互相覆盖。它自己的 finally 会清空。

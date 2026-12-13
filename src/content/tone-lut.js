@@ -67,7 +67,7 @@ class ToneLutManager {
 
   // P1-4：shared 资源随重建/bfcache 一起释放，避免 device 仍存活时累积纹理。
   destroy() {
-    try { this.texture?.destroy(); } catch {}
+    try { this.texture?.destroy(); } catch (e) { debugWarn('tone-lut/destroy', e); }
     this.texture = null;
     this.view = null;
     this.sampler = null;

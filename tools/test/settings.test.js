@@ -5531,7 +5531,8 @@ test('缺陷审查修复：枚举白名单、诊断不谎报实测、按需启�
   const renderers = read('src/content/renderers.js');
   // 换源先作废旧测量；路径切换必须重算采样窗；读回异常必须 unmap
   assert.match(renderers, /_maybeProbePad\(srcW, srcH\);\s*\n\s*const pad = this\._externalPad\(\);/);
-  assert.match(renderers, /try \{ buffer\.unmap\(\); \} catch \{\}/);
+  assert.match(renderers, /try \{ buffer\.unmap\(\); \} catch \(e\) \{ debugWarn\('renderers\/[\w_]+', e\); \}/,
+    '读回异常必须 unmap，且失败要留痕（M-2 后空 catch 一律挂 debugWarn）');
   assert.match(renderers, /this\._rvfcBaseline = -1;/);
 });
 
@@ -6989,16 +6990,48 @@ function extractClassMethod(src, className, methodName) {
   return src.slice(at, end);
 }
 
+/**
+ * T-4：降档场景必须从 schema 派生，不能手搓一份字段表。
+ *
+ * 修前这里是手写的 4 个字段。而「这个字段到底存不存在、会不会被
+ * normalizeSettings 的归一化保留」正是 F9 那种缺陷的藏身处 ——
+ * mock 自带 `performance.autoDegrade: true`，于是「它是真实字段」这个前提
+ * 从来没被验证过（实际归一化白名单漏了它，storage 里的 false 会被丢弃）。
+ *
+ * 现在 settings = DEFAULT_SETTINGS 深拷贝 + 显式场景覆盖，且每个覆盖键都断言
+ * 存在于 DEFAULT_SETTINGS：键名写错、schema 删字段，这里立刻红。
+ */
+const DEGRADE_SCENARIO = {
+  'renderScale': 1,
+  'dualLayer.enabled': true,
+  'dualLayer.layers': 2,
+  'deband.enabled': true,
+  'sharpen.enabled': true,
+  'performance.autoDegrade': true,
+};
+
+function mockSettings() {
+  const s = S.deepClone(S.DEFAULT_SETTINGS);
+  for (const [path, value] of Object.entries(DEGRADE_SCENARIO)) {
+    const seg = path.split('.');
+    let cur = s;
+    for (let i = 0; i < seg.length - 1; i++) {
+      assert.ok(cur[seg[i]] && typeof cur[seg[i]] === 'object',
+        'T-4：DEFAULT_SETTINGS 缺少 ' + path + ' 的父级（键名写错或 schema 删改）');
+      cur = cur[seg[i]];
+    }
+    const leaf = seg[seg.length - 1];
+    assert.ok(leaf in cur,
+      'T-4：DEFAULT_SETTINGS 里没有 ' + path + ' —— mock 不许自带 schema 之外的字段');
+    cur[leaf] = value;
+  }
+  return s;
+}
+
 /** 构造 mock VideoRenderer 实例，仅含降档相关字段 + 被调用的 stub。 */
 function makeMockRenderer() {
   const r = {
-    settings: {
-      renderScale: 1.0,
-      dualLayer: { enabled: true },
-      deband: { enabled: true },
-      sharpen: { enabled: true },
-      performance: { autoDegrade: true },
-    },
+    settings: mockSettings(),
     _cbFps: 60,
     _renderMs: 0,
     _autoDegradeLevel: 0,
@@ -7013,38 +7046,10 @@ function makeMockRenderer() {
     _updateUniformBuffer() { this._uniformCalls++; },
     console,
   };
-  // _checkAutoDegrade 内部调用 this._applyDegradeLevel，mock 上需要挂
-  r._applyDegradeLevel = function(level) {
-    // 镜像真实逻辑：首次降档浅拷贝 settings，恢复时还原
-    if (level > 0 && !this._autoDegradeOriginalSettings) {
-      const s = this.settings;
-      this._autoDegradeOriginalSettings = {
-        renderScale: s.renderScale,
-        dualLayer: { ...s.dualLayer },
-        deband: { ...s.deband },
-        sharpen: { ...s.sharpen },
-      };
-      this.settings = { ...s, dualLayer: { ...s.dualLayer }, deband: { ...s.deband }, sharpen: { ...s.sharpen } };
-    }
-    if (level === 0 && this._autoDegradeOriginalSettings) {
-      const orig = this._autoDegradeOriginalSettings;
-      this.settings = { ...this.settings, renderScale: orig.renderScale, dualLayer: { ...orig.dualLayer }, deband: { ...orig.deband }, sharpen: { ...orig.sharpen } };
-      this._autoDegradeOriginalSettings = null;
-      this._autoDegradeLevel = 0;
-      this._updateCanvasSize();
-      this._updateUniformBuffer(true);
-      return;
-    }
-    const s = this.settings;
-    if (level >= 1) s.renderScale = Math.min(s.renderScale, 0.85);
-    if (level >= 2) s.renderScale = Math.min(s.renderScale, 0.75);
-    if (level >= 3) s.dualLayer.enabled = false;
-    if (level >= 4) s.deband.enabled = false;
-    if (level >= 5) s.sharpen.enabled = false;
-    this._autoDegradeLevel = level;
-    this._updateCanvasSize();
-    this._updateUniformBuffer(true);
-  };
+  // _checkAutoDegrade 内部调用 this._applyDegradeLevel。这里挂**真代码**：
+  // 修前挂的是一份手抄镜像，镜像漂移了测试也不会红（T-4 的另一半）。
+  const applySrc = extractClassMethod(read('src/content/renderers.js'), 'VideoRenderer', '_applyDegradeLevel');
+  r._applyDegradeLevel = makeRunner(r, applySrc);
   return r;
 }
 

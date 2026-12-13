@@ -324,9 +324,9 @@ class SharedVideoResources {
   // P1-4：shared 资源生命周期随 manager 结束
   destroy() {
     this._probeChain = Promise.resolve();   // 丢弃排队中的探测任务
-    try { this.toneLut?.destroy(); } catch {}
-    try { this._probeTexture?.destroy(); } catch {}
-    try { this._probeReadback?.destroy(); } catch {}
+    try { this.toneLut?.destroy(); } catch (e) { debugWarn('shared-resources/destroy', e); }
+    try { this._probeTexture?.destroy(); } catch (e) { debugWarn('shared-resources/destroy', e); }
+    try { this._probeReadback?.destroy(); } catch (e) { debugWarn('shared-resources/destroy', e); }
     // 1.3.36：sampler **没有** destroy() —— 实测 Chrome/D3D11：
     //   `GPUSampler.prototype.destroy === undefined`，调用只抛 TypeError（被空
     //   catch 吞掉 = 安慰剂）。它与 shaderModule 同类：显式置空引用即可，GPU 侧
@@ -422,7 +422,7 @@ class SharedImageResources {
 
   destroy() {
     this._disposed = true;
-    try { this.toneLut?.destroy(); } catch {}
+    try { this.toneLut?.destroy(); } catch (e) { debugWarn('shared-resources/destroy', e); }
     // 与视频端同口径：sampler 无 destroy()，置空引用即可
     // （见 SharedVideoResources.destroy 的实测说明）
     this.sampler = null;

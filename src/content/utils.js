@@ -274,7 +274,7 @@ function findNijiLucidCanvas() {
     try {
       const canvas = document.querySelector(selector);
       if (canvas && canvas.width > 0 && canvas.height > 0) return canvas;
-    } catch { /* 选择器非法时跳过 */ }
+    } catch (e) { debugWarn('utils/findNijiLucidCanvas', e); }  // 选择器非法时跳过
   }
   return null;
 }

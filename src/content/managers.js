@@ -110,9 +110,9 @@ class VideoManager {
   // 预算拒绝：撤掉刚建的渲染器、退回观察队列并留退避时间，3s 后重扫。
   // 单独成方法是为了让「拒绝后不残留观察状态」可被单测直接驱动。
   _rejectForBudget(video, renderer) {
-    try { renderer.destroy(); } catch {}
+    try { renderer.destroy(); } catch (e) { debugWarn('managers/_rejectForBudget', e); }
     this.observed.delete(video);
-    try { this.intersectionObserver?.unobserve(video); } catch {}
+    try { this.intersectionObserver?.unobserve(video); } catch (e) { debugWarn('managers/_rejectForBudget', e); }
     video.__hdrBudgetUntil = Date.now() + VIDEO_BUDGET_RETRY_MS;
     if (!this._loggedBudget) {
       console.info('[HDR Vision] 视频纹理预算已满，暂不接管该视频');
@@ -324,7 +324,7 @@ class VideoManager {
           this._countedDRM.add(video);
           this.drmProtectedCount = (this.drmProtectedCount || 0) + 1;
         }
-        try { this.intersectionObserver?.unobserve(video); } catch {}
+        try { this.intersectionObserver?.unobserve(video); } catch (e) { debugWarn('managers/_activate', e); }
         // P2-11：归还后重新统计，等预算的视频可以在下一轮扫描进来
         this._recountTextureBytes();
       };
@@ -375,7 +375,7 @@ class VideoManager {
     this.mutationObserver.disconnect();
     stopNijiPolling();
     // P1-4：shared GPU 资源不再随 manager 引用丢弃而泄漏
-    try { this.shared?.destroy(); } catch {}
+    try { this.shared?.destroy(); } catch (e) { debugWarn('managers/destroy', e); }
   }
 }
 
@@ -597,7 +597,7 @@ class ImageManager {
           // P1-5 + P2-3：自毁时清条目并归还显存预算
           if (this.renderers.get(img) === renderer) this.renderers.delete(img);
           this._textureBytes = Math.max(0, this._textureBytes - (renderer._budgetBytes || 0));
-          try { this.intersectionObserver?.unobserve(img); } catch {}
+          try { this.intersectionObserver?.unobserve(img); } catch (e) { debugWarn('managers/_flushPending', e); }
         };
         this._textureBytes += bytes;
         this.renderers.set(img, renderer);
@@ -658,7 +658,7 @@ class ImageManager {
     }
     this.mutationObserver.disconnect();
     // P1-4：图片 shared 资源随 manager 一起释放
-    try { this.shared?.destroy(); } catch {}
+    try { this.shared?.destroy(); } catch (e) { debugWarn('managers/destroy', e); }
   }
 }
 

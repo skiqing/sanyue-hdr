@@ -8,6 +8,48 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [1.6.4] — 2026-12-13
+
+工程护栏第一批（M-2 / T-3 / T-4 / R-3 / P-1）。画质基线 48 张 0 差异。
+
+### 修复
+
+- **uniformBuffer 从未释放**（T-3 发现）：`VideoRenderer.destroy()` 与
+  `ImageRenderer.destroy()` 一直只做 `uniformBuffer = null` —— GC 只回收 JS 引用，
+  `GPUBuffer` 要等整个 device 一起没。反复换源 / 降档重建渲染器时这些对象一直攒着。
+  现在两处都显式 `destroy()`。（探针用的 `_probeUniform` / `_noiseUniform` 一直是
+  对的，只有主 uniform 漏了。）
+- **帧种子被 deband 白白推动**（P-1）：种子只被 dither / grain 消费（`noiseSlide`
+  仅由 `blueNoiseAt` 调用），但递增条件里还挂着 `deband.enabled`，而它默认开启 ——
+  等于「抖动 / 颗粒都关」的用户每帧都会改种子，让 `_uniformDataEquals` 的去重永不命中，
+  固定每帧一次 50 字段重算 + `writeBuffer`。条件已收敛为「8bit 画布 + dither 或 grain」，
+  16float 画布（shader 整个跳过输出端附加）下冻结种子。逻辑抽成 `_advanceFrameSeed()`，
+  可以直接按行为测，不必再断言渲染循环里的源码文本。
+
+### 可观测性
+
+- **43 处空 catch 挂上 debugWarn**（M-2）：`catch {}` 本身是合理的降级写法，但一点痕迹
+  不留会让真缺陷穿着降级外衣溜过去 —— F1/F12 就是这样从 1.5.1 潜伏到 1.6.1 的（探针
+  每 5s 抛一次 TypeError，全被吞掉，表现为「永不成功且不报错」）。新增
+  `debugWarn(标签, 错误)`：默认零输出，只有一次布尔判断，**不做成 `safe(fn)` 包装**
+  （那会给人人都在跑的路径每次调用加闭包分配）。现场打开方式：DevTools 里
+  `window.__hdrVisionDebug = true`，或 `localStorage.hdrVisionDebug = '1'`。
+  标签形如 `renderers/_setup`，按调用点可过滤。
+
+### 测试
+
+- 新增 `pack-paths.test.js`：真跑一次打包落到临时目录、解包后与清单/源文件/版本三方对照，
+  外加「`src/` 下无游离文件」；`build.js` 落地后两条用例自动从 skip 转为强制。
+- 新增 `resource-lifecycle.test.js`：每个 `createTexture`/`createBuffer` 必须有对应
+  `destroy`（按 class 分段，防「同名字段在别的类里销毁过」假通过）；`invalidPipelines`
+  跨 device 重建后不误伤新实例，且管线缓存所有权留在 shared 实例上。
+- 新增 `catch-observability.test.js`：默认零输出、两个开关都能打开、探测本身失败时不
+  反过来抛错；守卫「不再出现裸空 catch」与「标签形状」。
+- 降档 mock（T-4）改为 `DEFAULT_SETTINGS` 深拷贝 + 显式场景覆盖，覆盖键必须存在于
+  schema；`_applyDegradeLevel` 挂**真代码**而不是手抄镜像 —— 修前镜像漂移了测试不会红。
+
+---
+
 ## [1.6.3] — 2026-12-13
 
 差分写入与超时判定的合并方案（A+C）。渲染主路径未动 —— 48 张基线 0 差异。

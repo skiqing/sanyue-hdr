@@ -211,9 +211,57 @@ test('行为：computeUniformData 填充 4 字段（真实函数）', () => {
 // ==================================================================
 // frameSeed 递增条件
 // ==================================================================
-test('行为：frameSeed 递增条件含 dither/grain（全关保持常量）', () => {
-  assert.match(renderers, /this\.settings\?\.deband\?\.enabled \|\| this\.settings\?\.dither\?\.enabled/);
-  assert.match(renderers, /\|\| this\.settings\?\.grain\?\.enabled/);
+// 从 renderers.js 取一个类方法声明文本（缩进 2 空格 + 方法名），用于行为测试。
+function extractClassMethod(src, name) {
+  const at = src.indexOf('  ' + name + '(');
+  assert.ok(at > 0, '找不到方法 ' + name);
+  let depth = 0;
+  let end = -1;
+  for (let i = src.indexOf('{', at); i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}' && --depth === 0) { end = i + 1; break; }
+  }
+  assert.ok(end > 0, name + ' 括号不配对');
+  const text = src.slice(at, end);
+  const params = text.slice(text.indexOf('(') + 1, text.indexOf(')'));
+  const body = text.slice(text.indexOf('{') + 1, text.lastIndexOf('}'));
+  return new Function(params, body);
+}
+
+test('行为：frameSeed 只在 dither/grain 开启且 8bit 画布时前进（P-1）', () => {
+  const advance = extractClassMethod(renderers, '_advanceFrameSeed');
+  const mk = (canvasFormat, dither, grain, deband) => ({
+    canvasFormat,
+    _frameSeed: 0,
+    settings: { dither: { enabled: dither }, grain: { enabled: grain }, deband: { enabled: deband } },
+  });
+
+  // 消费者开着 + 8bit 画布 → 每帧前进
+  let r = mk('bgra8unorm', true, false, false);
+  assert.equal(advance.call(r), true, 'dither 开 + 8bit 必须前进');
+  assert.equal(r._frameSeed, 1);
+  r = mk('bgra8unorm', false, true, false);
+  assert.equal(advance.call(r), true, 'grain 开 + 8bit 必须前进');
+
+  // P-1 的核心：deband 不是种子的消费者，开着也不能让种子动
+  r = mk('bgra8unorm', false, false, true);
+  assert.equal(advance.call(r), false, 'deband 开不足以让种子前进（它不读 noiseSlide）');
+  assert.equal(r._frameSeed, 0, '种子必须保持常量，uniform 去重才能命中');
+
+  // HDR 画布（16float）下 shader 整个跳过输出端附加 → 冻结
+  r = mk('rgba16float', true, true, true);
+  assert.equal(advance.call(r), false, '16float 画布必须冻结种子');
+  assert.equal(r._frameSeed, 0);
+
+  // 回绕与幂等
+  r = mk('bgra8unorm', true, false, false);
+  r._frameSeed = 999;
+  advance.call(r);
+  assert.equal(r._frameSeed, 0, '种子必须回绕到 0，不能无限增大');
+
+  // 设置缺失也不能抛（起播早期 settings 可能还没到）
+  r = { canvasFormat: 'bgra8unorm', _frameSeed: 0, settings: null };
+  assert.equal(advance.call(r), false);
 });
 
 // ==================================================================
