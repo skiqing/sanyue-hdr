@@ -7276,6 +7276,14 @@ test('1.6.2 行为：写盘出口归一化（F4）—— 越界值落盘前夹�
   dirty.denoise = { enabled: true, strength: 5 };      // 越界
   dirty.renderScale = 9;                                // 越界
   dirty.performance = { autoDegrade: false };           // 合法布尔
+  // 自动调参账本必须原样穿过归一化 —— 丢 applied/userTouched 会让所有权判定失效
+  dirty.autoTune = S.normalizeAutoTune({
+    version: S.AUTO_TUNE_VERSION, enabled: true,
+    applied: { 'denoise.strength': { value: 0.6, at: 123, srcKey: 'k' } },
+    previous: { 'denoise.strength': 0.5 },
+    userTouched: { 'deband.threshold': true },
+    noise: { srcKey: 'k', hiStreak: 1, loStreak: 0 },
+  });
   await sandbox.__persist(dirty);
 
   assert.ok(saved, 'persistSettings 必须调用 saveSettings');
@@ -7283,6 +7291,15 @@ test('1.6.2 行为：写盘出口归一化（F4）—— 越界值落盘前夹�
   assert.equal(saved.renderScale, 1, '越界缩放必须夹到 1 再落盘');
   assert.equal(saved.performance.autoDegrade, false, '合法布尔不能被归一化丢掉');
   assert.equal(saved._version, S.CURRENT_SETTINGS_VERSION);
+  // 账本三项 + noise 迟滞状态一个都不能少
+  assert.ok(saved.autoTune.applied['denoise.strength'], 'applied 被归一化丢掉');
+  assert.equal(saved.autoTune.applied['denoise.strength'].value, 0.6);
+  assert.equal(saved.autoTune.previous['denoise.strength'], 0.5);
+  assert.equal(saved.autoTune.userTouched['deband.threshold'], true);
+  // 跨 realm 对象不能 deepStrictEqual（原型不同），逐字段比
+  assert.equal(saved.autoTune.noise.srcKey, 'k');
+  assert.equal(saved.autoTune.noise.hiStreak, 1);
+  assert.equal(saved.autoTune.noise.loStreak, 0);
 });
 
 test('1.6.2 行为：超时回读（F15）—— 只有 autoTune 不同判已落盘，真字段不同判未落盘', async () => {
