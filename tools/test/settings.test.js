@@ -16,7 +16,7 @@ const path = require('path');
 const vm = require('vm');
 
 const harness = require('./lib/settings-harness');
-const { ROOT, read, loadShared, loadPopupFn, fnAt } = harness;
+const { ROOT, read, loadShared, loadPopupFn, fnAt, renderersBundle } = harness;
 
 const ctx = loadShared();const S = ctx.HDRSettings;
 // E-1（1.6.7）：service-worker.js 现在 importScripts frame-budget 并解构它。
@@ -31,11 +31,14 @@ const FRAME_BUDGET = (() => {
 const sw = read('src/background/service-worker.js');
 const popup = read('src/popup/popup.js');
 const popupHtml = read('src/popup/popup.html');
-const content = [
-  'core.js', 'shaders.js', 'utils.js', 'tone-lut.js',
-  'shared-resources.js', 'renderers.js', 'managers.js', 'controller.js',
-].map((name) => read('src/content/' + name)).join('\n');
 const manifest = JSON.parse(read('manifest.json'));
+// M-1：从 manifest 派生，不再手写文件清单 —— 手写清单在 1.6.8 拆出
+// renderers-image.js 时漏了一行，结果 8 条用例一起红，报错却是
+// 「ImageRenderer is not defined」这种和根因无关的话。
+const content = manifest.content_scripts[0].js
+  .filter((f) => f.startsWith('src/content/'))
+  .map(read)
+  .join('\n');
 
 // ---------- P0-2：单一来源 ----------
 test('schema 版本与默认值自洽', () => {
@@ -535,20 +538,25 @@ test('P3 清理后注释不得再声称 LUT 失败会退回 legacy 曲线', () =
       rel + ' 仍在描述已删除的回滚通路');
   }
   assert.match(read('src/content/utils.js'), /跳过 BT\.2446a 映射/);
-  assert.match(read('src/content/renderers.js'), /置 useLUT=0，跳过色调映射避免黑屏/);
+  assert.match(renderersBundle, /置 useLUT=0，跳过色调映射避免黑屏/);
 });
 
 test('P3-4：content script 已拆分且 manifest 按序加载', () => {
-  const names = [
-    'core.js', 'shaders.js', 'utils.js', 'tone-lut.js',
-    'shared-resources.js', 'renderers.js', 'managers.js', 'controller.js',
-  ];
-  for (const name of names) {
-    assert.ok(read('src/content/' + name).length > 100, name + ' 不应为空');
-  }
+  // 不再写死文件名清单：1.6.8 拆出 renderers-image.js 时，写死的 length 断言
+  // 只会报「9 !== 8」，不会告诉你在哪一步漏了。改成「manifest 说了什么就查什么」，
+  // 只把**顺序约束**写死 —— 那才是这条用例真正要守的东西。
   const js = manifest.content_scripts[0].js.filter((x) => x.includes('/content/'));
-  assert.equal(js.length, names.length);
-  assert.ok(js[js.length - 1].includes('controller.js'));
+  assert.ok(js.length >= 8, '内容脚本被合并回单文件了？');
+  for (const rel of js) {
+    assert.ok(read(rel).length > 100, rel + ' 不应为空');
+  }
+  // 顺序 1：controller.js 必须最后（它做跨文件依赖总检查）
+  assert.ok(js[js.length - 1].endsWith('/controller.js'), 'controller.js 必须最后加载');
+  // 顺序 2：包内的 renderers 分块必须整块排在 managers 之前
+  // （VideoRenderer / ImageRenderer 里的常量由 renderers.js 定义）
+  const lastRenderer = Math.max(...js.map((f, i) => (/\/renderers[\w-]*\.js$/.test(f) ? i : -1)));
+  const managersAt = js.findIndex((f) => f.endsWith('/managers.js'));
+  assert.ok(lastRenderer >= 0 && lastRenderer < managersAt, 'renderers 分块必须在 managers.js 之前');
   // P3-1：兼容壳从未列入 manifest，且只有注释，已删除
   assert.equal(fs.existsSync(path.join(ROOT, 'src/content/content-script.js')), false);
 });
@@ -1169,10 +1177,10 @@ function loadRenderRuntime() {
   vm.createContext(ctx);
   // settings-schema 也进 bundle：utils 的 clampUnit 直接读 HDRSettings.RANGES，
   // 保证测试里跑的是与线上同一张范围表。
-  const bundle = [
-    '../shared/settings-schema.js', 'core.js', 'shaders.js', 'utils.js', 'tone-lut.js',
-    'shared-resources.js', 'renderers.js', 'managers.js',
-  ].map((name) => read('src/content/' + name)).join('\n');
+  // M-1：按 manifest 顺序取全部内容脚本（含 shared 的 schema / tone-math）。
+  // 手写清单在这里同样会漏 —— 漏了 renderers-image.js 时，报错是
+  // 「ImageRenderer is not defined」，而真正的原因是这个数组少了一项。
+  const bundle = manifest.content_scripts[0].js.map(read).join('\n');
   vm.runInContext(
     bundle + '\nthis.__R = { VideoRenderer, ImageRenderer, VideoManager, ImageManager, ' +
       'SharedVideoResources, SharedImageResources, isDRMProtected, STATUS, HDRSettings, ' +
@@ -3631,7 +3639,7 @@ test('护栏②写盘入口去重：同一语义只有一个入口，按钮不�
 
 test('护栏③状态诊断：字段齐全且 GET_STATUS 带回 diag', () => {
   const content = read('src/content/controller.js');
-  const renderers = read('src/content/renderers.js');
+  const renderers = renderersBundle;
 
   // content 端：GET_STATUS 必须同时回 status / diag / v（1.2.39 加版本）
   const hm = content.indexOf('case MESSAGE_TYPES.GET_STATUS:');
@@ -3669,8 +3677,8 @@ test('护栏③状态诊断：字段齐全且 GET_STATUS 带回 diag', () => {
 });
 
 test('状态诊断行为：readDiagnostics 正确区分用户快照/补齐降级/绿边裁切', () => {
-  const start = read('src/content/renderers.js').indexOf('  readDiagnostics() {');
-  const contentSrc = read('src/content/renderers.js');
+  const start = renderersBundle.indexOf('  readDiagnostics() {');
+  const contentSrc = renderersBundle;
   const end = contentSrc.indexOf('  // ★ P2-11', start);
   // 类方法简写在 vm 顶层不是合法函数声明，补 function 关键字
   const block = contentSrc.slice(start, end).replace(
@@ -4291,7 +4299,7 @@ test('1.2.51 行为：_requestRepaint 一帧内合并，且不在渲染时不动
 });
 
 test('1.2.51 契约：改设置与画布尺寸变化都接上补帧，DPR 变化会重算尺寸', () => {
-  const src = read('src/content/renderers.js');
+  const src = renderersBundle;
   const upd = src.slice(src.indexOf('  updateSettings(settings) {'), src.indexOf('  _uniformExtra() {'));
   assert.match(upd, /this\._requestRepaint\(\);/, '暂停时改设置必须补一帧，否则画面停在旧值');
   const size = src.slice(src.indexOf('  _updateCanvasSize() {'), src.indexOf('  updateSettings(settings) {'));
@@ -4403,7 +4411,7 @@ test('1.2.52 行为：DPR 让显示所需像素超过源尺寸时，收敛系数
 });
 
 test('1.2.52 契约：诊断把 DPR 与收敛系数一起报出来（不然看不出「没生效」还是「没空间」）', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = renderersBundle;
   const d0 = renderers.indexOf('  readDiagnostics() {');
   const d1 = renderers.indexOf('  destroy() {', d0);
   const diagBlock = renderers.slice(d0, d1);
@@ -4523,7 +4531,7 @@ test('1.2.53 行为：rVFC metadata 记基线、增量与帧率窗口', () => {
 });
 
 test('1.2.53 契约：诊断报出降级倒计时与帧时序，弹窗有对应行', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = renderersBundle;
   const d0 = renderers.indexOf('  readDiagnostics() {');
   const d1 = renderers.indexOf('  destroy() {', d0);
   const diagBlock = renderers.slice(d0, d1);
@@ -4645,7 +4653,7 @@ test('1.2.54 行为：暂停/seek 的长间隔作废样本；无 metadata 时不
 });
 
 test('1.2.54 契约：诊断分开报「漏画总量」与「掉队速率」，弹窗按速率报警', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = renderersBundle;
   const d0 = renderers.indexOf('  readDiagnostics() {');
   const d1 = renderers.indexOf('  destroy() {', d0);
   const diagBlock = renderers.slice(d0, d1);
@@ -4708,7 +4716,7 @@ test('1.2.55 行为：六条提前返回各自计数，且 _skip 返回 false', 
   assert.equal(f._skips.dead + f._skips.backoff + f._skips.nodev + f._skips.nosize, 0);
 
   // catch 分支也要留痕（正则钉住，避免以后被改回裸 return false）
-  const src = read('src/content/renderers.js');
+  const src = renderersBundle;
   assert.match(src, /if \(!this\._noteRenderFailure\(\)\) return this\._skip\('error'\);/);
   assert.doesNotMatch(src, /if \(this\.failed \|\| this\.destroyed\) return false;/,
     '失败/销毁路径必须计数');
@@ -4806,7 +4814,7 @@ test('1.2.55 行为：回调 30/s、实画 15/s 时，两个率与掉队速率�
 });
 
 test('1.2.55 契约：诊断报出 cbFps/skips/backoffInSec，弹窗有跳帧原因行', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = renderersBundle;
   const d0 = renderers.indexOf('  readDiagnostics() {');
   const d1 = renderers.indexOf('  destroy() {', d0);
   const diagBlock = renderers.slice(d0, d1);
@@ -4884,7 +4892,7 @@ test('1.2.56 行为：单帧耗时只统计真的画出来的帧', () => {
 });
 
 test('1.2.56 契约：诊断报出 playbackRate/srcFps/renderMs，弹窗先报倍速', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = renderersBundle;
   const d0 = renderers.indexOf('  readDiagnostics() {');
   const d1 = renderers.indexOf('  destroy() {', d0);
   const diagBlock = renderers.slice(d0, d1);
@@ -4955,7 +4963,7 @@ test('1.2.57 行为：丢帧率按 getVideoPlaybackQuality 累计值求差，换
 });
 
 test('1.2.57 契约：诊断报出 dropFps/decodedFps，弹窗区分「浏览器丢」与「解码不足」', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = renderersBundle;
   const d0 = renderers.indexOf('  readDiagnostics() {');
   const d1 = renderers.indexOf('  destroy() {', d0);
   const diagBlock = renderers.slice(d0, d1);
@@ -5027,7 +5035,7 @@ test('1.2.58 行为：_readLiveQuality 只读累计值，缺 API/抛错时返回
 });
 
 test('1.2.58 契约：续订写在 catch 之后，诊断能回答「谁没出帧」', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = renderersBundle;
   // 续订必须在 catch 之后：写在 try 里/之前，一次异常就再也不执行
   const fnStart = renderers.indexOf('_renderWithVideoFrameCallback() {');
   assert.ok(fnStart > 0);
@@ -5121,7 +5129,7 @@ test('1.2.59 行为：uploadMB 按路径算 —— external 0，snapshot 画布�
 });
 
 test('1.2.59 契约：取帧路径行必须报出 uploadMB，诊断字段不能漏', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = renderersBundle;
   const d0 = renderers.indexOf('  readDiagnostics() {');
   const d1 = renderers.indexOf('  destroy() {', d0);
   assert.ok(renderers.slice(d0, d1).indexOf('uploadMB') >= 0, '诊断缺 uploadMB');
@@ -5199,7 +5207,7 @@ test('1.2.61 行为：procMs 只报 1s 窗口 —— 86s 的起播样本不会�
 });
 
 test('1.2.61 契约：峰值只在离群时出现，语言包与弹窗同步', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = renderersBundle;
   assert.match(renderers, /_procWinSum \/ this\._procWinCount/);
   assert.ok(renderers.indexOf('procMsMax') > 0);
   assert.ok(renderers.indexOf('procSamples') > 0);
@@ -5360,7 +5368,7 @@ test('1.2.64 行为：_countGreenRows 只数「从边缘起连续、整行绿偏
 });
 
 test('1.2.64 契约：探针走共享离屏通路、有重试与不裁兜底，诊断与弹窗同步', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = renderersBundle;
 
   // 常量必须已经消失 —— 它的存在本身就是「靠猜」的证据
   assert.ok(renderers.indexOf('EXT_PAD_TOP') < 0, '不许再留补齐行常量');
@@ -5503,7 +5511,7 @@ test('缺陷审查修复：枚举白名单、诊断不谎报实测、按需启�
   assert.match(controller, /this\._pipelineError = 'rebuild：'/,
     'rebuild 失败必须写入 _pipelineError，不能只置 _deviceLost');
 
-  const renderers = read('src/content/renderers.js');
+  const renderers = renderersBundle;
   // 换源先作废旧测量；路径切换必须重算采样窗；读回异常必须 unmap
   assert.match(renderers, /_maybeProbePad\(srcW, srcH\);\s*\n\s*const pad = this\._externalPad\(\);/);
   assert.match(renderers, /try \{ buffer\.unmap\(\); \} catch \(e\) \{ debugWarn\('renderers\/[\w_]+', e\); \}/,
@@ -5580,7 +5588,7 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
   assert.match(shader, /let s = computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.baseScale\)\}, \$\{wgslNum\(DETAIL\.mainSigma\)\}\);/);
   assert.match(shader, /dualBase = s\.luma;/);
   // 金字塔 pass 不再存在：渲染器不许再编码 / 准备金字塔，也不许把层数压回 2
-  const renderers = read('src/content/renderers.js');
+  const renderers = renderersBundle;
   assert.ok(!/_encodePyramid|_ensurePyramidResources|_pyramidReady/.test(renderers));
   const sharedRes = read('src/content/shared-resources.js');
   assert.ok(!/getPyramidPipeline|getPyramidLayout/.test(sharedRes));
@@ -5829,7 +5837,7 @@ test('回归 1.3.15：0.5r 中频探针为 2/3/4 层共用，层数严格单调'
 
 test('回归 1.3.16 行为：单次绘制闸去重，四处热路径优化结构保持', () => {
   // 行为验证：同帧内第二次触发必须被闸挡住，且事件重绘不进诊断计数
-  const rs = read('src/content/renderers.js');
+  const rs = renderersBundle;
   const a = rs.indexOf('  _drawOnce(record = false) {');
   const b = rs.indexOf('  _requestRepaint() {', a);
   assert.ok(a > 0 && b > a);
@@ -5862,7 +5870,7 @@ test('回归 1.3.16 行为：单次绘制闸去重，四处热路径优化结构
   assert.doesNotMatch(shared, /createBindGroup\(\{[\s\S]{0,200}?createView\(\)/,
     '热路径不得再新建 view');
 
-  const renderers = read('src/content/renderers.js');
+  const renderers = renderersBundle;
   assert.match(renderers, /_drawOnce\(record = false\) \{/, 'P3: 必须有单次绘制闸');
   assert.match(renderers, /this\._onPlay = \(\) => this\._requestRepaint\(\);/);
   assert.doesNotMatch(renderers, /this\._on(Play|Pause|Seeked) = \(\) => this\._renderFrame\(\);/,
@@ -6270,7 +6278,7 @@ test('1.3.27 / O5：1:1 时探针中心复用 rawColor，多点缩采样时仍�
 });
 
 test('1.3.27：每帧临时对象复用，且 destroy 释放自建的全部 GPU 资源', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = renderersBundle;
 
   // 渲染描述符必须复用：内联字面量会让每帧多建 3 个对象，
   // 而 beginRenderPass 不保留引用，共享同一个是安全的
@@ -6650,7 +6658,7 @@ function extractMethod(src, signature) {
 }
 
 test('M-1：ImageRenderer 的 fetch 竞态不得吞掉新渲染请求', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = renderersBundle;
   // 请求被 isFetching 挡住时必须记待渲染标记，而不是静默丢弃
   assert.match(renderers, /if \(this\.isFetching\) \{\s*\n\s*this\._pendingRender = true;\s*\n\s*return;\s*\n\s*\}/);
   // fetch 结束后补渲染；补渲染要在 failed/destroyed 时跳过，异步 rejection 要吞掉
@@ -6914,7 +6922,7 @@ test('L-5b：diagChainNoVideo 键在双语文案中成对存在', () => {
 
 // ============ 阶段 2：弱机自适应降档 ============
 test('行为：自动降档链路存在——_checkAutoDegrade 在窗口 tick 调用 + _applyDegradeLevel 分级退让', () => {
-  const renderersSrc = read('src/content/renderers.js');
+  const renderersSrc = renderersBundle;
   // 1s 窗口 tick 末尾调用 _checkAutoDegrade
   assert.match(renderersSrc, /this\._checkAutoDegrade\(t\);/, '窗口 tick 必须调用 _checkAutoDegrade');
   // _checkAutoDegrade / _applyDegradeLevel / _resetAutoDegrade 存在

@@ -25,6 +25,7 @@
             "src/content/tone-lut.js",
             "src/content/shared-resources.js",
             "src/content/renderers.js",
+            "src/content/renderers-image.js",
             "src/content/managers.js",
             "src/content/controller.js"
          ],
@@ -55,5 +56,5 @@
       "storage",
       "tabs"
    ],
-   "version": "1.6.7"
+   "version": "1.6.8"
 }

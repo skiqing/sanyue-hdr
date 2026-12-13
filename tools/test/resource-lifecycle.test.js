@@ -20,6 +20,8 @@ const path = require('path');
 const vm = require('vm');
 
 const ROOT = path.resolve(__dirname, '..', '..');
+// M-1：renderers 拆成多文件后，测试要拼接全文（见 harness 的说明）
+const { renderersBundle } = require('./lib/settings-harness');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
 /** src 下所有内容脚本 + 共享模块。 */
@@ -122,7 +124,7 @@ class FakeRenderer {
 });
 
 test('资源生命周期：两个渲染器都不许再手搓 uniform 缓冲（M-3 收口后）', () => {
-  const src = read('src/content/renderers.js');
+  const src = renderersBundle;
   // 只盯主 uniform 缓冲：探针用的 _probeUniform 生命周期独立（自己建、自己销毁），
   // 由上面的 CREATORS[0] 守卫覆盖，不强行并到共用创建器里。
   assert.doesNotMatch(src, /this\.uniformBuffer\s*=\s*this\.device\.createBuffer\(/,

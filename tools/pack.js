@@ -38,7 +38,8 @@ const RUNTIME_FILES = [
   'src/shared/settings-schema.js', 'src/shared/tone-math.js', 'src/shared/frame-budget.js',
   'src/content/core.js', 'src/content/shaders.js', 'src/content/utils.js',
   'src/content/tone-lut.js', 'src/content/shared-resources.js',
-  'src/content/renderers.js', 'src/content/managers.js', 'src/content/controller.js',
+  'src/content/renderers.js', 'src/content/renderers-image.js',
+  'src/content/managers.js', 'src/content/controller.js',
   'src/popup/popup.html', 'src/popup/popup.css', 'src/popup/popup.js',
 ];
 

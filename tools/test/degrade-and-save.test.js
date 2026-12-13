@@ -13,7 +13,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('vm');
 
-const { read, fnAt, S, popup, popupHtml, sw } = require('./lib/settings-harness');
+const { read, fnAt, S, popup, popupHtml, sw, renderersBundle } = require('./lib/settings-harness');
 
 // ---- 行为级模拟：真正驱动 _checkAutoDegrade / _applyDegradeLevel / _resetAutoDegrade ----
 // 提取三个方法体，在 mock this 上执行，检查感知问题（设置污染 / 振荡 / 恢复不完整 / 冷却失效）。
@@ -93,7 +93,7 @@ function makeMockRenderer() {
   };
   // _checkAutoDegrade 内部调用 this._applyDegradeLevel。这里挂**真代码**：
   // 修前挂的是一份手抄镜像，镜像漂移了测试也不会红（T-4 的另一半）。
-  const applySrc = extractClassMethod(read('src/content/renderers.js'), 'VideoRenderer', '_applyDegradeLevel');
+  const applySrc = extractClassMethod(renderersBundle, 'VideoRenderer', '_applyDegradeLevel');
   r._applyDegradeLevel = makeRunner(r, applySrc);
   return r;
 }
@@ -118,7 +118,7 @@ function makeRunner(r, methodSrc) {
 }
 
 test('行为：降档全流程——5 级退让 → 恢复原值 → 无设置污染', () => {
-  const renderersSrc = read('src/content/renderers.js');
+  const renderersSrc = renderersBundle;
   const checkSrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_checkAutoDegrade');
   const resetSrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_resetAutoDegrade');
 
@@ -175,7 +175,7 @@ test('行为：降档全流程——5 级退让 → 恢复原值 → 无设置�
 });
 
 test('行为：降档不误触用户设置——原 settings 对象不被修改', () => {
-  const renderersSrc = read('src/content/renderers.js');
+  const renderersSrc = renderersBundle;
   const applySrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_applyDegradeLevel');
   const r = makeMockRenderer();
   const apply = makeRunner(r, applySrc);
@@ -192,7 +192,7 @@ test('行为：降档不误触用户设置——原 settings 对象不被修改'
 });
 
 test('行为：冷却防抖——2s 内不重复动作', () => {
-  const renderersSrc = read('src/content/renderers.js');
+  const renderersSrc = renderersBundle;
   const checkSrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_checkAutoDegrade');
   const r = makeMockRenderer();
   r._autoDegradeStartAt = 1000;
@@ -215,7 +215,7 @@ test('行为：冷却防抖——2s 内不重复动作', () => {
 });
 
 test('行为：5s 预热——起播初期不判死刑', () => {
-  const renderersSrc = read('src/content/renderers.js');
+  const renderersSrc = renderersBundle;
   const checkSrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_checkAutoDegrade');
   const r = makeMockRenderer();
   r._autoDegradeStartAt = 1000;
@@ -234,7 +234,7 @@ test('行为：5s 预热——起播初期不判死刑', () => {
 });
 
 test('行为：开关关闭——autoDegrade=false 时不动作', () => {
-  const renderersSrc = read('src/content/renderers.js');
+  const renderersSrc = renderersBundle;
   const checkSrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_checkAutoDegrade');
   const r = makeMockRenderer();
   r.settings.performance.autoDegrade = false;
@@ -249,7 +249,7 @@ test('行为：开关关闭——autoDegrade=false 时不动作', () => {
 });
 
 test('行为：预算边界——renderMs 在 35%~60% 区间不动作', () => {
-  const renderersSrc = read('src/content/renderers.js');
+  const renderersSrc = renderersBundle;
   const checkSrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_checkAutoDegrade');
   const r = makeMockRenderer();
   r._autoDegradeStartAt = 1000;

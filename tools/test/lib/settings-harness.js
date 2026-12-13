@@ -17,6 +17,26 @@ const vm = require('vm');
 const ROOT = path.resolve(__dirname, '../../..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
+/** manifest 里按加载顺序列出的内容脚本（不含 shared）。 */
+function contentScriptFiles() {
+  const manifest = JSON.parse(read('manifest.json'));
+  return manifest.content_scripts[0].js;
+}
+
+/**
+ * M-1（1.6.8）：renderers 按 class 拆成多个文件后，测试仍需要「全文」做正则与
+ * 方法体切片。这里按 manifest 的加载顺序拼接 —— 拆分 / 改名 / 调整分块都不会
+ * 让断言静默失配（只要文件还挂在 content_scripts 里）。
+ *
+ * 之所以不保留 `read('src/content/renderers.js')`：拆完之后那个路径只覆盖一半，
+ * 而断言不会报错，只会变成「在半个文件里找不到」→ 20 条用例一起红且原因不明。
+ */
+function rendererSources() {
+  const files = contentScriptFiles().filter((f) => /^src\/content\/renderers[\w-]*\.js$/.test(f));
+  assert.ok(files.length > 0, 'manifest 里找不到任何 renderers*.js —— 拆分后忘了挂回 manifest？');
+  return files.map(read).join('\n');
+}
+
 function loadShared() {
   const ctx = { console };
   ctx.globalThis = ctx;
@@ -78,9 +98,8 @@ module.exports = {
   sw: read('src/background/service-worker.js'),
   popup: read('src/popup/popup.js'),
   popupHtml: read('src/popup/popup.html'),
-  content: [
-    'core.js', 'shaders.js', 'utils.js', 'tone-lut.js',
-    'shared-resources.js', 'renderers.js', 'managers.js', 'controller.js',
-  ].map((name) => read('src/content/' + name)).join('\n'),
+  // 从 manifest 派生：新增内容脚本文件自动纳入，不用改这份清单
+  content: contentScriptFiles().filter((f) => f.startsWith('src/content/')).map(read).join('\n'),
+  renderersBundle: rendererSources(),
   manifest: JSON.parse(read('manifest.json')),
 };

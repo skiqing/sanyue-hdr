@@ -18,11 +18,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const ROOT = path.join(__dirname, '..', '..');
+// M-1：renderers 拆成多文件后，测试要拼接全文（见 harness 的说明）
+const { renderersBundle } = require('./lib/settings-harness');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
 const popup = read('src/popup/popup.js');
 const html = read('src/popup/popup.html');
-const renderers = read('src/content/renderers.js');
+const renderers = renderersBundle;
 const controller = read('src/content/controller.js');
 const localeEn = read('_locales/en/messages.json');
 const localeZh = read('_locales/zh_CN/messages.json');
