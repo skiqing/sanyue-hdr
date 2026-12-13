@@ -286,8 +286,9 @@ rAF 里执行一次（与 `_requestRepaint` 同帧合并）。
 | 版本一致性 | 已有 | `settings.test.js` P3-8 | manifest = package = CHANGELOG 三段不许漂 |
 | 商店包清单完整性 | 已有 | `pack.test.js` | manifest / popup.html 引用到的文件必须都在 `RUNTIME_FILES` 里 |
 | **打包路径一致性** | **1.6.3 新增**（`6714ae1`） | `pack-paths.test.js` | 真跑一次 `pack.js` 落到临时目录 → 解包 → 条目集合 / 顺序 / 字节 / 版本 / 条目名五项对照；外加"`src/` 下无游离文件" |
-| 生成物 == 拆分源 | 待 `build.js` 落地后自动启用 | `pack-paths.test.js`（skip 中） | `build --check` 必须退出 0；`pack.js` / `build.js` 都不许自己写死版本号 |
-| 资源释放守卫 | 待做（T-3） | — | 每个 `createTexture` / `createBuffer` 都有对应 `destroy`（F10 类遗漏靠人眼守不住） |
+| 生成物 == 拆分源 | **1.6.6 起强制**（`build.js` 落地后自动由 skip 转强制） | `pack-paths.test.js` + `build.test.js` | `build --check` 必须退出 0；`content.js` 必须恰好是 manifest 顺序的拼接；`pack.js` / `build.js` 都不许自己写死版本号 |
+| 资源释放守卫 | **1.6.4 已落地**（T-3） | `resource-lifecycle.test.js` | 每个 `createTexture` / `createBuffer` 都有对应 `destroy`，按 class 分段判定（同名字段在另一个类里销毁过会造成假通过） |
+| **跨 frame 准入配对** | **1.6.7 新增**（E-1） | `frame-budget.test.js` | `all_frames` 打开时必须有 `match_about_blank` / `match_origin_as_fallback` / 名额模块 / SW 准入四处同时到位；`popup` 的 `GET_STATUS` 必须指定 `frameId: 0` |
 | 行为测试下限 | 已有 | `settings.test.js` P3-13 | 绝对数 ≥ 120 且占比 ≥ 50%，挡住"加一堆静态断言把比例稀释掉" |
 | 覆盖率门槛 | 1.7.0 分支已有，1.6.x 缺 | `package.json` | 线上这批按需补，不要和 1.7.0 重复造 |
 
@@ -302,4 +303,9 @@ rAF 里执行一次（与 `_requestRepaint` 同帧合并）。
 2. **skip 要显式报出来，不要静默变绿。** `build.js` 未引入时那两条用例走 `{ skip: ... }`，
    报告里是 `# skipped 2`；一旦 `tools/build.js` 落地就自动变成强制项，
    不依赖"有人记得回来把开关打开"。
+
+3. **成对的功能要写成成对的断言。** E-1 里 `all_frames` 与名额准入就是一对：只开
+   manifest 不接准入，问题是「10 个 iframe 各自申请 320MB」；只接准入不开 manifest，
+   功能等于没上。所以守卫不是分别检查两个配置项，而是先看 `all_frames`，再要求
+   其余三项到位 —— 单独一条「manifest 里有 all_frames」永远绿，什么也守不住。
 
