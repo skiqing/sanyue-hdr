@@ -201,8 +201,60 @@ test('实机④ 行为：旧内容脚本不返回 frameSlot 时整行隐藏（�
   assert.equal(row.classList.contains('hidden'), true, '旧脚本下名额行仍可见，会显示成 0/0');
 });
 
-// ============ ⑤ popup 主状态指向主 frame ============
+test('实机④ 行为：诊断的每一行都必须真的落到节点上（frameSlot 那类缺陷的通用守卫）', async () => {
+  const popupSrc = read('src/popup/popup.js');
 
+  // el 映射：`    diagCounts: document.getElementById('diag-counts'),`
+  const elMap = new Map();
+  for (const m of popupSrc.matchAll(/^\s{4}(\w+): document\.getElementById\('([^']+)'\)/gm)) {
+    elMap.set(m[1], m[2]);
+  }
+
+  // buildDiagRows 里所有 add('行名') —— 行名就是 renderDiagnostics 拿去查 el 的键。
+  // 名单从源码派生，不手抄：加一行诊断就自动进守卫。
+  // 只认诊断行（行名统一 diag 前缀）：classList.add('active') 这类同名调用会被
+  // \badd\(' 一起抓到，反而把守卫变成噪声
+  const rowIds = [...new Set([...popupSrc.matchAll(/\badd\('(diag[A-Za-z0-9_]*)'/g)].map((m) => m[1]))];
+  assert.ok(rowIds.length >= 15,
+    '只解析到 ' + rowIds.length + ' 行诊断，守卫会空转（add() 的写法变了就来改这里）');
+
+  const r = await runPopup({
+    status: {
+      status: 'active',
+      v: '1.6.8',
+      diag: {
+        video: { w: 1920, h: 1080 },
+        frameSlot: { state: 'denied', used: 3, limit: 3 },
+        counts: { videos: 1, hdr: 1, crossOrigin: 0, drm: 0, codecFailed: 0 },
+      },
+    },
+  });
+
+  // ① el 里没有键 → renderDiagnostics 的 `const node = el[row.id]` 拿到 undefined，
+  //    `if (node)` 把整行的值静默丢掉。1.6.7 的 frameSlot 就是这么消失的。
+  const noEl = rowIds.filter((id) => !elMap.has(id));
+  assert.deepEqual(noEl, [],
+    '这些诊断行在 el 里没有引用，值会被 renderDiagnostics 静默丢掉：' + noEl.join(', '));
+
+  // ② el 指向的 id 在 popup.html 里不存在 → el 是 null，同样静默跳过。
+  const noNode = rowIds
+    .filter((id) => elMap.has(id))
+    .filter((id) => !r.els.has(elMap.get(id)));
+  assert.deepEqual(noNode, [],
+    'el 指向的节点在 popup.html 里不存在：'
+    + noNode.map((id) => id + ' → ' + elMap.get(id)).join(', '));
+
+  // ③ 真跑之后，有值的行必须真的写进节点文本（不是留个「—」）
+  // 这两行是本次修复的两个实例：缺节点时它们永远留着占位符「—」
+  const filled = ['diagChain', 'diagFrameSlot', 'diagCounts'].filter((id) => {
+    const node = r.els.get(elMap.get(id));
+    return node && node.textContent && node.textContent !== '—';
+  });
+  assert.deepEqual(filled, ['diagChain', 'diagFrameSlot', 'diagCounts'],
+    '诊断行有值却没写进节点：' + rowIds.map((id) => id + '=' + (r.els.get(elMap.get(id)) || {}).textContent).join(' | '));
+});
+
+// ============ ⑤ popup 主状态指向主 frame ============
 test('实机⑤ 行为：GET_STATUS 只问 frameId 0，主状态取主 frame 的答案', async () => {
   const mainAnswer = {
     status: 'active',

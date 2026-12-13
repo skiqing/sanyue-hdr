@@ -51,6 +51,7 @@
     diagCurve: document.getElementById('diag-curve'),
     diagSource: document.getElementById('diag-source'),
     diagUiVersion: document.getElementById('diag-ui-version'),
+    diagChain: document.getElementById('diag-chain'),
     diagCounts: document.getElementById('diag-counts'),
     diagFrameSlot: document.getElementById('diag-frame-slot'),
     diagFrameSlotRow: document.getElementById('diag-frame-slot-row'),

@@ -22,10 +22,15 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
   （旧内容脚本不返回 `frameSlot` 时整行隐藏，不显示 0/0 的假状态）。
   这个缺陷此前三条静态守卫全绿：它们查的是 `add('diagFrameSlot'` 与 `diagFrameSlotDenied`
   这两个字符串在 `popup.js` 里存不存在，没有一条问过「值最后落在哪个节点上」。
+- **同一类缺陷还有一处：「生效环节」一行自 2026-12-02（`ba72e90`）起就没显示过。**
+  `add('diagChain', …)` 与中英文案 `diagChain` / `diagChainNoVideo` 都在，HTML 里同样没有
+  节点、`el` 里同样没有引用。一行代码都没报错，只是从来没出现在面板上。顺手补上
+  （`diag-chain`，位置按 `buildDiagRows` 的实际顺序放在「界面版本」之后）。
+  **两处合起来说明：`add()` 与 `el` 之间没有任何约束，加一行诊断只会「看起来加了」。**
 
 ### 测试
 
-- 新增 `runtime-load.test.js`（13 条）：把五项实机验证逐条做成离线代理，全部跑**产物树**而不是源码树 ——
+- 新增 `runtime-load.test.js`（14 条）：把五项实机验证逐条做成离线代理，全部跑**产物树**而不是源码树 ——
   ① popup 按 `popup.html` 的 `<script src>` 顺序真跑，断言控件回填为共享 schema 归一后的值、滑杆范围来自
   共享 `RANGES`、`booting` 已解锁；② 整份 `content.js` 在页面里真跑到 `requestAdapter`，并断言 bundle 里
   的函数仍是严格函数（访问 `.caller` 抛 `TypeError`）；③ 以子 frame 身份跑同一份 bundle，断言
@@ -39,6 +44,10 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 - 负向验证（逐条破坏，确认会红）：去掉 `build.js` 的 `'use strict'` 注入 → ②转红；
   去掉 `popup.html` 的 `settings-schema.js` → ①转红；去掉 `GET_STATUS` 的 `frameId: 0` → ⑤转红；
   而 ④ 是先红后修的（修复前 `diag-frame-slot` 节点为 null）。
+- **加了一条通用守卫，专门守这类「值没有落点」的缺陷**：从 `popup.js` 里按源码派生
+  `buildDiagRows` 的全部 `add('diag*')` 行名（17 行，不手抄），逐行要求 ① `el` 里有键、
+  ② 键指向的 id 在 `popup.html` 里真的存在、③ 有值的行真跑之后文本不是占位符「—」。
+  两处缺陷都是它抓出来的。变异验证：删掉一条 `el` 引用 → 红；删掉一个 HTML 节点 → 红。
 
 ---
 
