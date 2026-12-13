@@ -183,6 +183,14 @@
       "description": "Enhance images description",
       "message": "Apply the same effect to large images (cross-origin images may not work)"
    },
+   "iframeEnhance": {
+      "description": "E-1: iframe enhancement toggle",
+      "message": "Enhance embedded frames (iframe)"
+   },
+   "iframeEnhanceDesc": {
+      "description": "E-1: iframe enhancement description",
+      "message": "Recommended. Also enhances videos inside aggregators and embedded players; at most 3 frames per page get GPU budget, the rest degrade quietly"
+   },
    "presetFaithful": {
       "description": "Faithful preset name",
       "message": "Faithful"
@@ -570,6 +578,30 @@
    "diagUnknown": {
       "description": "Diagnostics (1.2.38)",
       "message": "—"
+   },
+   "diagFrameSlot": {
+      "description": "E-1: iframe frame slot row label",
+      "message": "Frame budget"
+   },
+   "diagFrameSlotTop": {
+      "description": "E-1: top frame does not hold a slot",
+      "message": "Top frame · no slot used (page limit {limit})"
+   },
+   "diagFrameSlotGranted": {
+      "description": "E-1: sub frame holds a slot",
+      "message": "Sub frame · {used}/{limit} used"
+   },
+   "diagFrameSlotDenied": {
+      "description": "E-1: sub frame denied, degraded quietly",
+      "message": "Sub frame · budget full {used}/{limit} · not enhanced"
+   },
+   "diagFrameSlotDisabled": {
+      "description": "E-1: iframe enhancement disabled in settings",
+      "message": "Sub frame · disabled in settings"
+   },
+   "diagFrameSlotUnsupported": {
+      "description": "E-1: could not read slot, fail-open",
+      "message": "Sub frame · budget unreadable (treated as granted)"
    },
    "diagPace": {
       "description": "Diagnostics (1.2.53)",

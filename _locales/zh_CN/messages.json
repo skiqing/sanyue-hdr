@@ -183,6 +183,14 @@
       "description": "Enhance images description",
       "message": "对网页中大尺寸图片应用相同效果（跨域图片可能不生效）"
    },
+   "iframeEnhance": {
+      "description": "E-1: iframe enhancement toggle",
+      "message": "嵌入页（iframe）增强"
+   },
+   "iframeEnhanceDesc": {
+      "description": "E-1: iframe enhancement description",
+      "message": "推荐开启。聚合站 / 嵌入播放器里的视频也能增强；同页最多 3 个 frame 申请显存，超额会自动降级为不增强"
+   },
    "presetFaithful": {
       "description": "Faithful preset name",
       "message": "保真"
@@ -570,6 +578,30 @@
    "diagUnknown": {
       "description": "Diagnostics (1.2.38)",
       "message": "—"
+   },
+   "diagFrameSlot": {
+      "description": "E-1: iframe frame slot row label",
+      "message": "Frame 名额"
+   },
+   "diagFrameSlotTop": {
+      "description": "E-1: top frame does not hold a slot",
+      "message": "主 frame · 不占名额（同页上限 {limit}）"
+   },
+   "diagFrameSlotGranted": {
+      "description": "E-1: sub frame holds a slot",
+      "message": "子 frame · 已用 {used}/{limit}"
+   },
+   "diagFrameSlotDenied": {
+      "description": "E-1: sub frame denied, degraded quietly",
+      "message": "子 frame · 名额已满 {used}/{limit} · 未增强"
+   },
+   "diagFrameSlotDisabled": {
+      "description": "E-1: iframe enhancement disabled in settings",
+      "message": "子 frame · 已在设置里关闭"
+   },
+   "diagFrameSlotUnsupported": {
+      "description": "E-1: could not read slot, fail-open",
+      "message": "子 frame · 无法读取名额（按准予处理）"
    },
    "diagPace": {
       "description": "Diagnostics (1.2.53)",

@@ -18,6 +18,7 @@
          "js": [
             "src/shared/settings-schema.js",
             "src/shared/tone-math.js",
+            "src/shared/frame-budget.js",
             "src/content/core.js",
             "src/content/shaders.js",
             "src/content/utils.js",
@@ -31,7 +32,9 @@
             "<all_urls>"
          ],
          "run_at": "document_idle",
-         "all_frames": false
+         "all_frames": true,
+         "match_about_blank": true,
+         "match_origin_as_fallback": true
       }
    ],
    "default_locale": "zh_CN",
@@ -52,5 +55,5 @@
       "storage",
       "tabs"
    ],
-   "version": "1.6.6"
+   "version": "1.6.7"
 }

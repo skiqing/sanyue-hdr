@@ -1096,7 +1096,7 @@
     autoTune: emptyAutoTune(),
     // ★ 阶段 2：弱机自适应降档。renderMs 连续超预算时逐级退让（renderScale →
     //   双层 → deband → CAS），不写存储、诊断可见、可关。
-    performance: { autoDegrade: true },
+    performance: { autoDegrade: true, iframeEnhance: true },
   };
 
   function deepClone(obj) {
@@ -1475,6 +1475,14 @@
       if (raw.performance && typeof raw.performance === 'object' &&
           typeof raw.performance.autoDegrade === 'boolean') {
         merged.performance.autoDegrade = raw.performance.autoDegrade;
+      }
+      // E-1（1.6.7）：iframe 增强的灰度开关。与 autoDegrade 同一口径 ——
+      // 只收显式布尔，别让 'false' / 0 这类脏值把默认值改掉。
+      // 注意它只管「子 frame 要不要工作」，manifest 的 all_frames 是静态的、
+      // 关不掉；关掉之后子 frame 仍会被注入，但会立刻早退（不申请 device）。
+      if (raw.performance && typeof raw.performance === 'object' &&
+          typeof raw.performance.iframeEnhance === 'boolean') {
+        merged.performance.iframeEnhance = raw.performance.iframeEnhance;
       }
       // 自动调参账本：storage / 快照里的账本逐字段重建（缺省保留 DEFAULT 的全新账本）
       if (raw.autoTune !== undefined) {

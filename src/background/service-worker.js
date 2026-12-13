@@ -4,6 +4,8 @@
 // 算出不同的目标中调，迁移结果与设计口径不一致。
 importScripts('../shared/tone-math.js');
 importScripts('../shared/settings-schema.js');
+// E-1（1.6.7）：名额仲裁只有一份实现，内容脚本与 SW 共用（见 frame-budget.js 头注）。
+importScripts('../shared/frame-budget.js');
 const {
   CURRENT_SETTINGS_VERSION,
   DEFAULT_SETTINGS,
@@ -16,6 +18,13 @@ const {
   AUTO_TUNE_WRITABLE,
   AUTO_TUNE_ACCESSORS,
 } = globalThis.HDRSettings;
+const {
+  FRAME_SLOT_LIMIT,
+  pruneFrameSlots,
+  decideFrameAdmission,
+  releaseFrameSlot,
+  releaseFrameTab,
+} = globalThis.HDRFrameBudget;
 
 const MESSAGE_TYPES = {
   GET_SETTINGS: 'GET_SETTINGS',
@@ -25,9 +34,73 @@ const MESSAGE_TYPES = {
   AUTO_TUNE_EVIDENCE: 'AUTO_TUNE_EVIDENCE',
   // D1 v2：content 上报的噪声探针读数（稳定 10s 后每 5s 一次）
   NOISE_SCORE: 'NOISE_SCORE',
+  // E-1：iframe 显存名额。重复申请即续约，不另设 RENEW 类型
+  FRAME_SLOT_REQUEST: 'FRAME_SLOT_REQUEST',
+  FRAME_SLOT_RELEASE: 'FRAME_SLOT_RELEASE',
 };
 
 const STORAGE_KEY = 'hdr_vision_global';
+
+// ── E-1（1.6.7）：同页 iframe 的显存名额 ──────────────────────────────
+// 名额表必须活在 SW：跨域 iframe 之间 BroadcastChannel 不通，内容脚本也看不到
+// 同页其他 frame；而 sender.frameId 是唯一权威来源 —— 内容脚本自己不知道
+// 自己是第几个 frame。
+let _frameRegistry = {};
+let _frameRegistryReady = null;
+// 持久化到 storage.session：MV3 的 SW 随时会被回收，内存表一丢，已经在渲染的
+// frame 不会主动重新申请（它们以为还持有），新 frame 又能再拿满额 —— 上限
+// 就形同虚设。session storage 随浏览器关闭清空，正是这里要的语义。
+const FRAME_SLOT_SESSION_KEY = 'hdr_vision_frame_slots';
+
+function frameRegistryReady() {
+  if (_frameRegistryReady) return _frameRegistryReady;
+  _frameRegistryReady = (async () => {
+    try {
+      const got = await chrome.storage.session.get(FRAME_SLOT_SESSION_KEY);
+      const saved = got && got[FRAME_SLOT_SESSION_KEY];
+      if (saved && typeof saved === 'object') _frameRegistry = saved;
+    } catch (e) {
+      // session storage 不可用（旧版 Chrome / 受限配置）：退化为纯内存表。
+      // 影响只是「SW 重启后要重新记账一次」，不是功能失效。
+      console.warn('[HDR Vision] 名额表恢复失败，退化为内存表:', e);
+    }
+    _frameRegistry = pruneFrameSlots(_frameRegistry, Date.now());
+  })();
+  return _frameRegistryReady;
+}
+
+let _frameSlotPersistTimer = null;
+function persistFrameRegistry() {
+  // 限频：一个页面开 10 个 iframe 时，每次申请都写一次会把 SW 的 I/O 塞满。
+  if (_frameSlotPersistTimer) return;
+  _frameSlotPersistTimer = setTimeout(() => {
+    _frameSlotPersistTimer = null;
+    chrome.storage.session.set({ [FRAME_SLOT_SESSION_KEY]: _frameRegistry })
+      .catch(() => { /* SW 卸载中 / 存储被禁用：内存表仍是权威，下次申请会再写 */ });
+  }, 150);
+}
+
+async function handleFrameSlotRequest(sender, data) {
+  await frameRegistryReady();
+  const tabId = sender && sender.tab ? sender.tab.id : null;
+  const frameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
+  const result = decideFrameAdmission(_frameRegistry, {
+    tabId,
+    frameId,
+    priority: data && data.priority,
+    now: Date.now(),
+  });
+  _frameRegistry = result.registry;
+  persistFrameRegistry();
+  return {
+    granted: result.granted,
+    reason: result.reason,
+    used: result.used,
+    limit: FRAME_SLOT_LIMIT,
+    // 被拒时把持有者一并回传：诊断面板靠它回答「谁占着名额」。
+    holders: result.holders || null,
+  };
+}
 
 // 迁移逻辑统一在 settings-schema.js；这里只负责读写 storage 与广播。
 // P2-3：内存缓存 —— getSettings() 每次都 chrome.storage.local.get 是纯浪费
@@ -241,6 +314,18 @@ async function handleMessage(message, sender) {
       _settingsChain = job.catch(() => {});
       return { success: true };
     }
+    case MESSAGE_TYPES.FRAME_SLOT_REQUEST:
+      return handleFrameSlotRequest(sender, data);
+    case MESSAGE_TYPES.FRAME_SLOT_RELEASE: {
+      await frameRegistryReady();
+      const tabId = sender && sender.tab ? sender.tab.id : null;
+      const frameId = sender && typeof sender.frameId === 'number' ? sender.frameId : 0;
+      if (tabId != null) {
+        _frameRegistry = releaseFrameSlot(_frameRegistry, tabId, frameId);
+        persistFrameRegistry();
+      }
+      return { ok: true };
+    }
     default:
       return { error: 'Unknown message type' };
   }
@@ -256,14 +341,18 @@ async function notifyContentScripts(settings) {
       // P1-5：内容脚本只注入 http/https 页面，跳过 chrome:// / about: 等无接收方的标签
       if (tab.url && !/^https?:\/\//i.test(tab.url)) continue;
       // ★ fire-and-forget：不 await，不阻塞
-      // ★ frameId: 0 只发主 frame，避免 iframe 挂起
+      // ★ 不带 frameId = 广播给该 tab 的所有 frame。E-1 之前这里刻意只发
+      //   frameId 0（避免 iframe 挂起），但 all_frames 打开之后，iframe 里的
+      //   渲染器也要跟着改设置 —— 只发主 frame 会让它们永远停在初始值，
+      //   表现为「改了参数，小窗里的视频没反应」。
+      //   未注入内容脚本的 frame 不会应答，只有**所有** frame 都没接收方时
+      //   Chrome 才会 reject，所以下面的 catch 仍然是「本页无扩展」那一种情况。
       chrome.tabs.sendMessage(
         tab.id,
         {
           type: MESSAGE_TYPES.SETTINGS_UPDATED,
           data: { settings },
-        },
-        { frameId: 0 }
+        }
       ).catch(() => {
         // "no receiver" 属正常（页面无内容脚本），仅限频记录以保留可观测性
         _notifyFailCount++;
@@ -285,8 +374,23 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 
 chrome.tabs.onActivated.addListener(() => updateBadgeForActiveTab());
+// E-1：关标签必须立刻还名额 —— Chrome 会复用 tabId，残留条目会让新页面一上来
+// 就被判「名额已满」，最长要等一个租约（60s）才自愈。
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (_frameRegistry[String(tabId)]) {
+    _frameRegistry = releaseFrameTab(_frameRegistry, tabId);
+    persistFrameRegistry();
+  }
+});
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.url) updateBadgeForActiveTab();
+  // E-1：只在**顶层导航**（status === 'loading'）时清名额。SPA 的 pushState
+  // 同样会产生 changeInfo.url 但没有 status —— 那时 iframe 往往被沿用，清表
+  // 会让它们变成「无主仍渲染」，反而可能出现第 4 个渲染器。
+  if (changeInfo.status === 'loading' && _frameRegistry[String(tabId)]) {
+    _frameRegistry = releaseFrameTab(_frameRegistry, tabId);
+    persistFrameRegistry();
+  }
 });
 
 async function updateBadgeForActiveTab(knownSettings) {

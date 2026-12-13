@@ -19,6 +19,15 @@ const harness = require('./lib/settings-harness');
 const { ROOT, read, loadShared, loadPopupFn, fnAt } = harness;
 
 const ctx = loadShared();const S = ctx.HDRSettings;
+// E-1（1.6.7）：service-worker.js 现在 importScripts frame-budget 并解构它。
+// 沙箱里 importScripts 是 no-op，所以必须显式给一份**真实**实现（替身会漂移）。
+const FRAME_BUDGET = (() => {
+  const c = { console };
+  c.globalThis = c;
+  vm.createContext(c);
+  vm.runInContext(read('src/shared/frame-budget.js') + '\nthis.b = HDRFrameBudget;', c);
+  return c.b;
+})();
 const sw = read('src/background/service-worker.js');
 const popup = read('src/popup/popup.js');
 const popupHtml = read('src/popup/popup.html');
@@ -987,6 +996,13 @@ function loadControllerHarness(adapterBehaviour) {
     ADAPTER_OPTIONS: undefined,
     pipelineErrorHandler: null,
     CONTENT_DEPS_MISSING: [],  // P4-2：getDiagnostics 现在会带上依赖状态
+    // E-1（1.6.7）：_acquireFrameSlot 的硬依赖。沙箱没有 window → _isSubFrame()
+    // 为 false（主 frame），不会真去申请名额，但这两个常量与 debugWarn 仍会被
+    // 读到（catch 里）。缺一个就 ReferenceError，且会被 _startGpu 的 catch 吞成
+    // 「GPU 初始化失败」，表现为 manager 根本没重建 —— 极难查。
+    FRAME_SLOT_LIMIT: 3,
+    FRAME_SLOT_RENEW_MS: 20000,
+    debugWarn: () => {},
     // P2-7：错误预算与延迟重建
     GPU_ERROR_LIMIT: 20,
     GPU_ERROR_WINDOW_MS: 10000,
@@ -2212,13 +2228,14 @@ test('1.3.32 行为：升级期 GET_SETTINGS 的迁移写回不覆盖并发 SET_
       sendMessage: async () => {},
       onActivated: { addListener: () => {} },
       onUpdated: { addListener: () => {} },
+      onRemoved: { addListener: () => {} },
     },
     action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
     runtime: { onMessage: { addListener: () => {} } },
   };
   const c = {
     chrome: chromeStub, console, Promise, setTimeout, clearTimeout,
-    HDRSettings: S, importScripts: () => {},
+    HDRSettings: S, HDRFrameBudget: FRAME_BUDGET, importScripts: () => {},
   };
   c.globalThis = c;
   vm.createContext(c);
@@ -4087,6 +4104,7 @@ test('P4-2 行为：设置从 popup 写盘、广播到 content、再由 GET_STAT
       },
       onActivated: { addListener: () => {} },
       onUpdated: { addListener: () => {} },
+      onRemoved: { addListener: () => {} },
     },
     action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} },
   };
@@ -4097,6 +4115,7 @@ test('P4-2 行为：设置从 popup 写盘、广播到 content、再由 GET_STAT
     chrome: chromeStub, console, Promise, setTimeout, clearTimeout,
     HDRSettings: S,
     HdrToneMath: ctx.HdrToneMath,
+    HDRFrameBudget: FRAME_BUDGET,
     importScripts: () => {},
   };
   swCtx.globalThis = swCtx;

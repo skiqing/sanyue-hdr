@@ -141,12 +141,30 @@ test('构建 行为：产物 manifest 只改内容脚本入口，其余字段原
   }
 });
 
-test('构建 行为：产物树不残留旧的多个内容脚本文件', () => {
+test('构建 行为：产物树不残留旧的多文件内容脚本（保留的必须被 popup/SW 引用）', () => {
   const { res } = buildToTemp();
-  const leftovers = res.files.filter((f) => CONTENT_INPUTS.includes(f) &&
-    !['src/shared/settings-schema.js', 'src/shared/tone-math.js'].includes(f));
+  // 不硬编码白名单：settings-schema / tone-math / frame-budget 都属于
+  // 「既是内容脚本、又被别的加载器引用」那一类，名单会随功能增长。
+  // 这里复算引用闭包 —— 哪天 build 漏删了一个没人引用的文件，这条才抓得住。
+  const keep = new Set();
+  const html = fs.readFileSync(path.join(ROOT, 'src/popup/popup.html'), 'utf8');
+  for (const m of html.matchAll(/(?:src|href)="([^"]+)"/g)) {
+    const url = m[1];
+    if (/^(https?:|data:|#)/.test(url)) continue;
+    keep.add(path.normalize(path.join('src/popup', url)).replace(/\\/g, '/'));
+  }
+  const sw = fs.readFileSync(path.join(ROOT, 'src/background/service-worker.js'), 'utf8');
+  for (const m of sw.matchAll(/importScripts\(\s*'([^']+)'\s*\)/g)) {
+    keep.add(path.normalize(path.join('src/background', m[1])).replace(/\\/g, '/'));
+  }
+
+  const leftovers = res.files.filter((f) => CONTENT_INPUTS.includes(f) && !keep.has(f));
   assert.deepEqual(leftovers, [],
-    '这些文件已合并进 content.js，却仍留在产物树里：' + leftovers.join(', '));
+    '已合并进 content.js、也没有别的加载器引用，却仍留在产物树里：' + leftovers.join(', '));
+
+  // 反向断言：被引用的每一份都必须真的在树里（少一份 = popup 空白 / SW 起不来）
+  const missing = [...keep].filter((f) => f.startsWith('src/') && !res.files.includes(f));
+  assert.deepEqual(missing, [], '被 popup/SW 引用却不在产物树里：' + missing.join(', '));
 });
 
 test('构建 行为：--check 能抓到产物被手改（这是整条链唯一的自查手段）', () => {

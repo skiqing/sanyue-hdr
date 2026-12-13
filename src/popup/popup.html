@@ -436,6 +436,16 @@
           <p class="setting-desc" data-i18n="autoDegradeDesc">推荐开启。渲染耗时连续超预算时逐级降低渲染缩放、关闭双层 / 去色带 / 锐化；关闭后画质优先，弱机可能掉帧</p>
         </div>
 
+        <!-- E-1（1.6.7）：iframe 增强的灰度开关。manifest 的 all_frames 是静态的，
+             关掉后子 frame 仍会被注入，但会立刻早退（不申请 device、不占名额）。 -->
+        <div class="setting-item">
+          <div class="setting-header">
+            <label for="iframe-enhance-toggle" data-i18n="iframeEnhance">嵌入页（iframe）增强</label>
+            <input type="checkbox" id="iframe-enhance-toggle" style="width:auto;">
+          </div>
+          <p class="setting-desc" data-i18n="iframeEnhanceDesc">推荐开启。聚合站 / 嵌入播放器里的视频也能增强；同页最多 3 个 frame 申请显存，超额会自动降级为不增强</p>
+        </div>
+
         <div class="setting-item">
           <div class="setting-header">
             <label for="render-scale" data-i18n="renderScale">渲染缩放</label>

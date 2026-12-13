@@ -56,6 +56,12 @@ function assertContentDependencies() {
     stopNijiPolling: typeof stopNijiPolling !== 'undefined',
     VIDEO_CONCURRENCY_TIERS: typeof VIDEO_CONCURRENCY_TIERS !== 'undefined',
     IMAGE_CONCURRENCY_TIERS: typeof IMAGE_CONCURRENCY_TIERS !== 'undefined',
+    // E-1（1.6.7）：名额常量与命名空间来自 shared/frame-budget.js。
+    // 它缺失时 _acquireFrameSlot 会在 setInterval 那行才 ReferenceError，
+    // 而那时 device 已经申请过了 —— 提前在这里点名。
+    HDRFrameBudget: typeof HDRFrameBudget !== 'undefined',
+    FRAME_SLOT_LIMIT: typeof FRAME_SLOT_LIMIT !== 'undefined',
+    FRAME_SLOT_RENEW_MS: typeof FRAME_SLOT_RENEW_MS !== 'undefined',
   };
   const missing = Object.keys(checks).filter((name) => !checks[name]);
   if (missing.length) {
@@ -80,6 +86,7 @@ if (CONTENT_DEPS_MISSING.length === 0) {
     ImageRenderer,
     VideoManager,
     ImageManager,
+    HDRFrameBudget,
   });
 }
 
@@ -119,6 +126,21 @@ class HDRController {
     this._gpuStarting = false;
     this._gpuStartPromise = null;
     this._videoWatch = null;
+    // E-1（1.6.7）：同页 iframe 名额。状态刻意保留多态而不是布尔 ——
+    //   'top'        主 frame，不需要申请
+    //   'granted'    已拿到
+    //   'denied'     同页名额已满，安静降级 + 定时重试
+    //   'disabled'   用户关掉了 iframe 增强
+    //   'unsupported' SW 不可达，fail-open
+    // 「没增强」和「没资格增强」是两件事，压成一个 false 就没法排障。
+    this._frameSlot = 'unknown';
+    this._frameSlotUsed = 0;
+    this._frameSlotLimit = 0;
+    this._frameSlotHolders = null;
+    this._frameSlotPending = null;
+    this._frameSlotTimer = null;
+    this._frameSlotRetryTimer = null;
+    this._frameSlotRetryCount = 0;
   }
 
   async init() {
@@ -241,11 +263,136 @@ class HDRController {
       console.log('[HDR Vision] 扩展处于关闭状态，跳过 GPU 初始化');
       return;
     }
+    // E-1：iframe 增强是灰度开关。manifest 的 all_frames 是静态的、改不了，
+    // 但「注入了」不等于「要工作」—— 关掉后子 frame 立刻早退，不申请 device、
+    // 不扫描 DOM、不占名额。主 frame 不受影响。
+    if (this._isSubFrame() && this.settings?.performance?.iframeEnhance === false) {
+      this._frameSlot = 'disabled';
+      console.log('[HDR Vision] 子 frame 增强已关闭，跳过初始化');
+      return;
+    }
     if (!navigator.gpu) {
       console.warn('[HDR Vision] WebGPU not available');
       return;
     }
     await this._startGpu();
+  }
+
+  // ── E-1（1.6.7）：iframe 准入 ─────────────────────────────────────────
+  // window.top 的**比较**在跨域时也安全（只是不能读属性），不会抛。
+  _isSubFrame() {
+    // 非浏览器环境（vm 沙箱里跑 controller 的测试）没有 window —— 那里不存在
+    // iframe，按主 frame 处理。这也让老测试不必凭空补一个 window。
+    if (typeof window === 'undefined') return false;
+    // window.top 的**比较**在跨域时也安全（只是不能读属性），不会抛。
+    try {
+      return window.top !== window;
+    } catch (e) {
+      debugWarn('controller/_isSubFrame', e);
+      return true;
+    }
+  }
+
+  // 申请优先级只用于记账与诊断，不参与抢占（见 frame-budget.js 的说明）。
+  // 用 videoWidth/Height（解码尺寸）优先、退回布局尺寸：前者不需要排版，
+  // 后者在 iframe 内同样有效。只在申请那一刻算一次，不进渲染路径。
+  _framePriority() {
+    let area = 0;
+    try {
+      for (const v of document.querySelectorAll('video')) {
+        const w = v.videoWidth || v.clientWidth || 0;
+        const h = v.videoHeight || v.clientHeight || 0;
+        area = Math.max(area, w * h);
+      }
+    } catch (e) {
+      debugWarn('controller/_framePriority', e);
+    }
+    if (area >= 640 * 360) return 0;
+    return area > 0 ? 1 : 2;
+  }
+
+  // 拿到名额才允许启动 GPU。子 frame 首次调用会真正发消息，之后靠缓存短路；
+  // 被拒则安排重试（见 _scheduleFrameSlotRetry）。
+  async _acquireFrameSlot() {
+    if (this._frameSlot === 'granted') return true;
+    if (!this._isSubFrame()) {
+      this._frameSlot = 'top';
+      // 主 frame 不申请、不占名额，但上限要能显示出来（诊断读它）。
+      this._frameSlotLimit = FRAME_SLOT_LIMIT;
+      return true;
+    }
+    if (this.settings?.performance?.iframeEnhance === false) {
+      this._frameSlot = 'disabled';
+      return false;
+    }
+    if (this._frameSlotPending) return this._frameSlotPending;
+    this._frameSlotPending = (async () => {
+      let res = null;
+      try {
+        res = await chrome.runtime.sendMessage({
+          type: MESSAGE_TYPES.FRAME_SLOT_REQUEST,
+          data: { priority: this._framePriority() },
+        });
+      } catch (e) {
+        // SW 不可达（冷启动失败 / 扩展重载中 / 上下文失效）：fail-open。
+        // 名额是性能保护，不是安全边界 —— 因为一条消息没送达就让整页不增强，
+        // 用户只会觉得扩展坏了。
+        debugWarn('controller/_acquireFrameSlot', e);
+        this._frameSlot = 'unsupported';
+        return true;
+      }
+      if (res && res.granted === false) {
+        this._frameSlot = 'denied';
+        this._frameSlotUsed = res.used || 0;
+        this._frameSlotLimit = res.limit || 0;
+        this._frameSlotHolders = res.holders || null;
+        this._scheduleFrameSlotRetry();
+        return false;
+      }
+      this._frameSlot = 'granted';
+      this._frameSlotUsed = (res && res.used) || 1;
+      this._frameSlotLimit = (res && res.limit) || 0;
+      this._startFrameSlotRenew();
+      return true;
+    })();
+    try {
+      return await this._frameSlotPending;
+    } finally {
+      this._frameSlotPending = null;
+    }
+  }
+
+  // 名额释放不做广播：那要多一条消息类型、每个 frame 一条监听分支，还会在
+  // SW 重启时丢事件。被拒的 frame 本来就不渲染，每 15s 探一次、最多 8 次
+  // （2 分钟）的代价可以忽略，换来的是「只有一条链路」。
+  _scheduleFrameSlotRetry() {
+    if (this._destroyed || this._frameSlotRetryTimer) return;
+    this._frameSlotRetryCount++;
+    if (this._frameSlotRetryCount > 8) return;
+    this._frameSlotRetryTimer = setTimeout(() => {
+      this._frameSlotRetryTimer = null;
+      if (this._destroyed || this._frameSlot === 'granted') return;
+      if (!this.settings?.enabled || !this._pageNeedsGpu()) return;
+      this._frameSlot = 'unknown';
+      this._startGpu();
+    }, 15000);
+  }
+
+  // 续约：租约 60s，20s 一次心跳。后台标签页的定时器会被节流到 1/min，
+  // 所以租约不能贴着心跳设 —— 60s 给足 3 倍余量。
+  _startFrameSlotRenew() {
+    if (this._frameSlotTimer || !this._isSubFrame()) return;
+    this._frameSlotTimer = setInterval(() => {
+      if (this._destroyed || this._frameSlot !== 'granted') return;
+      try {
+        chrome.runtime.sendMessage({
+          type: MESSAGE_TYPES.FRAME_SLOT_REQUEST,
+          data: { priority: this._framePriority() },
+        }).catch(() => { /* SW 睡了：下一拍再续，租约还有 40s 余量 */ });
+      } catch (e) {
+        debugWarn('controller/_startFrameSlotRenew', e);
+      }
+    }, FRAME_SLOT_RENEW_MS);
   }
 
   // P4-2：页面上没有视频（也没开图片增强）时先不申请 device、不编译管线。
@@ -319,6 +466,10 @@ class HDRController {
     this._gpuStarting = true;
     this._gpuStartPromise = (async () => {
       try {
+        // E-1：子 frame 必须先拿到同页名额，才允许申请 device / 编译管线。
+        // 放在 _gpuStarting 之后而不是之前 —— await 会打开并发窗口，而
+        // _startGpu 的幂等完全依赖这个标志（两次 requestDevice 会互相覆盖）。
+        if (!await this._acquireFrameSlot()) return;
         if (!this.device || this._deviceLost) {
           // ★ P0-1 核心：旧 device 已失效，绑在它上面的 manager 必须一起拆掉。
           //   否则 _ensureManagers() 认为 manager「已存在」而跳过创建，
@@ -715,6 +866,15 @@ class HDRController {
       // P4-2：依赖断言结果进入诊断，缺文件/改顺序时 popup 能直接看到名字，
       // 不必去翻控制台。正常时为 null，不改变既有消费方行为。
       depsMissing: CONTENT_DEPS_MISSING.length ? CONTENT_DEPS_MISSING.slice() : null,
+      // E-1：iframe 名额三态 + 用量。被拒时 holders 说明「谁占着」——
+      // 没有它，真机上只能看到「这个小窗没增强」，无从判断是名额还是别的原因。
+      frameSlot: {
+        state: this._frameSlot,
+        subFrame: this._isSubFrame(),
+        used: this._frameSlotUsed || 0,
+        limit: this._frameSlotLimit || 0,
+        holders: this._frameSlotHolders || null,
+      },
     };
   }
 
@@ -771,6 +931,21 @@ class HDRController {
       clearTimeout(this._gpuErrorRecoveryTimer);
       this._gpuErrorRecoveryTimer = null;
     }
+    // E-1：名额必须还回去。不还就要等 60s 租约过期，期间同页新 iframe 申请
+    // 会被判「已满」（导航后的新 frame 正是这个场景）。
+    if (this._frameSlot === 'granted' && this._isSubFrame()) {
+      try {
+        chrome.runtime.sendMessage({ type: MESSAGE_TYPES.FRAME_SLOT_RELEASE })
+          .catch(() => { /* SW 已卸载 / 上下文失效：租约兜底 */ });
+      } catch (e) {
+        debugWarn('controller/destroy', e);
+      }
+    }
+    this._frameSlot = 'unknown';
+    clearInterval(this._frameSlotTimer);
+    this._frameSlotTimer = null;
+    clearTimeout(this._frameSlotRetryTimer);
+    this._frameSlotRetryTimer = null;
     pipelineErrorHandler = null;
     // bfcache 恢复时允许重新 init；_destroyed 保持 true 直到 init() 被调用，
     // 确保 destroy 后异步到达的 lost 回调不会误触发恢复

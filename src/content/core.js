@@ -11,6 +11,9 @@ const MESSAGE_TYPES = {
   AUTO_TUNE_EVIDENCE: 'AUTO_TUNE_EVIDENCE',
   // D1 v2：content → service worker 的噪声探针读数（稳定 10s 后每 5s 一次）
   NOISE_SCORE: 'NOISE_SCORE',
+  // E-1：同页 iframe 的显存名额申请（重复申请 = 续约，故不单独设 RENEW 类型）
+  FRAME_SLOT_REQUEST: 'FRAME_SLOT_REQUEST',
+  FRAME_SLOT_RELEASE: 'FRAME_SLOT_RELEASE',
 };
 
 const STATUS = {

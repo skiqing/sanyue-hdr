@@ -40,6 +40,8 @@ for (const dir of ['src/content', 'src/shared', 'src/popup', 'src/background']) 
 for (const name of [
   'CURRENT_SETTINGS_VERSION', 'DEFAULT_SETTINGS', 'POWER_PRESETS', 'BT2446A_PRESETS',
   'RANGES', 'HdrToneMath', 'HDRSettings',
+  // frame-budget.js 通过 globalThis 暴露命名空间（SW 与内容脚本共用），不是顶层 const
+  'HDRFrameBudget',
 ]) declared.add(name);
 
 // classic script 里每个顶层声明都是事实上的跨文件导出；本文件内看不到使用

@@ -35,7 +35,7 @@ const RUNTIME_FILES = [
   'icons/icon16.png', 'icons/icon32.png', 'icons/icon48.png', 'icons/icon128.png',
   '_locales/zh_CN/messages.json', '_locales/en/messages.json',
   'src/background/service-worker.js',
-  'src/shared/settings-schema.js', 'src/shared/tone-math.js',
+  'src/shared/settings-schema.js', 'src/shared/tone-math.js', 'src/shared/frame-budget.js',
   'src/content/core.js', 'src/content/shaders.js', 'src/content/utils.js',
   'src/content/tone-lut.js', 'src/content/shared-resources.js',
   'src/content/renderers.js', 'src/content/managers.js', 'src/content/controller.js',

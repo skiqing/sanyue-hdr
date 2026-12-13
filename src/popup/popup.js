@@ -171,6 +171,7 @@
     renderScaleValue: document.getElementById('render-scale-value'),
     enhanceImages: document.getElementById('enhance-images'),
     autoDegradeToggle: document.getElementById('auto-degrade-toggle'),
+    iframeEnhanceToggle: document.getElementById('iframe-enhance-toggle'),
 
     hdrSourceMode: document.getElementById('hdr-source-mode'),
     canvasMode: document.getElementById('canvas-mode'),
@@ -1014,6 +1015,8 @@
     el.enhanceImages.checked = settings.enhanceImages;
     // 1.6.1（F9）：旧配置没有 performance 字段时按默认 true 展示
     el.autoDegradeToggle.checked = settings.performance?.autoDegrade !== false;
+    // E-1：缺省按开（旧配置没有这个字段）
+    el.iframeEnhanceToggle.checked = settings.performance?.iframeEnhance !== false;
 
     el.hdrSourceMode.value = settings.hdrSourceMode;
     el.hdrPeak.value = settings.hdrPeakNits;
@@ -1527,6 +1530,17 @@
       settings.performance = {
         ...(settings.performance || {}),
         autoDegrade: el.autoDegradeToggle.checked,
+      };
+      markDirty();
+    });
+
+    // E-1：子 frame 灰度开关。关掉后已注入的 iframe 会在下次初始化时早退；
+    // 已经在跑的不会热关（要等页面刷新）—— 这点在文案里没写，但诊断会显示
+    // 各 frame 的 state，出现「关了还在增强」时能立刻分辨是旧 frame。
+    el.iframeEnhanceToggle?.addEventListener('change', () => {
+      settings.performance = {
+        ...(settings.performance || {}),
+        iframeEnhance: el.iframeEnhanceToggle.checked,
       };
       markDirty();
     });
@@ -2232,6 +2246,28 @@
     }
     add('diagCounts', tr('diagCounts', '页面计数'), countsText);
 
+    // ⑥b E-1（1.6.7）：iframe 名额。五态必须分开显示 —— 「没增强」和
+    //   「没资格增强」是两件事，压成一句「未增强」就没法判断该改什么。
+    //   旧脚本（1.6.6 及以前）不返回 frameSlot，整行隐藏而不是显示 0/0。
+    let slotText = '';
+    if (diag && diag.frameSlot) {
+      const slot = diag.frameSlot;
+      const used = slot.used || 0;
+      const limit = slot.limit || 0;
+      if (slot.state === 'top') {
+        slotText = diagFill(tr('diagFrameSlotTop', '主 frame · 不占名额（同页上限 {limit}）'), { limit });
+      } else if (slot.state === 'granted') {
+        slotText = diagFill(tr('diagFrameSlotGranted', '子 frame · 已用 {used}/{limit}'), { used, limit });
+      } else if (slot.state === 'denied') {
+        slotText = diagFill(tr('diagFrameSlotDenied', '子 frame · 名额已满 {used}/{limit} · 未增强'), { used, limit });
+      } else if (slot.state === 'disabled') {
+        slotText = tr('diagFrameSlotDisabled', '子 frame · 已在设置里关闭');
+      } else if (slot.state === 'unsupported') {
+        slotText = tr('diagFrameSlotUnsupported', '子 frame · 无法读取名额（按准予处理）');
+      }
+    }
+    add('diagFrameSlot', tr('diagFrameSlot', 'Frame 名额'), slotText, { hideIfEmpty: true });
+
     // ⑦ 管线错误：非空才占位。
     //   ★ 面板口径：渲染循环里的异常（catch 里救回来的那种）原来只 warn 到控制台，
     //   面板一律显示空。现在把它抬到这里 —— 首帧反复失败时这是唯一的线索。
@@ -2371,7 +2407,14 @@
           lastConn = { state: 'unsupported', version: '' };
           return 'unavailable';
         }
-        const response = await chrome.tabs.sendMessage(tab.id, { type: MESSAGE_TYPES.GET_STATUS });
+        // E-1：必须显式指定 frameId 0。all_frames 之后每个 iframe 都有一份
+        // 内容脚本，不带 frameId 时 Chrome 取**第一个**应答 —— 广告 iframe 先
+        // 答就会显示「本页无有效视频」，而主 frame 明明在增强。
+        const response = await chrome.tabs.sendMessage(
+          tab.id,
+          { type: MESSAGE_TYPES.GET_STATUS },
+          { frameId: 0 }
+        );
         lastDiag = response?.diag || null;
         // 内容脚本回报的版本：缺失说明是 1.2.38 之前注入的旧脚本
         lastConn = { state: 'ok', version: response?.v || '' };

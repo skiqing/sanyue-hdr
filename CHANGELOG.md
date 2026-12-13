@@ -8,6 +8,47 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [1.6.7] — 2026-12-13
+
+E-1：iframe 内媒体增强 + 同页显存名额准入。渲染主路径未动 —— 48 张基线 0 差异。
+
+### 新增
+
+- **iframe 内媒体增强**：`all_frames` 打开，并补 `match_about_blank` /
+  `match_origin_as_fallback` —— 视频播放器大量使用 about:blank 与 srcdoc
+  iframe，只开 `all_frames` 等于漏掉一大半。
+- **同页显存名额（上限 3）**：每个 frame 原本各申请自己的 320MB 纹理预算，
+  10 个 iframe 的理论峰值是 3.2GB。现在由 service worker 按 `tabId` +
+  `sender.frameId` 记账：没有媒体的 frame 根本不申请；有媒体但超额时安静降级
+  （不申请 device、不编译管线、不扫描 DOM），并每 15s 重试一次（2 分钟封顶）。
+  主 frame 无条件准予；关标签 / 顶层导航立即回收；60s 租约兜底，防崩溃泄漏。
+- **名额表持久化到 `storage.session`**：MV3 的 SW 随时会被回收，内存表一丢，
+  已经在渲染的 frame 不会重新申请（它们以为还持有），新 frame 又能再拿满额。
+- **诊断新增「Frame 名额」**：主 frame / 已用 / 已满 / 已关闭 / 无法读取
+  五种状态分开显示 —— 「没增强」和「没资格增强」是两件事。
+- **设置新增「嵌入页（iframe）增强」**（`performance.iframeEnhance`，默认开）：
+  manifest 的 `all_frames` 是静态的、关不掉，但关掉这个开关后子 frame 会立刻
+  早退，不申请 device、不占名额、不扫描 DOM。
+
+### 修复
+
+- **设置广播改回全 frame**：1.6.x 起这里一直刻意只发 `frameId: 0`（避免 iframe
+  挂起），`all_frames` 之后 iframe 里的渲染器会永远停在初始设置，表现为
+  「改了参数，小窗里的视频没反应」。
+- **GET_STATUS 显式指定 `frameId: 0`**：不带 frameId 时 Chrome 取第一个应答，
+  广告 iframe 先答就会显示「本页无有效视频」，而主 frame 明明在增强。
+
+### 测试
+
+新增 `frame-budget.test.js` 22 条：名额纯函数（上限 / 续约 / 租约回收 / 释放 /
+主 frame 优先 / fail-open）、接线守卫（`all_frames` 与准入必须同进同出、popup 只问
+主 frame、SW 有回收路径、controller 先要名额再申请 device、schema 保留开关、双语
+文案成对）、controller 行为（granted / denied / fail-open / 开关关闭 / 主 frame）。
+其中「被拒必须返回 false」是这类功能最典型的失效点 —— 返回 true 就等于照样申请了
+320MB。
+
+---
+
 ## [1.6.6] — 2026-12-13
 
 构建路线统一 + A-1：内容脚本合并为单一 `content.js`。渲染逻辑一行未改 —— 48 张基线 0 差异。
