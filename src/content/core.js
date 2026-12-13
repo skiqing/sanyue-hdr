@@ -59,6 +59,32 @@ function debugWarn(tag, err) {
   } catch {}
 }
 
+/**
+ * ★ 1.6.5（M-3）：视频 / 图片两个渲染器共用的 uniform 缓冲生命周期。
+ *
+ * 抽这一对函数不是为了少写几行，是因为这段代码**漂移过一次**：两个类各写一份
+ * `this.uniformBuffer = device.createBuffer(...)`，两个 destroy() 各写一份
+ * `uniformBuffer = null`，于是「建了不销毁」在两边同时存在了整个 1.6.x
+ * （T-3 的静态守卫就是在两边同样地报的）。一份实现一处修，是这类 bug 的根治法。
+ *
+ * 刻意只抽到这里：bindGroup / pipeline / 画布配置两个渲染器的参数确实不同
+ * （external 与 texture_2d 的布局、图片的尺寸来源），硬套一个 BaseRenderer
+ * 只会把差异藏进 if 分支里，可读性反而下降。
+ */
+function createUniformBuffer(device) {
+  return device.createBuffer({
+    size: UNIFORM_BYTES,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+}
+
+function releaseUniformBuffer(owner, tag) {
+  const buf = owner && owner.uniformBuffer;
+  if (!buf) return;
+  try { buf.destroy(); } catch (e) { debugWarn(tag, e); }
+  owner.uniformBuffer = null;
+}
+
 const IMAGE_MIN_PIXELS = 50_000;
 const IMAGE_CONCURRENCY_TIERS = [
   { maxPixels: 1_000_000, max: 60 },

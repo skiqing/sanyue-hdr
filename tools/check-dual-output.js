@@ -16,15 +16,11 @@
  */
 'use strict';
 
-const fs = require('fs');
-const path = require('path');
-const vm = require('vm');
 
 const { GPU_PAGE_HELPERS } = require('./lib/gpu-page');
 const { runInChrome } = require('./lib/gpu-harness');
+const { loadShaderConstants } = require('./lib/shader-constants');
 
-const ROOT = path.resolve(__dirname, '..');
-const SRC = path.join(ROOT, 'src', 'content', 'shaders.js');
 
 // 1.3.21：E 段（真实尺度）的双边环半径可覆盖。
 //   默认 4 是历史口径：512x288 画布上 r=4 的 T/r 与 1080p 上 r=12 等价，
@@ -41,25 +37,15 @@ const RADIUS = (() => {
   return Number.isFinite(v) ? v : 4;
 })();
 
+// M-4：统一走 tools/lib/shader-constants.js，不再切片源码文本。
 function extract() {
-  const src = fs.readFileSync(SRC, 'utf8');
-  const start = src.indexOf('const UNIFORM_FIELDS = [');
-  const imgIdx = src.indexOf('const imageShaderCode = `');
-  const end = src.indexOf('\n`;', imgIdx) + 4;
-  if (start < 0 || end < 4) throw new Error('未找到着色器定义');
-  const ctx = { console };
-  ctx.globalThis = ctx;
-  vm.createContext(ctx);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'src/shared/tone-math.js'), 'utf8'), ctx);
-  vm.runInContext(
-    src.slice(start, end) +
-    '\nthis.out = { shader: videoShaderCodeCopy,' +
-    ' shaderNoFuse: videoShaderCodeCopy.replace("const FUSED_BASE_ENABLED = true;", "const FUSED_BASE_ENABLED = false;"),' +
-    ' fields: UNIFORM_FIELDS,' +
-    ' lut: HdrToneMath.buildDualLut({ targetWhite: 1.4, targetMid: 0.5, saturation: 1.1 }, 256) };',
-    ctx
-  );
-  return ctx.out;
+  const c = loadShaderConstants();
+  return {
+    shader: c.videoShaderCodeCopy,
+    shaderNoFuse: c.videoShaderCodeCopy.replace('const FUSED_BASE_ENABLED = true;', 'const FUSED_BASE_ENABLED = false;'),
+    fields: c.UNIFORM_FIELDS,
+    lut: c.HdrToneMath.buildDualLut({ targetWhite: 1.4, targetMid: 0.5, saturation: 1.1 }, 256),
+  };
 }
 
 function buildPage(spec, radius) {

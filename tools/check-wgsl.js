@@ -15,15 +15,13 @@
  */
 'use strict';
 
+const { loadShaderConstants } = require('./lib/shader-constants');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const vm = require('vm');
 const { spawn } = require('child_process');
 const net = require('net');
 
-const ROOT = path.resolve(__dirname, '..');
-const SRC = path.join(ROOT, 'src', 'content', 'shaders.js');
 
 // P3-9：每次取空闲端口，避免固定端口被占用导致检查假失败
 function freePort() {
@@ -52,23 +50,16 @@ function findChrome() {
   throw new Error('找不到 Chrome/Edge，可用 CHROME_PATH 指定');
 }
 
-// 与运行时完全同源的提取方式：执行 shader 模板字符串所在的代码段
+// M-4：统一走 tools/lib/shader-constants.js（VM 执行取真值），不再切片源码文本。
 function extractShaders() {
-  const src = fs.readFileSync(SRC, 'utf8');
-  const start = src.indexOf('const UNIFORM_FIELDS = [');
-  const imgIdx = src.indexOf('const imageShaderCode = `');
-  if (start < 0 || imgIdx < 0) throw new Error('未找到着色器定义，内容脚本结构可能已变');
-  const end = src.indexOf('\n`;', imgIdx) + 4;
-  const ctx = { console };
-  ctx.globalThis = ctx;
-  vm.createContext(ctx);
-  vm.runInContext(
-    src.slice(start, end) +
-      '\nthis.__out = { video: videoShaderCode, copy: videoShaderCodeCopy, image: imageShaderCode,'
-      + ' noiseExt: noiseProbeShaderCode, noiseCopy: noiseProbeShaderCodeCopy };',
-    ctx
-  );
-  return ctx.__out;
+  const c = loadShaderConstants();
+  return {
+    video: c.videoShaderCode,
+    copy: c.videoShaderCodeCopy,
+    image: c.imageShaderCode,
+    noiseExt: c.noiseProbeShaderCode,
+    noiseCopy: c.noiseProbeShaderCodeCopy,
+  };
 }
 
 function buildPage(shaders) {

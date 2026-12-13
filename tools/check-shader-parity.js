@@ -13,32 +13,20 @@
  */
 'use strict';
 
-const fs = require('fs');
-const path = require('path');
-const vm = require('vm');
 const { GPU_PAGE_HELPERS } = require('./lib/gpu-page');
 const { runInChrome } = require('./lib/gpu-harness');
+const { loadShaderConstants } = require('./lib/shader-constants');
 
-const ROOT = path.resolve(__dirname, '..');
-const SRC = path.join(ROOT, 'src', 'content', 'shaders.js');
 
+// M-4：统一走 tools/lib/shader-constants.js（VM 执行取真值），不再切片源码文本。
 function extractShaders() {
-  const src = fs.readFileSync(SRC, 'utf8');
-  const start = src.indexOf('const UNIFORM_FIELDS = [');
-  const imgIdx = src.indexOf('const imageShaderCode = `');
-  const end = src.indexOf('\n`;', imgIdx) + 4;
-  if (start < 0 || end < 4) throw new Error('未找到着色器定义');
-  const ctx = { console };
-  ctx.globalThis = ctx;
-  vm.createContext(ctx);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'src', 'shared', 'tone-math.js'), 'utf8'), ctx);
-  vm.runInContext(
-    src.slice(start, end) +
-    '\nthis.out = { copy: videoShaderCodeCopy, image: imageShaderCode, fields: UNIFORM_FIELDS,' +
-    ' lut: Array.from(HdrToneMath.buildDualLut({ targetWhite: 1.4, targetMid: 0.5, saturation: 1.1 }, 256)) };',
-    ctx
-  );
-  return ctx.out;
+  const c = loadShaderConstants();
+  return {
+    copy: c.videoShaderCodeCopy,
+    image: c.imageShaderCode,
+    fields: c.UNIFORM_FIELDS,
+    lut: Array.from(c.HdrToneMath.buildDualLut({ targetWhite: 1.4, targetMid: 0.5, saturation: 1.1 }, 256)),
+  };
 }
 
 function buildPage(shaders) {

@@ -45,19 +45,42 @@ function classSegments(text) {
 // createTexture / createBuffer 是「有 destroy 的对象」；
 // createSampler 没有 destroy（规范里就没有，置 null 即释放）；
 // importExternalTexture 是每帧瞬态对象，不属于实例持有，故三者都不在守卫范围内。
-const OWNED = /this\.(\w+)\s*=\s*(?:this\.)?device\.create(Texture|Buffer)\s*\(/g;
-const RELEASED = (field) => new RegExp('this\\.' + field + '\\s*\\??\\.destroy\\(');
+//
+// 1.6.5（M-3）：uniformBuffer 的创建/释放在 core.js 里收成了
+// createUniformBuffer / releaseUniformBuffer 一对。**守卫必须跟着改**——
+// 否则 `this.x = createUniformBuffer(...)` 匹配不上原来的正则，字段从视野里
+// 消失，「全绿」变成「没看」。creator 表化之后，新增一种共用创建方式只需加一行。
+const CREATORS = [
+  {
+    // 直接调 device.createTexture / createBuffer
+    at: /this\.(\w+)\s*=\s*(?:this\.)?device\.create(Texture|Buffer)\s*\(/g,
+    released: (field) => new RegExp('this\\.' + field + '\\s*\\??\\.destroy\\('),
+    releaseHint: 'this.X.destroy()',
+  },
+  {
+    // 走 core.js 的共用创建器
+    at: /this\.(\w+)\s*=\s*createUniformBuffer\(/g,
+    released: () => /releaseUniformBuffer\(this\b/,
+    releaseHint: 'releaseUniformBuffer(this, ...)',
+  },
+];
+
+/** 返回某个 class 段内「建了但没释放」的字段（附上它该用的释放方式）。 */
+function unreleasedIn(clsText) {
+  const missing = [];
+  for (const creator of CREATORS) {
+    for (const m of clsText.matchAll(creator.at)) {
+      if (!creator.released(m[1]).test(clsText)) missing.push(m[1] + ' → ' + creator.releaseHint);
+    }
+  }
+  return missing;
+}
 
 test('资源生命周期：每个 createTexture/createBuffer 都有对应 destroy（T-3）', () => {
   const offenders = [];
   for (const { file, text } of contentSources()) {
     for (const cls of classSegments(text)) {
-      const fields = new Set([...cls.text.matchAll(OWNED)].map((m) => m[1]));
-      for (const field of fields) {
-        if (!RELEASED(field).test(cls.text)) {
-          offenders.push(file + ' › ' + cls.name + '.' + field);
-        }
-      }
+      for (const miss of unreleasedIn(cls.text)) offenders.push(file + ' › ' + cls.name + '.' + miss);
     }
   }
   assert.deepEqual(offenders, [],
@@ -78,10 +101,36 @@ class FakeRenderer {
     this.buffer = null;
   }
 }`;
-  const cls = classSegments(fake)[0];
-  const fields = new Set([...cls.text.matchAll(OWNED)].map((m) => m[1]));
-  const missing = [...fields].filter((f) => !RELEASED(f).test(cls.text));
-  assert.deepEqual(missing, ['buffer'], '守卫必须抓出「只置 null」的 buffer');
+  const missing = unreleasedIn(classSegments(fake)[0].text);
+  assert.deepEqual(missing, ['buffer → this.X.destroy()'], '守卫必须抓出「只置 null」的 buffer');
+});
+
+test('资源生命周期：共用创建器漏了释放也必须被抓到（M-3 的坑）', () => {
+  // 这条专治「抽了 helper 之后守卫失灵」：创建方式变了，守卫仍然要看得到
+  const fake = `
+class FakeRenderer {
+  constructor(device) {
+    this.uniformBuffer = createUniformBuffer(device);
+  }
+  destroy() {
+    this.uniformBuffer = null;
+  }
+}`;
+  const missing = unreleasedIn(classSegments(fake)[0].text);
+  assert.deepEqual(missing, ['uniformBuffer → releaseUniformBuffer(this, ...)'],
+    '走 createUniformBuffer 创建的缓冲，守卫必须要求 releaseUniformBuffer');
+});
+
+test('资源生命周期：两个渲染器都不许再手搓 uniform 缓冲（M-3 收口后）', () => {
+  const src = read('src/content/renderers.js');
+  // 只盯主 uniform 缓冲：探针用的 _probeUniform 生命周期独立（自己建、自己销毁），
+  // 由上面的 CREATORS[0] 守卫覆盖，不强行并到共用创建器里。
+  assert.doesNotMatch(src, /this\.uniformBuffer\s*=\s*this\.device\.createBuffer\(/,
+    '又有人手写主 uniform 缓冲创建 —— 统一走 core.js 的 createUniformBuffer');
+  const helperUses = [...src.matchAll(/=\s*createUniformBuffer\(this\.device\)/g)].length;
+  assert.equal(helperUses, 2, '两个渲染器（视频 / 图片）都必须走共用创建器，实际 ' + helperUses + ' 处');
+  const releases = [...src.matchAll(/releaseUniformBuffer\(this,/g)].length;
+  assert.equal(releases, 2, '两条 destroy 路径都必须走共用释放，实际 ' + releases + ' 处');
 });
 
 // ==================================================================

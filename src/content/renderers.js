@@ -422,10 +422,7 @@ class VideoRenderer {
 
   _createUniformBuffer() {
     // ★ 缓冲长度来自 UNIFORM_FIELDS 推导的 UNIFORM_BYTES，不写死字节数
-    this.uniformBuffer = this.device.createBuffer({
-      size: UNIFORM_BYTES,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
+    this.uniformBuffer = createUniformBuffer(this.device);
   }
 
   // 源尺寸（nijiLucidCanvas 在场时 copy 路径拷的就是它 —— 以它为准，否则回退
@@ -2673,11 +2670,8 @@ class VideoRenderer {
     this.container = null;
     this.nijiLucidCanvas = null;
     this.lastUniformData = null;
-    // ★ 1.6.4（T-3）：uniformBuffer 是每渲染器自己 createBuffer 的显存对象，
-    //   原来只置 null —— GC 只回收 JS 引用，GPUBuffer 要等 device 一起没。
-    //   一个页面反复换源/降档重建渲染器时，这些 4KB 小对象会一直攒到 device 销毁。
-    try { this.uniformBuffer?.destroy(); } catch (e) { debugWarn('renderers/destroy', e); }
-    this.uniformBuffer = null;
+    // 1.6.4（T-3）：必须显式 destroy（GC 不管 GPUBuffer）；1.6.5 起与图片路径共用一份实现
+    releaseUniformBuffer(this, 'renderers/destroy');
     // P1-4：释放校准用 buffer 与绿条检测 canvas
     try { this._probeUniform?.destroy(); } catch (e) { debugWarn('renderers/destroy', e); }
     this._probeUniform = null;
@@ -2885,10 +2879,7 @@ class ImageRenderer {
   }
 
   _createUniformBuffer() {
-    this.uniformBuffer = this.device.createBuffer({
-      size: UNIFORM_BYTES,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
+    this.uniformBuffer = createUniformBuffer(this.device);
   }
 
   _computeUV() {
@@ -3263,9 +3254,8 @@ class ImageRenderer {
     }
     this.canvas = null;
     this.context = null;
-    // ★ 1.6.4（T-3）：与 VideoRenderer 同口径 —— GPUBuffer 必须显式 destroy
-    try { this.uniformBuffer?.destroy(); } catch (e) { debugWarn('renderers/destroy', e); }
-    this.uniformBuffer = null;
+    // 1.6.4（T-3）：与 VideoRenderer 同口径 —— GPUBuffer 必须显式 destroy
+    releaseUniformBuffer(this, 'renderers/destroy');
     if (this._positionAcquired) {
       releaseRelativeContainer(this.container);
       this._positionAcquired = false;

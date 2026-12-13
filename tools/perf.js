@@ -24,6 +24,7 @@
  */
 'use strict';
 
+const { loadShaderConstants } = require('./lib/shader-constants');
 const fs = require('fs');
 const path = require('path');
 const { ROOT, runInChrome } = require('./lib/gpu-harness');
@@ -68,12 +69,14 @@ function buildPageHtml() {
     'src/shared/settings-schema.js',
     'src/content/utils.js',
   ].map((f) => `<script>\n${read(f)}\n</script>`).join('\n');
-  // UNIFORM_FIELDS / U 在 shaders.js 里，只取那一段（整份是模板字符串，有运行时依赖）
-  const shaderSrc = read('src/content/shaders.js');
-  const s = shaderSrc.indexOf('const UNIFORM_FIELDS = [');
-  const e = shaderSrc.indexOf('\n', shaderSrc.indexOf('const U = Object.fromEntries'));
+  // M-4：字段表与下标从 tools/lib/shader-constants.js 取（VM 执行真值），
+  // 不再切片源码 —— 旧写法依赖「这两个 const 恰好相邻、且那一行以换行结尾」。
+  // 这里直接把 U 当数据注入，比在页面里再算一遍更不容易漂。
+  const C = loadShaderConstants();
+  const uniforms = 'const UNIFORM_FIELDS = ' + JSON.stringify(C.UNIFORM_FIELDS) + ';\n'
+    + 'const U = ' + JSON.stringify(C.U) + ';\n';
   return `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>
-<script>${shaderSrc.slice(s, e)}</script>
+<script>${uniforms}</script>
 ${files}
 </body></html>`;
 }

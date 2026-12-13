@@ -8,6 +8,39 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [1.6.5] — 2026-12-13
+
+工程护栏第二批（M-3 / M-4 / T-1 / T-6）。渲染主路径未动 —— 48 张基线 0 差异。
+
+### 工程结构
+
+- **着色器常量改为单一读取入口**（M-4 / T-6）：新增 `tools/lib/shader-constants.js`，
+  把 `shaders.js` 整个放进 VM 执行取运行时真值。修前有 4 份各自实现的
+  `src.indexOf('const UNIFORM_FIELDS = [')` 切片（`gpu-harness` / `check-shader-parity` /
+  `check-dual-output` / `check-wgsl`，外加 `perf.js` 切常量段）—— 改个换行、挪个位置就失配，
+  而失配出来的片段往往还「像模像样」，比直接报错更难查。现在 `perf.js` 连常量都当数据注入，
+  不再在页面里重算。
+- **uniform 缓冲生命周期收口**（M-3）：`createUniformBuffer` / `releaseUniformBuffer`
+  进 core.js，视频与图片两个渲染器共用。抽这一对的理由很具体：这段代码漂移过一次 ——
+  两个类各写一份创建、各写一份「只置 null」，于是「建了不销毁」在两边同时存在了整个 1.6.x。
+  **刻意没有抽 BaseRenderer**：bindGroup / pipeline / 画布配置两边的参数确实不同
+  （external 与 texture_2d 的布局、图片的尺寸来源），硬套基类只会把差异藏进 if 分支。
+- **测试按域拆分**（T-1）：`settings.test.js` 的公共前导抽到
+  `tools/test/lib/settings-harness.js`，降档 / 差分保存那 15 条搬到
+  `degrade-and-save.test.js`。拆的时候刻意保持文件顶部与拆分前同名绑定，
+  275 条用例正文一行未改 —— 这个项目的测试大量按源码文本定位，动正文等于自找连锁失败。
+
+### 测试
+
+- 新增 `shader-constants.test.js`：VM 真值 vs 源码文本独立解析逐项对齐、`U` 下标必须是
+  位置映射、五个着色器源码非空且含入口点注解；守卫「没有工具再自己切片」并反向确认
+  至少 4 个工具在用统一入口。
+- `resource-lifecycle.test.js` 升级：创建方式表化（直接 create 与走共用创建器分别要求
+  对应的释放方式），并新增一条专治「抽了 helper 之后守卫失灵」的用例 ——
+  `this.x = createUniformBuffer(...)` 若仍只置 null，必须被抓住。
+
+---
+
 ## [1.6.4] — 2026-12-13
 
 工程护栏第一批（M-2 / T-3 / T-4 / R-3 / P-1）。画质基线 48 张 0 差异。

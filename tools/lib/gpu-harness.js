@@ -15,9 +15,9 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const vm = require('vm');
 const net = require('net');
 const { spawn } = require('child_process');
+const { loadShaderConstants } = require('./shader-constants');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -46,23 +46,16 @@ function findChrome() {
  * LUT 参数固定为 targetWhite 1.4 / targetMid 0.5 / saturation 1.1，
  * 与 probe-knobs 历史上的口径一致，保证两个工具的输出可以互相印证。
  */
+// M-4：不再切片源码，改由 tools/lib/shader-constants.js 统一在 VM 里执行取真值。
+// 旧的 `indexOf('const UNIFORM_FIELDS = [')` 切片只要改个换行或挪个位置就失配，
+// 而失配出来的片段往往还「像模像样」，比直接报错更难查。
 function extractShader() {
-  const src = fs.readFileSync(path.join(ROOT, 'src', 'content', 'shaders.js'), 'utf8');
-  const start = src.indexOf('const UNIFORM_FIELDS = [');
-  const imgIdx = src.indexOf('const imageShaderCode = `');
-  const end = src.indexOf('\n`;', imgIdx) + 4;
-  if (start < 0 || end < 4) throw new Error('未找到着色器定义');
-  const ctx = { console };
-  ctx.globalThis = ctx;
-  vm.createContext(ctx);
-  vm.runInContext(fs.readFileSync(path.join(ROOT, 'src', 'shared', 'tone-math.js'), 'utf8'), ctx);
-  vm.runInContext(
-    src.slice(start, end) +
-    '\nthis.out = { shader: videoShaderCodeCopy, fields: UNIFORM_FIELDS, ' +
-    'lut: HdrToneMath.buildDualLut({ targetWhite: 1.4, targetMid: 0.5, saturation: 1.1 }, 256) };',
-    ctx
-  );
-  return ctx.out;
+  const c = loadShaderConstants();
+  return {
+    shader: c.videoShaderCodeCopy,
+    fields: c.UNIFORM_FIELDS,
+    lut: c.HdrToneMath.buildDualLut({ targetWhite: 1.4, targetMid: 0.5, saturation: 1.1 }, 256),
+  };
 }
 
 // M-端口：每次取空闲端口。固定端口被上次异常退出残留的 Chrome 占住时，
