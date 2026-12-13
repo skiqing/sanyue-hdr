@@ -2105,6 +2105,13 @@ function makeQueueSaveContext() {
       advancedSave: btn,
     },
     MESSAGE_TYPES: { SET_SETTINGS: 'SET_SETTINGS' },
+    // 1.6.2：popup 保存路径现在用 HDRSettings.deepClone 留发送快照。
+    // deepClone 必须用本 realm 的 JSON —— S 来自 vm 沙箱，克隆出来是跨 realm 对象，
+    // deepStrictEqual 会因原型不同失败。
+    HDRSettings: {
+      deepClone: (o) => JSON.parse(JSON.stringify(o)),
+      normalizeSettings: S.normalizeSettings,
+    },
     settings: { v: 1 },
     advancedDirty: true,
     settingsLoadFailed: false,
@@ -2204,6 +2211,8 @@ test('P2-8 SW 行为：写盘按到达顺序执行', async () => {
     // applyUserDiff 读 storage 现值做用户改动 diff；本测试只验证串行化，
     // 桩返回一个无 autoTune 相关改动的最小现值即可
     getSettings: async () => ({ v: 0, autoTune: null }),
+    // 1.6.2：写盘出口统一归一化（F4），本测试只验证串行化，桩成恒等
+    normalizeSettings: (x) => x,
     // applyUserDiff 依赖 schema 侧纯函数；本测试只验证串行化，桩掉即可
     normalizeAutoTune: (x) => x,
     AUTO_TUNE_WRITABLE: [],
@@ -7233,4 +7242,101 @@ test('1.6.1：自动降档有 UI 入口，读写链路完整，双语文案成�
     assert.ok(en[key] && en[key].message, 'en 缺 ' + key);
     assert.notEqual(zh[key].message, en[key].message, key + ' 中英不应同文');
   }
+});
+
+// ============ 1.6.2：写盘归一化（F4）/ 超时回读（F15）/ 图片建失败重试（F13） ============
+function sliceFn(src, anchor) {
+  const at = src.indexOf(anchor);
+  assert.ok(at >= 0, '锚点丢失：' + anchor);
+  let depth = 0, end = -1;
+  for (let i = src.indexOf('{', at); i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}' && --depth === 0) { end = i + 1; break; }
+  }
+  assert.ok(end > 0, anchor + ' 括号不配对');
+  return src.slice(at, end);
+}
+
+test('1.6.2 行为：写盘出口归一化（F4）—— 越界值落盘前夹紧，布尔开关保留', async () => {
+  const fnSrc = sliceFn(sw, 'async function persistSettings(');
+  let saved = null;
+  const sandbox = {
+    console,
+    normalizeSettings: S.normalizeSettings,
+    saveSettings: async (s) => { saved = s; },
+    updateBadgeForActiveTab: () => {},
+    notifyContentScripts: async () => {},
+    setTimeout,
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(fnSrc + '\nthis.__persist = persistSettings;', sandbox);
+
+  const dirty = S.deepClone(S.DEFAULT_SETTINGS);
+  dirty.denoise = { enabled: true, strength: 5 };      // 越界
+  dirty.renderScale = 9;                                // 越界
+  dirty.performance = { autoDegrade: false };           // 合法布尔
+  await sandbox.__persist(dirty);
+
+  assert.ok(saved, 'persistSettings 必须调用 saveSettings');
+  assert.equal(saved.denoise.strength, 1, '越界强度必须夹到 1 再落盘');
+  assert.equal(saved.renderScale, 1, '越界缩放必须夹到 1 再落盘');
+  assert.equal(saved.performance.autoDegrade, false, '合法布尔不能被归一化丢掉');
+  assert.equal(saved._version, S.CURRENT_SETTINGS_VERSION);
+});
+
+test('1.6.2 行为：超时回读（F15）—— 只有 autoTune 不同判已落盘，真字段不同判未落盘', async () => {
+  const popupSrc = popup;
+  const fnSrc = sliceFn(popupSrc, '  async function settingsLandedOnDisk(');
+  const base = S.normalizeSettings(S.deepClone(S.DEFAULT_SETTINGS));
+  const sent = S.deepClone(base);
+  sent.renderScale = 0.8;
+
+  const runWith = async (disk) => {
+    const sandbox = {
+      console,
+      Promise,
+      setTimeout,
+      MESSAGE_TYPES: { GET_SETTINGS: 'GET_SETTINGS' },
+      chrome: { runtime: { sendMessage: async () => ({ settings: disk }) } },
+      HDRSettings: S,
+    };
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(fnSrc + '\nthis.__fn = settingsLandedOnDisk;', sandbox);
+    return sandbox.__fn(sent);
+  };
+
+  // 磁盘：exposure 已写入，autoTune 账本被 SW 追加 → 应判已落盘
+  const diskOk = S.deepClone(sent);
+  diskOk.autoTune = S.normalizeAutoTune({ applied: { renderScale: 0.8 }, previous: { renderScale: 1 } });
+  assert.equal(await runWith(diskOk), true, '仅 autoTune 差异不算失败');
+
+  // 磁盘：exposure 没写进去 → 应判未落盘
+  const diskMiss = S.deepClone(base);
+  assert.equal(await runWith(diskMiss), false, '真字段不一致必须判未落盘');
+
+  // 回读失败 → false（不能把异常当成功）
+  const sandboxErr = {
+    console, Promise, setTimeout,
+    MESSAGE_TYPES: { GET_SETTINGS: 'GET_SETTINGS' },
+    chrome: { runtime: { sendMessage: async () => { throw new Error('no receiver'); } } },
+    HDRSettings: S,
+  };
+  sandboxErr.globalThis = sandboxErr;
+  vm.createContext(sandboxErr);
+  vm.runInContext(fnSrc + '\nthis.__fn = settingsLandedOnDisk;', sandboxErr);
+  assert.equal(await sandboxErr.__fn(sent), false, '回读异常必须判未落盘');
+});
+
+test('1.6.2：图片建渲染器失败最多重试 2 次（F13）', () => {
+  const m = read('src/content/managers.js');
+  assert.match(m, /img\.__hdrImgRetry = \(img\.__hdrImgRetry \|\| 0\) \+ 1/,
+    '缺重试计数');
+  assert.match(m, /if \(img\.__hdrImgRetry <= 2\) this\.observed\.delete\(img\)/,
+    '次数内要放回扫描队列（否则 observed 挡住，这张图到刷新前不再被接管）');
+  // 必须先 destroy 再放回，否则残留渲染器占用预算
+  const retryAt = m.indexOf('img.__hdrImgRetry');
+  const window = m.slice(Math.max(0, retryAt - 400), retryAt);
+  assert.ok(window.includes('renderer.destroy()'), '必须先销毁再决定重试');
 });

@@ -125,7 +125,11 @@ async function applyUserDiff(incoming) {
 }
 
 // 写盘 + badge + 广播的共用尾部（用户保存与自动调参写盘都走这里）
-async function persistSettings(settings) {
+// ★ 1.6.2（F4）：唯一写盘出口统一归一化 —— 落盘、badge 与广播必须是同一份
+//   干净配置。旧实现把 SET_SETTINGS 收到的对象原样写进 storage：越界值 / 缺失
+//   字段会落盘，而广播先于读取路径的 normalize 发出，content script 先拿到脏值。
+async function persistSettings(raw) {
+  const settings = normalizeSettings(raw);
   await saveSettings(settings);
   _lastBadgeSettingsAt = Date.now();
   updateBadgeForActiveTab(settings);
@@ -134,8 +138,11 @@ async function persistSettings(settings) {
 
 function enqueueSettingsUpdate(settings) {
   const job = _settingsChain.then(async () => {
-    await applyUserDiff(settings);
-    await persistSettings(settings);
+    // 先归一化再 diff：applyUserDiff 的所有权判定必须基于与落盘一致的最终值，
+    // 否则用户传入的越界值会先被记成 userTouched，随后又被夹紧（永久免疫）。
+    const safe = normalizeSettings(settings);
+    await applyUserDiff(safe);
+    await persistSettings(safe);
   });
   // 一次失败不能让后续消息永远排不上队
   _settingsChain = job.catch(() => {});

@@ -1733,6 +1733,28 @@
     return task;
   }
 
+  // ★ 1.6.2（F15）：SET 超时不等于失败 —— MV3 的 SW 可能正在唤醒或写队列积压，
+  //   稍后仍会写盘成功。回读一次存储做最终判定，避免「UI 报错但配置其实已保存」，
+  //   也避免用户重试导致重复写盘。autoTune 账本由 SW 侧维护（可能在我们发送后
+  //   追加），不参与比对。
+  async function settingsLandedOnDisk(sent) {
+    try {
+      const response = await Promise.race([
+        chrome.runtime.sendMessage({ type: MESSAGE_TYPES.GET_SETTINGS }),
+        new Promise((resolve) => setTimeout(() => resolve(null), 1500)),
+      ]);
+      if (!response || !response.settings) return false;
+      const strip = (s) => {
+        const n = HDRSettings.normalizeSettings(s);
+        delete n.autoTune;
+        return JSON.stringify(n);
+      };
+      return strip(response.settings) === strip(sent);
+    } catch (e) {
+      return false;
+    }
+  }
+
   async function saveNow() {
     // 读取失败时禁止写盘，否则会用默认值覆盖 storage 中用户的真实配置。
     if (settingsLoadFailed) {
@@ -1743,11 +1765,13 @@
     //   settings.enabled 后调 save()，并不经过 markDirty()。跳过会让开关
     //   看起来能点、实际永远不写盘。dirty 只用于「关闭兜底」的 flushSave。
     const versionAtSend = _dirtyVersion;
+    // 1.6.2（F15）：留一份发送时的快照 —— 超时后用它与存储现值比对判定是否落盘
+    const sent = HDRSettings.deepClone(settings);
     try {
       const response = await Promise.race([
         chrome.runtime.sendMessage({
           type: MESSAGE_TYPES.SET_SETTINGS,
-          data: { settings },
+          data: { settings: sent },
         }),
         new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), 2000)),
       ]);
@@ -1761,6 +1785,19 @@
           setSaveState('dirty');
         }
         return true;
+      }
+      if (response && response.timeout) {
+        // 1.6.2（F15）：超时先回读确认 —— 真写进去了就按已保存处理，不误报失败
+        const landed = await settingsLandedOnDisk(sent);
+        if (landed) {
+          if (_dirtyVersion === versionAtSend) {
+            advancedDirty = false;
+            setSaveState('saved');
+          } else {
+            setSaveState('dirty');
+          }
+          return true;
+        }
       }
       const reason = response && response.error
         ? response.error

@@ -584,6 +584,11 @@ class ImageManager {
         if (renderer.failed) {
           renderer.destroy();
           this.pending.delete(img);
+          // ★ 1.6.2（F13）：管线可能刚刚补建成功，允许有限次重试。
+          //   旧实现直接 continue —— observed 会挡住后续 scan，这张图到刷新前
+          //   都不会再被接管。最多重试 2 次，避免坏图无限重建。
+          img.__hdrImgRetry = (img.__hdrImgRetry || 0) + 1;
+          if (img.__hdrImgRetry <= 2) this.observed.delete(img);
           continue;
         }
         renderer.tier = tier;
