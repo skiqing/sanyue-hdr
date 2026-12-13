@@ -189,6 +189,9 @@
   };
 
   let settings = HDRSettings.deepClone(DEFAULT_SETTINGS);
+  // 1.6.3（C）：与磁盘对齐的 diff 基准。加载成功 / 保存成功后更新；
+  // 保存时只把「相对它改过的叶子」发出去，避免整包覆盖自动调参刚写的字段。
+  let baseSnapshot = null;
   let advancedDirty = false;  // 高级设置是否有未保存改动
   // 1.2.38：诊断快照。lastDiag 来自内容脚本，lastSave 来自 popup 本地保存状态机。
   let lastDiag = null;
@@ -316,6 +319,7 @@
       ]);
       if (!response || !response.settings) throw new Error('空设置响应');
       settings = normalize(response.settings);
+      baseSnapshot = HDRSettings.deepClone(settings);
       settingsLoadFailed = false;
       if (el.autoTuneToggle) el.autoTuneToggle.checked = !!settings.autoTune.enabled;
     } catch (e) {
@@ -1733,23 +1737,63 @@
     return task;
   }
 
-  // ★ 1.6.2（F15）：SET 超时不等于失败 —— MV3 的 SW 可能正在唤醒或写队列积压，
-  //   稍后仍会写盘成功。回读一次存储做最终判定，避免「UI 报错但配置其实已保存」，
-  //   也避免用户重试导致重复写盘。autoTune 账本由 SW 侧维护（可能在我们发送后
-  //   追加），不参与比对。
-  async function settingsLandedOnDisk(sent) {
+  // ★ 1.6.3（A+C）：超时不等于失败 —— SW 可能正在唤醒或写队列积压，稍后仍会写盘。
+  //   判定只认「我这次提交的叶子」：
+  //   1) 有补丁时逐个叶子核对磁盘值 —— 自动调参改写别的字段不影响结论；
+  //   2) 无补丁（降级整包）时退回整包比对，但豁免「自动调参可能改、用户没碰过」
+  //      的字段（A），避免同样的误报。
+  //   autoTune 账本永远不参与比对（由 SW 维护）。
+  const AUTO_OWNED = ((HDRSettings.AUTO_TUNE_WRITABLE || []).slice())
+    .concat(['denoise.enabled']);
+  function getPath(obj, path) {
+    let cur = obj;
+    for (const seg of String(path).split('.')) {
+      if (!cur || typeof cur !== 'object') return undefined;
+      cur = cur[seg];
+    }
+    return cur;
+  }
+  function flattenPatch(patch, prefix, out) {
+    for (const [k, v] of Object.entries(patch || {})) {
+      const path = prefix ? prefix + '.' + k : k;
+      if (v && typeof v === 'object' && !Array.isArray(v)) flattenPatch(v, path, out);
+      else out.push([path, v]);
+    }
+    return out;
+  }
+  function omitAutoOwned(s, ledger) {
+    const o = HDRSettings.deepClone(s);
+    const touched = (ledger && ledger.userTouched) || {};
+    for (const p of AUTO_OWNED) {
+      if (touched[p]) continue;                     // 用户改过的字段不豁免，必须严格比
+      const seg = p.split('.');
+      let cur = o;
+      for (let i = 0; i < seg.length - 1 && cur; i++) cur = cur[seg[i]];
+      if (cur && typeof cur === 'object') delete cur[seg[seg.length - 1]];
+    }
+    delete o.autoTune;
+    return JSON.stringify(HDRSettings.normalizeSettings(o));
+  }
+
+  async function settingsLandedOnDisk(patch, sent) {
     try {
       const response = await Promise.race([
         chrome.runtime.sendMessage({ type: MESSAGE_TYPES.GET_SETTINGS }),
         new Promise((resolve) => setTimeout(() => resolve(null), 1500)),
       ]);
       if (!response || !response.settings) return false;
-      const strip = (s) => {
-        const n = HDRSettings.normalizeSettings(s);
-        delete n.autoTune;
-        return JSON.stringify(n);
-      };
-      return strip(response.settings) === strip(sent);
+      const disk = response.settings;
+      const leaves = flattenPatch(patch, '', []);
+      if (leaves.length) {
+        // 补丁叶子逐个严格核对（规范化后再比，避免越界值造成的假阴性）
+        const normalized = HDRSettings.normalizeSettings(disk);
+        return leaves.every(([path, value]) => {
+          const want = value === undefined ? null : value;
+          const got = getPath(normalized, path);
+          return JSON.stringify(got === undefined ? null : got) === JSON.stringify(want);
+        });
+      }
+      return omitAutoOwned(disk, disk.autoTune) === omitAutoOwned(sent, disk.autoTune);
     } catch (e) {
       return false;
     }
@@ -1765,17 +1809,30 @@
     //   settings.enabled 后调 save()，并不经过 markDirty()。跳过会让开关
     //   看起来能点、实际永远不写盘。dirty 只用于「关闭兜底」的 flushSave。
     const versionAtSend = _dirtyVersion;
-    // 1.6.2（F15）：留一份发送时的快照 —— 超时后用它与存储现值比对判定是否落盘
     const sent = HDRSettings.deepClone(settings);
+    // 1.6.3（C）：只把「相对磁盘基准改过的叶子」发出去
+    const patch = baseSnapshot && typeof HDRSettings.diffSettings === 'function'
+      ? HDRSettings.diffSettings(baseSnapshot, sent)
+      : null;
+    // 没有任何改动：不必写盘（不等于保存失败）
+    if (patch && Object.keys(patch).length === 0) {
+      advancedDirty = false;
+      setSaveState('saved');
+      return true;
+    }
     try {
       const response = await Promise.race([
         chrome.runtime.sendMessage({
           type: MESSAGE_TYPES.SET_SETTINGS,
-          data: { settings: sent },
+          data: { settings: sent, patch },
         }),
         new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), 2000)),
       ]);
       if (response && response.success === true) {
+        // 1.6.3（C）：基准记「本次提交出去的那份」，不是 SW 回传的磁盘值 ——
+        //   磁盘值可能含自动调参刚写的字段（值 ≠ 界面），拿它当基准会在下次
+        //   保存时把这些字段当成「用户改动」重新发出去，等于把自动调参盖掉。
+        baseSnapshot = HDRSettings.deepClone(sent);
         if (_dirtyVersion === versionAtSend) {
           advancedDirty = false;
           setSaveState('saved');
@@ -1787,9 +1844,10 @@
         return true;
       }
       if (response && response.timeout) {
-        // 1.6.2（F15）：超时先回读确认 —— 真写进去了就按已保存处理，不误报失败
-        const landed = await settingsLandedOnDisk(sent);
+        // 1.6.3：超时先回读确认 —— 真写进去了就按已保存处理，不误报失败
+        const landed = await settingsLandedOnDisk(patch, sent);
         if (landed) {
+          baseSnapshot = HDRSettings.deepClone(sent);
           if (_dirtyVersion === versionAtSend) {
             advancedDirty = false;
             setSaveState('saved');

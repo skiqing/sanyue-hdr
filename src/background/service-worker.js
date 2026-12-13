@@ -10,6 +10,7 @@ const {
   deepMerge,
   migrateSettings,
   normalizeSettings,
+  applySettingsPatch,
   computeAutoTune,
   normalizeAutoTune,
   AUTO_TUNE_WRITABLE,
@@ -134,15 +135,26 @@ async function persistSettings(raw) {
   _lastBadgeSettingsAt = Date.now();
   updateBadgeForActiveTab(settings);
   await notifyContentScripts(settings);
+  // 1.6.3（C）：把真正落盘的那份回给 popup —— 它要拿这个当下一轮的 diff 基准，
+  // 而不是拿本地拼出来的期望值（否则基准会与磁盘漂移）。
+  return settings;
 }
 
-function enqueueSettingsUpdate(settings) {
+function enqueueSettingsUpdate(settings, patch) {
   const job = _settingsChain.then(async () => {
+    // 1.6.3（A+C）：带补丁时按「磁盘现值 + 用户改动叶子」合并。整包写入会把
+    // 自动调参刚写、用户从未触碰的字段盖回旧快照值；合并后 applyUserDiff 看到
+    // 的差异也只剩用户真正改过的字段，不会再被误记成 userTouched。
+    let incoming = settings;
+    if (patch && typeof patch === 'object' && Object.keys(patch).length) {
+      incoming = applySettingsPatch(await getSettings(), patch);
+      if (settings && settings._version) incoming._version = settings._version;
+    }
     // 先归一化再 diff：applyUserDiff 的所有权判定必须基于与落盘一致的最终值，
     // 否则用户传入的越界值会先被记成 userTouched，随后又被夹紧（永久免疫）。
-    const safe = normalizeSettings(settings);
+    const safe = normalizeSettings(incoming);
     await applyUserDiff(safe);
-    await persistSettings(safe);
+    return persistSettings(safe);
   });
   // 一次失败不能让后续消息永远排不上队
   _settingsChain = job.catch(() => {});
@@ -167,12 +179,13 @@ async function handleMessage(message, sender) {
       // P2-8 / 1.3.32：读（含必要的迁移写回）整体入队，与并发写互斥
       return { settings: await getSettingsQueued() };
     case MESSAGE_TYPES.SET_SETTINGS: {
-      const { settings } = data || {};
-      if (!settings) return { error: 'Settings are required' };
+      const { settings, patch } = data || {};
+      if (!settings && !patch) return { error: 'Settings are required' };
       // 确保保存时带上版本号
-      settings._version = CURRENT_SETTINGS_VERSION;
-      await enqueueSettingsUpdate(settings);
-      return { success: true };
+      if (settings && typeof settings === 'object') settings._version = CURRENT_SETTINGS_VERSION;
+      // 1.6.3（C）：回传真正落盘的那份，popup 用它重置 diff 基准
+      const saved = await enqueueSettingsUpdate(settings, patch);
+      return { success: true, settings: saved };
     }
     case MESSAGE_TYPES.AUTO_TUNE_EVIDENCE: {
       // 自动调参第二步（§5）：读现值 → computeAutoTune（所有权判定）→ 写盘 → 广播。

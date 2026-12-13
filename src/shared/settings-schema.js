@@ -1103,10 +1103,15 @@
     return JSON.parse(JSON.stringify(obj));
   }
 
+  // 1.6.3（A+C）：原型污染的三键。JSON.parse('{"__proto__":{...}}') 会产生自有
+  // key，直接赋值会改掉目标对象的原型。配置里这三个键没有语义，合并时直接跳过。
+  const UNSAFE_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
   function deepMerge(target, source) {
     if (!source || typeof source !== 'object') return target;
     const result = Array.isArray(target) ? [...target] : { ...target };
     for (const key of Object.keys(source)) {
+      if (UNSAFE_MERGE_KEYS.has(key)) continue;
       const sv = source[key];
       const tv = result[key];
       if (sv && typeof sv === 'object' && !Array.isArray(sv) &&
@@ -1484,6 +1489,45 @@
     return merged;
   }
 
+  // ==================== 1.6.3：差分写入（C） ====================
+  // 整包 SET 会把「自动调参刚写入、用户从未触碰」的字段一起盖回旧值，还会被
+  // applyUserDiff 误判成用户改动（永久免疫）。diffSettings 只记录用户真正改过的
+  // 叶子，SW 把它合到磁盘现值上再落盘；autoTune 账本与 _version 由 SW 维护，
+  // 永远不进补丁。
+  function diffSettings(base, next) {
+    const patch = {};
+    const walk = (b, n, target) => {
+      const bo = (b && typeof b === 'object' && !Array.isArray(b)) ? b : {};
+      const no = (n && typeof n === 'object' && !Array.isArray(n)) ? n : {};
+      const keys = new Set(Object.keys(bo).concat(Object.keys(no)));
+      for (const k of keys) {
+        if (k === 'autoTune' || k === '_version') continue;
+        if (UNSAFE_MERGE_KEYS.has(k)) continue;
+        const bv = bo[k];
+        const nv = no[k];
+        const bothObj = bv && nv && typeof bv === 'object' && typeof nv === 'object' &&
+          !Array.isArray(bv) && !Array.isArray(nv);
+        if (bothObj) {
+          const sub = {};
+          walk(bv, nv, sub);
+          if (Object.keys(sub).length) target[k] = sub;
+          continue;
+        }
+        if (JSON.stringify(bv === undefined ? null : bv) !==
+            JSON.stringify(nv === undefined ? null : nv)) {
+          target[k] = nv === undefined ? null : nv;
+        }
+      }
+    };
+    walk(base, next, patch);
+    return patch;
+  }
+
+  function applySettingsPatch(current, patch) {
+    if (!patch || typeof patch !== 'object') return deepClone(current);
+    return deepMerge(deepClone(current), patch);
+  }
+
   global.HDRSettings = {
     CURRENT_SETTINGS_VERSION,
     DEFAULT_SETTINGS,
@@ -1512,6 +1556,9 @@
     deepMerge,
     migrateSettings,
     normalizeSettings,
+    // 1.6.3（C）：差分写入 —— 只提交用户改过的叶子，合并到磁盘现值
+    diffSettings,
+    applySettingsPatch,
     // 自动调参：片源分型（采集在 content 侧 utils.js，分型规则单一来源在此）
     BITRATE_LOW_LINE,
     resolutionTier,

@@ -286,6 +286,8 @@ function makeSaveContext(response, shouldReject = false) {
     clampByRange: (key, v, fallback) => v,
     sdrSliderRelevant: () => false,
     settings: { enabled: true },
+    // 1.6.3（C）：无磁盘基准时退回整包发送（老路径），测试默认走这条
+    baseSnapshot: null,
     advancedDirty: true,
     settingsLoadFailed: false,
     render() {},
@@ -2113,6 +2115,7 @@ function makeQueueSaveContext() {
       normalizeSettings: S.normalizeSettings,
     },
     settings: { v: 1 },
+    baseSnapshot: null,
     advancedDirty: true,
     settingsLoadFailed: false,
   };
@@ -2155,8 +2158,9 @@ test('P2-8 行为：写盘期间的新改动不会被误判为已保存', async 
 
 test('P2-8 源码：SW 侧写盘与广播整体排队，读取等队列排空', () => {
   assert.ok(sw.includes('let _settingsChain = Promise.resolve()'));
-  assert.ok(sw.includes('function enqueueSettingsUpdate(settings)'));
-  assert.ok(/await enqueueSettingsUpdate\(settings\);/.test(sw));
+  assert.ok(sw.includes('function enqueueSettingsUpdate(settings, patch)'));
+  assert.ok(/const saved = await enqueueSettingsUpdate\(settings, patch\);/.test(sw));
+  assert.ok(/return \{ success: true, settings: saved \};/.test(sw));
   // 1.3.32：读（含迁移写回）也必须入队，不能只在读之前 await 一次队列
   assert.ok(/function getSettingsQueued\(\)/.test(sw));
   assert.ok(/return \{ settings: await getSettingsQueued\(\) \}/.test(sw));
@@ -7302,18 +7306,23 @@ test('1.6.2 行为：写盘出口归一化（F4）—— 越界值落盘前夹�
   assert.equal(saved.autoTune.noise.loStreak, 0);
 });
 
-test('1.6.2 行为：超时回读（F15）—— 只有 autoTune 不同判已落盘，真字段不同判未落盘', async () => {
-  const popupSrc = popup;
-  const fnSrc = sliceFn(popupSrc, '  async function settingsLandedOnDisk(');
+test('1.6.3 行为：超时回读只认补丁叶子（A+C）—— 自动调参改别的字段不误报', async () => {
+  // settingsLandedOnDisk 依赖同作用域的四个辅助（getPath / flattenPatch /
+  // omitAutoOwned / AUTO_OWNED），沙箱里必须一并注入，否则会落进 catch 判 false
+  const constAt = popup.indexOf('  const AUTO_OWNED');
+  const constEnd = popup.indexOf(';', popup.indexOf('.concat(', constAt)) + 1;
+  const prelude = [
+    popup.slice(constAt, constEnd),
+    sliceFn(popup, '  function getPath('),
+    sliceFn(popup, '  function flattenPatch('),
+    sliceFn(popup, '  function omitAutoOwned('),
+  ].join('\n');
+  const fnSrc = prelude + '\n' + sliceFn(popup, '  async function settingsLandedOnDisk(');
   const base = S.normalizeSettings(S.deepClone(S.DEFAULT_SETTINGS));
-  const sent = S.deepClone(base);
-  sent.renderScale = 0.8;
 
-  const runWith = async (disk) => {
+  const runWith = async (disk, patch, sent) => {
     const sandbox = {
-      console,
-      Promise,
-      setTimeout,
+      console, Promise, setTimeout,
       MESSAGE_TYPES: { GET_SETTINGS: 'GET_SETTINGS' },
       chrome: { runtime: { sendMessage: async () => ({ settings: disk }) } },
       HDRSettings: S,
@@ -7321,19 +7330,52 @@ test('1.6.2 行为：超时回读（F15）—— 只有 autoTune 不同判已落
     sandbox.globalThis = sandbox;
     vm.createContext(sandbox);
     vm.runInContext(fnSrc + '\nthis.__fn = settingsLandedOnDisk;', sandbox);
-    return sandbox.__fn(sent);
+    return sandbox.__fn(patch, sent);
   };
 
-  // 磁盘：exposure 已写入，autoTune 账本被 SW 追加 → 应判已落盘
+  const sent = S.deepClone(base);
+  sent.renderScale = 0.8;
+
+  // 1) 核心场景：补丁叶子已落盘，同时自动调参把 denoise.strength 改成了别的值 → 判成功
   const diskOk = S.deepClone(sent);
-  diskOk.autoTune = S.normalizeAutoTune({ applied: { renderScale: 0.8 }, previous: { renderScale: 1 } });
-  assert.equal(await runWith(diskOk), true, '仅 autoTune 差异不算失败');
+  diskOk.denoise.strength = 0.55;
+  assert.equal(await runWith(diskOk, { renderScale: 0.8 }, sent), true,
+    '自动调参改非补丁字段不得导致误报');
 
-  // 磁盘：exposure 没写进去 → 应判未落盘
+  // 2) 补丁叶子没写进去 → 判失败
   const diskMiss = S.deepClone(base);
-  assert.equal(await runWith(diskMiss), false, '真字段不一致必须判未落盘');
+  assert.equal(await runWith(diskMiss, { renderScale: 0.8 }, sent), false, '补丁叶子缺失必须判未落盘');
 
-  // 回读失败 → false（不能把异常当成功）
+  // 3) 用户自己改的自动字段（在补丁里）也不能豁免：磁盘仍是旧值 → 判失败
+  const sentD = S.deepClone(base);
+  sentD.denoise.strength = 0.4;
+  const diskD = S.deepClone(base);
+  diskD.denoise.strength = 0.6;
+  assert.equal(await runWith(diskD, { denoise: { strength: 0.4 } }, sentD), false,
+    '用户显式改过的字段必须严格比');
+
+  // 4) 降级整包（无补丁）：只差自动调参可能写的字段 → 判成功（A 的豁免）
+  const diskAuto = S.deepClone(sent);
+  diskAuto.denoise.strength = 0.55;
+  diskAuto.autoTune = S.normalizeAutoTune({ version: S.AUTO_TUNE_VERSION, enabled: true });
+  assert.equal(await runWith(diskAuto, null, sent), true, '账本未记 userTouched 的自动字段应豁免');
+
+  // 5) 降级整包 + 用户碰过的自动字段不一致 → 判失败
+  const ledgerTouched = S.normalizeAutoTune({
+    version: S.AUTO_TUNE_VERSION, enabled: true,
+    userTouched: { 'denoise.strength': true },
+  });
+  const diskTouched = S.deepClone(sent);
+  diskTouched.denoise.strength = 0.55;
+  diskTouched.autoTune = ledgerTouched;
+  assert.equal(await runWith(diskTouched, null, sent), false, 'userTouched 字段不得豁免');
+
+  // 6) 降级整包 + 普通字段不一致 → 判失败
+  const diskPlain = S.deepClone(sent);
+  diskPlain.renderScale = 1.0;
+  assert.equal(await runWith(diskPlain, null, sent), false, '普通字段不一致必须判未落盘');
+
+  // 7) 回读异常 → false
   const sandboxErr = {
     console, Promise, setTimeout,
     MESSAGE_TYPES: { GET_SETTINGS: 'GET_SETTINGS' },
@@ -7343,7 +7385,7 @@ test('1.6.2 行为：超时回读（F15）—— 只有 autoTune 不同判已落
   sandboxErr.globalThis = sandboxErr;
   vm.createContext(sandboxErr);
   vm.runInContext(fnSrc + '\nthis.__fn = settingsLandedOnDisk;', sandboxErr);
-  assert.equal(await sandboxErr.__fn(sent), false, '回读异常必须判未落盘');
+  assert.equal(await sandboxErr.__fn({ renderScale: 0.8 }, sent), false, '回读异常必须判未落盘');
 });
 
 test('1.6.2：图片建渲染器失败最多重试 2 次（F13）', () => {
@@ -7356,4 +7398,140 @@ test('1.6.2：图片建渲染器失败最多重试 2 次（F13）', () => {
   const retryAt = m.indexOf('img.__hdrImgRetry');
   const window = m.slice(Math.max(0, retryAt - 400), retryAt);
   assert.ok(window.includes('renderer.destroy()'), '必须先销毁再决定重试');
+});
+
+// ============ 1.6.3 A+C：差分写入 + 只认补丁叶子 ============
+test('1.6.3 行为：diffSettings 只产出用户改过的叶子，排除账本与版本', () => {
+  const base = S.normalizeSettings(S.deepClone(S.DEFAULT_SETTINGS));
+  const next = S.deepClone(base);
+  next.bt2446a.exposure = 1.2;          // 嵌套叶子
+  next.renderScale = 0.8;
+  next.autoTune = { hacked: true };      // 账本不进补丁
+  next._version = 999;                   // 版本由 SW 维护
+  const patch = S.diffSettings(base, next);
+  assert.deepEqual(Object.keys(patch).sort(), ['bt2446a', 'renderScale']);
+  assert.equal(patch.renderScale, 0.8);
+  assert.equal(patch.bt2446a.exposure, 1.2);
+  assert.equal(patch.bt2446a.targetWhite, undefined, '未改的同级字段不能进补丁');
+  assert.equal(patch.autoTune, undefined);
+  assert.equal(patch._version, undefined);
+  // 无改动 → 空补丁（跨 realm 对象不能 deepEqual，判键数为 0）
+  assert.equal(Object.keys(S.diffSettings(base, S.deepClone(base))).length, 0);
+});
+
+test('1.6.3 行为：applySettingsPatch 合并到磁盘现值，未覆盖字段保持磁盘值', () => {
+  const disk = S.normalizeSettings(S.deepClone(S.DEFAULT_SETTINGS));
+  disk.denoise.strength = 0.55;          // 自动调参刚写的值
+  const merged = S.applySettingsPatch(disk, { renderScale: 0.8, bt2446a: { exposure: 1.2 } });
+  assert.equal(merged.renderScale, 0.8, '补丁字段要生效');
+  assert.equal(merged.bt2446a.exposure, 1.2);
+  assert.equal(merged.bt2446a.targetWhite, disk.bt2446a.targetWhite, '同级未改字段保留磁盘值');
+  assert.equal(merged.denoise.strength, 0.55, '补丁未触及的自动字段不得被盖回');
+  // 原型污染键必须被丢弃
+  const evil = S.applySettingsPatch(disk, JSON.parse('{"__proto__":{"polluted":1}}'));
+  assert.equal({}.polluted, undefined);
+  assert.equal(evil.polluted, undefined);
+});
+
+test('1.6.3 行为：popup 有基准时只发补丁；空补丁不写盘；成功后基准取 SW 回传值', async () => {
+  const start = fnAt(popup, 'setSaveState');
+  const end = popup.indexOf('  async function fetchStatus() {');
+  const block = popup.slice(start, end);
+  const hint = { textContent: '' };
+  const sentMsgs = [];
+  const base = S.normalizeSettings(S.deepClone(S.DEFAULT_SETTINGS));
+  base.denoise.strength = 0.4;
+  const persisted = S.deepClone(base);
+  persisted.denoise.strength = 0.55;     // 服务端回传：自动调参写过
+  persisted.renderScale = 0.9;
+
+  const mk = (settingsObj, resp) => {
+    const ctx = {
+      console, Promise, setTimeout, clearTimeout,
+      chrome: { runtime: { sendMessage: async (m) => { sentMsgs.push(m); return resp; } } },
+      el: {
+        advancedSaveBar: { classList: { remove() {}, add() {} } },
+        advancedSaveHint: hint, advancedSave: { disabled: false },
+      },
+      MESSAGE_TYPES: { SET_SETTINGS: 'SET_SETTINGS' },
+      HDRSettings: S,
+      t: (k, f) => f,
+      clampByRange: (k, v, f) => v,
+      sdrSliderRelevant: () => false,
+      settings: settingsObj,
+      baseSnapshot: S.deepClone(base),
+      advancedDirty: true,
+      settingsLoadFailed: false,
+      render() {},
+    };
+    ctx.globalThis = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(block + '\nthis.api = { save, flushSave };', ctx);
+    return ctx;
+  };
+
+  // 用户只改了 renderScale：补丁里不能出现 denoise（否则会把 0.55 盖回 0.4）
+  const userSettings = S.deepClone(base);
+  userSettings.renderScale = 0.9;
+  const ctx = mk(userSettings, { success: true, settings: persisted });
+  assert.equal(await ctx.api.save(), true);
+  const msg = sentMsgs.find((m) => m.type === 'SET_SETTINGS');
+  assert.ok(msg, '必须发出 SET_SETTINGS');
+  assert.equal(msg.data.patch.renderScale, 0.9);
+  assert.equal(msg.data.patch.denoise, undefined, '用户没碰的自动字段不得进补丁');
+  // 基准记「本次提交的那份」（0.4）；若改记磁盘值（0.55），下次保存会把
+  // 界面的 0.4 当成用户改动重新发出去 —— 自动调参的值又被盖掉。
+  assert.equal(ctx.baseSnapshot.denoise.strength, 0.4, '基准必须记提交值，不能记磁盘值');
+
+  // 第二次保存：自动调参已在磁盘写了 0.55，用户只改 renderScale —— 补丁仍不得含 denoise
+  sentMsgs.length = 0;
+  ctx.settings.renderScale = 0.7;
+  assert.equal(await ctx.api.save(), true);
+  const msg2 = sentMsgs.find((m) => m.type === 'SET_SETTINGS');
+  assert.ok(msg2, '第二次保存必须发出');
+  assert.equal(msg2.data.patch.renderScale, 0.7);
+  assert.equal(msg2.data.patch.denoise, undefined, '磁盘的自动字段不能被当成用户改动再发一遍');
+
+  // 没有改动：不写盘，直接显示已保存
+  sentMsgs.length = 0;
+  const ctx2 = mk(S.deepClone(base), { success: true });
+  assert.equal(await ctx2.api.save(), true);
+  assert.equal(sentMsgs.filter((m) => m.type === 'SET_SETTINGS').length, 0, '空补丁不应写盘');
+  assert.equal(hint.textContent, '已保存');
+});
+
+test('1.6.3 行为：SW 收到补丁后合并到磁盘现值，不覆盖自动调参的新值', async () => {
+  const text = read('src/background/service-worker.js');
+  const a = text.indexOf('async function saveSettings(settings) {');
+  const b = text.indexOf('chrome.runtime.onMessage.addListener');
+  const block = text.slice(a, b);
+  const base = S.normalizeSettings(S.deepClone(S.DEFAULT_SETTINGS));
+  const disk = S.deepClone(base);
+  disk.denoise.strength = 0.55;
+  let saved = null;
+  const ctx = {
+    console, Promise,
+    chrome: { storage: { local: { set: async (o) => { saved = o.hdr_vision_global; } } } },
+    notifyContentScripts: async () => {},
+    updateBadgeForActiveTab: () => {},
+    STORAGE_KEY: 'hdr_vision_global',
+    normalizeSettings: S.normalizeSettings,
+    applySettingsPatch: S.applySettingsPatch,
+    getSettings: async () => S.deepClone(disk),
+    applyUserDiff: async () => {},
+    normalizeAutoTune: (x) => x,
+    AUTO_TUNE_WRITABLE: [],
+    AUTO_TUNE_ACCESSORS: {},
+  };
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(block + '\nthis.api = { enqueueSettingsUpdate };', ctx);
+
+  const incoming = S.deepClone(base);
+  incoming.renderScale = 0.8;
+  incoming.denoise.strength = 0.4;      // 弹窗里的旧快照
+  const ret = await ctx.api.enqueueSettingsUpdate(incoming, { renderScale: 0.8 });
+  assert.equal(saved.renderScale, 0.8, '补丁字段必须落盘');
+  assert.equal(saved.denoise.strength, 0.55, '未被补丁触及的自动字段必须保持磁盘值');
+  assert.ok(ret && ret.renderScale === 0.8, '必须回传落盘结果给 popup');
 });
