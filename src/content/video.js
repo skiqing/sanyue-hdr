@@ -180,8 +180,12 @@ class VideoRenderer {
     this._rifeFullStaticTick = 0; // 静态全图挂起模式的周期生成计数（每 6 帧刷新统计）
     this._rifeActiveLogged = false;   // 正向日志只打一次（降级后复位可再打）
     // ★ 2.1：源帧率达到 rifeMaxFps 后跳过插帧（60fps 无需插成 120fps）
-    this._rifeFpsCapped = false;      // 当前是否因帧率上限跳过
-    this._rifeFpsCappedLogged = false;// 跳过原因日志只打一次
+    // ★ 2.2.4：命中上限时自动关闭 RIFE（清 mid 退回原帧渲染），见 _rifeFpsCapGate
+    this._rifeFpsCapped = false;      // 当前是否因帧率上限关闭
+    this._rifeFpsCappedLogged = false;// 关闭原因日志只打一次
+    this._rifeCapFps = 0;             // 触发关闭时的实测源帧率（诊断用）
+    this._rifeEpoch = 0;              // 生成代号：关闭/重置使在途 generateMid 结果作废
+    this._rifeCapLowSince = 0;        // 关闭态下窗口帧率持续偏低的起始时刻（恢复迟滞）
     // ★ 2.1：RIFE 输入降采样（rifeDownscale 开启时长边降到 720p）
     this._rifeDownscaleFactor = 1;   // 内容宽高 × factor = RIFE 纹理内容区
     this._rifeTierIdx = 0;           // 慢 GPU 自适应阶梯（0=720p/原尺寸 1=480p 2=360p）
@@ -273,6 +277,9 @@ class VideoRenderer {
     this._srcFps = 0;
     this._mediaDtMin = 0;
     this._lastMediaTime = -1;
+    // ★ 2.2.4：已采到的有效 mediaTime 差值个数（帧率上限起播判定用：样本
+    //   不足时先不启动 RIFE，避免 60fps 源偶发隔帧被当成 30fps 白跑调优）
+    this._mediaSamples = 0;
     // ★ 1.2.56：单帧提交耗时（CPU 侧，含 getCurrentTexture 的背压等待）。
     //   processingDuration 是媒体管线延迟，不是我们的开销：48ms 可能只是 2 帧在途，
     //   也可能是 GPU 队列被我们堵住。要分清只能自己掐表。
@@ -1638,6 +1645,91 @@ class VideoRenderer {
     this._rifeHasPrev = true;
   }
 
+  // ★ 2.2.4：源帧率估计。_srcFps 每个 1s 窗口才刷新，起播/换源头一秒为 0；
+  //   用当前窗口已采到的最小 mediaTime 差值（与 _srcFps 同一公式）提前给出
+  //   估计 —— 60fps 源起播几帧后就会被关闭，不必先启动 RIFE（首次还要白跑
+  //   数秒调优）。还没有采样时退回上一个窗口的 _srcFps。
+  _estimateSrcFps() {
+    if (this._mediaDtMin > 0) {
+      const est = Math.round(1 / this._mediaDtMin);
+      if (est > 0 && est < 1000) return est;
+    }
+    return this._srcFps || 0;
+  }
+
+  // 关闭 RIFE 插帧：作废 mid / 绑定组 / prev 与在途生成，渲染侧下一帧自然
+  //   退回原始帧。mid 纹理由 HdrRife 持有复用，这里只解除引用。
+  _closeRifeForFpsCap() {
+    this._rifeMidTex = null;
+    this._rifeMidW = 0;
+    this._rifeMidH = 0;
+    this._rifeBindGroup = null;
+    this._rifeBindGroupTex = null;
+    this._rifeBindGroupTexW = 0;
+    this._rifeBindGroupTexH = 0;
+    this._rifeHasPrev = false;
+    this._rifeActiveLogged = false;
+    this._rifeGpuTimes = [];
+    this._rifeHalfRate = false;
+    this._rifeCapLowSince = 0;
+    // 代号递增：在途 generateMid 的 then 回调比对后丢弃结果（否则会把 mid
+    //   写回，关闭后画面又跳回旧的插值帧）
+    this._rifeEpoch = (this._rifeEpoch || 0) + 1;
+  }
+
+  // 从帧率上限关闭态恢复插帧（清迟滞计时/日志标志，再次命中上限会重新打日志）
+  _resumeRifeFromFpsCap(fps, limit) {
+    this._rifeFpsCapped = false;
+    this._rifeFpsCappedLogged = false;
+    this._rifeCapFps = 0;
+    this._rifeCapLowSince = 0;
+    console.info('[HDR Vision] RIFE 恢复插帧：源帧率 ' + (fps || '未知')
+      + 'fps' + (limit > 0 ? ' 低于上限 ' + limit + 'fps' : '（上限设置无效）'));
+  }
+
+  // ★ 2.2.4：RIFE 帧率上限闸门 —— 源帧率达到「RIFE 最高帧率」（默认 60fps）
+  //   时自动关闭插帧；恢复要求明显低于上限（迟滞 5fps）且持续 2s。
+  //   进入用 _estimateSrcFps() 早判（起播几帧即可判 60fps）；恢复只用 1s 窗口
+  //   实测的 _srcFps —— 窗口内 min dt 可能先因隔帧偏低、随后又收敛到 60，
+  //   拿它判恢复会让 60fps 源在十几毫秒内「恢复→再关闭」抖动。
+  //   返回 true = 本帧禁止插帧（capped）。
+  _rifeFpsCapGate() {
+    const raw = Number(this.settings?.rifeMaxFps);
+    const limit = Number.isFinite(raw) && raw > 0 ? raw : 0;
+    if (this._rifeFpsCapped) {
+      if (limit <= 0) { // 上限设置缺失/非法 → 不限制，立即恢复
+        this._resumeRifeFromFpsCap(0, 0);
+        return false;
+      }
+      const stable = this._srcFps || 0;
+      if (stable > 0 && stable <= limit - 5) {
+        const now = performance.now();
+        if (!this._rifeCapLowSince) this._rifeCapLowSince = now;
+        // 连续 2s 偏低才恢复：单个掉帧窗口（1s）不足以解除关闭
+        if (now - this._rifeCapLowSince >= 2000) {
+          this._resumeRifeFromFpsCap(stable, limit);
+          return false;
+        }
+      } else {
+        this._rifeCapLowSince = 0;
+      }
+      return true;
+    }
+    const est = this._estimateSrcFps();
+    if (limit > 0 && est > 0 && est >= limit) {
+      this._rifeCapFps = est;
+      this._rifeFpsCapped = true;
+      this._closeRifeForFpsCap();
+      if (!this._rifeFpsCappedLogged) {
+        this._rifeFpsCappedLogged = true;
+        console.info('[HDR Vision] RIFE 已自动关闭：源帧率 ' + est
+          + 'fps ≥ 上限 ' + limit + 'fps（不插帧）');
+      }
+      return true;
+    }
+    return false;
+  }
+
   // ★ P1-6：与取帧方式无关的中间帧生成。
   //   每轮：<video> → curr，与上一帧 prev 生成 mid；成功后 prev↔curr 乒乓。
   //   首帧只建立 prev（否则 prev 与 curr 是同一帧，插值等于不动）。
@@ -1689,21 +1781,18 @@ class VideoRenderer {
       this._rifeFullStaticTick = (this._rifeFullStaticTick || 0) + 1;
       if (this._rifeFullStaticTick % 6 !== 0) return;
     }
-    // ★ 2.1：源帧率达到 rifeMaxFps 后不再插帧 —— 60fps 源插成 120fps 无
-    //   意义还白烧算力（插值只在低于上限时有收益）。_srcFps 按 1s 窗口实测，
-    //   起播第一秒为 0，此时不判（避免误杀刚起步的低帧率片头）。
-    const maxFps = this.settings?.rifeMaxFps;
-    if (maxFps && this._srcFps > 0 && this._srcFps >= maxFps) {
-      if (!this._rifeFpsCappedLogged) {
-        this._rifeFpsCappedLogged = true;
-        console.info('[HDR Vision] RIFE 跳过：源帧率 ' + this._srcFps
-          + 'fps ≥ 上限 ' + maxFps + 'fps（无需插帧）');
-      }
-      this._rifeFpsCapped = true;
-      return;
-    }
-    this._rifeFpsCapped = false;
-    this._rifeFpsCappedLogged = false;
+    // ★ 2.2.4：源帧率达到 rifeMaxFps 上限时【自动关闭 RIFE 插帧】（清 mid 并
+    //   退回原帧渲染；明显低于上限才恢复）—— 旧实现只 return：起播第一秒
+    //   _srcFps 为 0 仍会先生成一帧 mid，命中上限后 mid 又残留在渲染路径里
+    //   继续被当插值帧用（画面冻结），在途生成回来还会写回。
+    if (this._rifeFpsCapGate()) return;
+    // ★ 2.2.4：起播先攒够 3 个 media 差值样本再启动 RIFE。首两帧若正好隔帧
+    //   回调（接管瞬间/预热期常见），最小差值会成 1/30 而把 60fps 源误判成
+    //   30fps —— 一旦开始生成就会白跑数秒首次调优。多等几帧（~0.1s）让
+    //   最小差值收敛到 1/60，60fps 源即被上面的闸门直接关闭。
+    //   仅 rVFC 模式生效：rAF 回退没有 mediaTime（永远攒不到样本），不能卡死。
+    if ((this._mediaSamples || 0) < 3
+      && typeof this.video.requestVideoFrameCallback === 'function') return;
     // ★ 2.1 半速门控：奇数帧不生成新 mid（沿用上一偶数帧的 mid 显示），
     //   RIFE dispatch 数量减半 —— AMD 驱动提交开销主导的场景（720x416 输入
     //   仍 20ms+）由此回到预算内，而不是直接放弃插值。
@@ -1727,10 +1816,13 @@ class VideoRenderer {
     }
     const prevTex = this._rifePrevTex;
     const currTex = this._rifeCurrTex;
+    // ★ 2.2.4：捕获生成代号 —— 在途期间被帧率上限关闭（或重置）时丢弃结果
+    const rifeEpoch = this._rifeEpoch || 0;
     this._rifeBusy = true;
     globalThis.HdrRife.generateMid(this.device, prevTex, currTex, this._rifeTexW, this._rifeTexH)
       .then((result) => {
         if (!result || !result.mid) return;
+        if ((this._rifeEpoch || 0) !== rifeEpoch) return; // 已关闭/重置：丢弃在途 mid
         this._rifeMidTex = result.mid;
         // ★ 2.1：mid 纹理是降采样后的尺寸（_rifeTexW/H），绑定组复用判据
         //   必须按它比对，否则切换开关后复用旧绑定组会尺寸不匹配。
@@ -2101,7 +2193,7 @@ class VideoRenderer {
           mode: 'rife',
           status: times.length ? 'active' : 'warming',
           // ★ 2.1：帧率上限生效时诊断面板显示实测源帧率，便于确认跳过原因
-          capped: this._rifeFpsCapped ? this._srcFps : null,
+          capped: this._rifeFpsCapped ? (this._rifeCapFps || this._srcFps) : null,
           // ★ 2.1：降采样生效时诊断面板标注输入分辨率，便于确认开关真的作用了
           downscale: this._rifeDownscaleFactor < 1 ? '720p' : null,
           gpuMs: times.length ? Math.round((times.reduce((a, b) => a + b, 0) / times.length) * 10) / 10 : null,
@@ -2366,8 +2458,9 @@ class VideoRenderer {
       if (mt >= 0) {
         if (this._lastMediaTime >= 0) {
           const d = mt - this._lastMediaTime;
-          if (d > 0.001 && d < 0.25 && (!this._mediaDtMin || d < this._mediaDtMin)) {
-            this._mediaDtMin = d;
+          if (d > 0.001 && d < 0.25) {
+            this._mediaSamples = (this._mediaSamples || 0) + 1;
+            if (!this._mediaDtMin || d < this._mediaDtMin) this._mediaDtMin = d;
           }
         }
         this._lastMediaTime = mt;
@@ -2571,6 +2664,10 @@ class VideoRenderer {
     this._rifeActiveLogged = false;
     this._rifeFpsCapped = false;
     this._rifeFpsCappedLogged = false;
+    this._rifeCapFps = 0;
+    this._rifeCapLowSince = 0;
+    // ★ 2.2.4：代号递增，作废在途 generateMid（旧 mid 尺寸/含义已变）
+    this._rifeEpoch = (this._rifeEpoch || 0) + 1;
     this._rifeHalfRate = false;
     this._rifeTierIdx = 0;   // 慢 GPU 自适应输入阶梯（720p/480p/360p）
     this._rifeFrameIdx = 0;
@@ -2916,6 +3013,10 @@ class VideoRenderer {
     this._autoTuneSentSrcKey = null;
     // 阶段 2：换源重置降档（新源从头判定）
     this._resetAutoDegrade();
+    // ★ 2.2.4：换源后旧片源的帧率不再可信，重新实测（否则旧集 60fps 会
+    //   让新集在首窗口内被误关，旧集 30fps 会让新 60fps 集晚一秒才关）
+    this._srcFps = 0;
+    this._mediaSamples = 0;
 
     // 新片源的补齐情况 / HDR 标记可能与上一集不同
     this.probe = probeSource(this.video);

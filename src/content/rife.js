@@ -41,6 +41,237 @@ async function loadWeights() {
   return _weightCache;
 }
 
+// ---------------------------------------------------------------------------
+// ★ 2.2.2：卷积内核自动调优（convTune）接入
+//   rife-rt.js 里的 tuneConvRB 实测各 convblock 内核变体（w4 / v2 / sg / 宽
+//   workgroup / coc / slab），选出最快的一个交给 createRT。实测 720p 单 mid
+//   吞吐 4.3 → 2.5ms（约 -41%），输出与默认内核逐字节一致
+//   （见 docs/rife-perf-retest-2026-12-15.md）。
+//   调优按 (适配器, 模型通道, 输入网格) 键控：每个键只实测一次（~5s 量级），
+//   结果写入 chrome.storage.local，后续会话直接命中缓存；失败/超时回退默认
+//   内核，绝不让 RIFE 因调优变慢或不可用。
+//   诊断逃逸阀：document.documentElement.dataset.rifeTune='0' 禁用调优；
+//   dataset.rifeTuneTimeout='<ms>' 覆盖单次调优等待上限（默认 15s）。
+// ---------------------------------------------------------------------------
+const CONV_TUNE_STORAGE_KEY = 'hdr_vision_rife_conv_tune';
+const CONV_TUNE_VERSION = 2;          // 调优器/变体表版本：递增使旧缓存整体失效（v2: +v4 内核）
+const CONV_TUNE_TIMEOUT_MS = 15000;   // 单次调优等待上限（超时中止，本会话用默认内核）
+const CONV_TUNE_MIN_TIMEOUT_MS = 10;
+const CONV_TUNE_MAX_ENTRIES = 8;      // 持久化条目上限（超出按时间淘汰最旧）
+
+let _tuneStore = null;                // { entries: { [key]: { tune, at, ms } } }
+let _tuneStoreLoading = null;
+const _tuneMem = new Map();           // key → convTune（null = 本会话已放弃/失败）
+let _tuneDisabledLogged = false;
+
+function convTuneDatasetFlag() {
+  try {
+    return globalThis.document?.documentElement?.dataset?.rifeTune || '';
+  } catch { return ''; }
+}
+
+function convTuneTimeoutMs() {
+  try {
+    const v = Number(globalThis.document?.documentElement?.dataset?.rifeTuneTimeout);
+    if (Number.isFinite(v) && v > 0) {
+      return Math.max(CONV_TUNE_MIN_TIMEOUT_MS, Math.min(60000, Math.round(v)));
+    }
+  } catch { /* ignore */ }
+  return CONV_TUNE_TIMEOUT_MS;
+}
+
+// 适配器身份：controller._requestDevice 在 device 上挂 __hdrAdapterInfo；
+// 标准实现有 device.adapterInfo，两者都取不到时归到 'gpu'（同配置单 GPU 无碍）。
+function adapterTuneKey(device) {
+  try {
+    const info = device.__hdrAdapterInfo || device.adapterInfo || {};
+    const vendor = info.vendor || (info.vendorID ? 'vid' + info.vendorID : 'gpu');
+    const arch = info.architecture || (info.deviceID ? 'did' + info.deviceID : '');
+    const dev = info.device || '';
+    return [vendor, arch, dev].filter(Boolean).join(':') || 'gpu';
+  } catch { return 'gpu'; }
+}
+
+// 调优结果校验：字段越界或 shared 内存超 16KB 的条目一律判无效并重调 ——
+// 坏条目会让 createRT 的 shader 校验失败，整条 RIFE 链路被迫降级。
+// 与 tuneConvRB / wgslConvRB 的约束保持一致（变体表见 rife-rt.js）。
+function sanitizeConvTune(raw, co, hasSubgroups) {
+  if (!raw || typeof raw !== 'object') return null;
+  const wgx = raw.wgx == null ? 8 : Number(raw.wgx);
+  const wgy = raw.wgy == null ? 8 : Number(raw.wgy);
+  if ((wgx !== 8 && wgx !== 16) || (wgy !== 8 && wgy !== 16)) return null;
+  const slab = Number(raw.slab);
+  if (!Number.isInteger(slab) || slab < 1 || slab > 32) return null;
+  let tune;
+  if (raw.v4) {
+    // ★ 第 4 条：v4 内核（对齐 pair staging + vec4 权重）固定 coc=4，不依赖
+    //   subgroups；shared = slab * TH * SP * 4（SP 取加列填充后的最小可行值，
+    //   这里按无填充的保守下界校验；生成器只会用更大的 SP，排布失败会 throw，
+    //   所以另外要求 co%4==0 且 W16 为偶数由 createRT 侧把关）。
+    if (Number(raw.coc) !== 4 || co % 4 !== 0) return null;
+    const th = wgy * 2 + 2;
+    const baseSp = Math.ceil((wgx * 2 + 3) / 2);
+    if (slab * th * baseSp * 4 > 16384) return null;
+    tune = { v4: true, coc: 4, slab };
+    if (wgx !== 8) tune.wgx = wgx;
+    if (wgy !== 8) tune.wgy = wgy;
+  } else {
+    const coc = Number(raw.coc);
+    if (coc !== 4 && coc !== 8 && coc !== 16) return null;
+    if (co % coc !== 0) return null;
+    // 设备不支持 subgroups 时 sg 变体不可用：降级成同参数的普通变体，但必须
+    // 重新验算 shared 内存（sg 省掉权重暂存，非 sg 版本可能装不下 16KB）。
+    const sg = !!raw.sg && hasSubgroups;
+    const w4 = !!raw.w4;
+    const v2 = w4 && !!raw.v2;
+    const ts = (wgx * 2 + 2) * (wgy * 2 + 2);
+    const shared = slab * ts * 2 + (sg ? 0 : coc * slab * 9 * (w4 ? 4 : 2));
+    if (shared > 16384) return null;
+    tune = { coc, slab, sg, w4, v2 };
+    if (wgx !== 8) tune.wgx = wgx;
+    if (wgy !== 8) tune.wgy = wgy;
+  }
+  if (raw.s2 && typeof raw.s2 === 'object') {
+    const s2coc = Number(raw.s2.coc);
+    if ((s2coc === 8 || s2coc === 16) && co % s2coc === 0) {
+      tune.s2 = { coc: s2coc, w4: !!raw.s2.w4 };
+    }
+  }
+  return tune;
+}
+
+function describeConvTune(t) {
+  if (t.v4) {
+    return 'v4 coc' + t.coc + '/slab' + t.slab
+      + (t.wgx ? ' · wg' + t.wgx + 'x' + (t.wgy || 8) : '')
+      + (t.s2 ? ' · s2 coc' + t.s2.coc + (t.s2.w4 ? '/w4' : '') : '');
+  }
+  return 'coc' + t.coc + '/slab' + t.slab
+    + (t.wgx ? ' · wg' + t.wgx + 'x' + (t.wgy || 8) : '')
+    + (t.sg ? ' · sg' : '') + (t.w4 ? ' · w4' : '') + (t.v2 ? '/v2' : '')
+    + (t.s2 ? ' · s2 coc' + t.s2.coc + (t.s2.w4 ? '/w4' : '') : '');
+}
+
+function tuneStorage() {
+  try {
+    return (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) || null;
+  } catch { return null; }
+}
+
+async function loadTuneStore() {
+  if (_tuneStore) return _tuneStore;
+  if (_tuneStoreLoading) return _tuneStoreLoading;
+  _tuneStoreLoading = (async () => {
+    const entries = {};
+    const st = tuneStorage();
+    if (st) {
+      try {
+        const got = await st.get(CONV_TUNE_STORAGE_KEY);
+        const raw = got && got[CONV_TUNE_STORAGE_KEY];
+        if (raw && raw.v === CONV_TUNE_VERSION && raw.entries && typeof raw.entries === 'object') {
+          Object.assign(entries, raw.entries);
+        }
+      } catch { /* 存储不可用（受限环境/上下文失效）：本会话现调，不持久化 */ }
+    }
+    _tuneStore = { entries };
+    _tuneStoreLoading = null;
+    return _tuneStore;
+  })();
+  return _tuneStoreLoading;
+}
+
+async function saveTuneEntry(key, tune, elapsedMs) {
+  const store = await loadTuneStore();
+  store.entries[key] = { tune, at: Date.now(), ms: Math.round(elapsedMs) };
+  const keys = Object.keys(store.entries);
+  if (keys.length > CONV_TUNE_MAX_ENTRIES) {
+    keys.sort((a, b) => (store.entries[a].at || 0) - (store.entries[b].at || 0));
+    for (let i = 0; i < keys.length - CONV_TUNE_MAX_ENTRIES; i++) delete store.entries[keys[i]];
+  }
+  const st = tuneStorage();
+  if (!st) return;
+  try {
+    await st.set({ [CONV_TUNE_STORAGE_KEY]: { v: CONV_TUNE_VERSION, entries: store.entries } });
+  } catch { /* 写入失败不影响本轮：内存缓存仍生效，下次会话重调 */ }
+}
+
+// 取（或首次现调）当前输入网格的卷积内核参数；任何失败都返回 null（= 默认内核）
+async function ensureConvTune(device, w, h, manifest) {
+  if (typeof tuneConvRB !== 'function') return null;   // 运行库未带调优器
+  const cbw = manifest && manifest['block0.convblock.0.0.weight'];
+  const c0 = manifest && manifest['block0.conv0.0.0.weight'];
+  if (!cbw || !c0 || !cbw.shape || !c0.shape) return null;
+  const ci = cbw.shape[1], co = cbw.shape[0];
+  const w16 = w / 16, h16 = h / 16;
+  if (!Number.isInteger(w16) || !Number.isInteger(h16)) return null;
+  const key = adapterTuneKey(device) + '|' + ci + 'x' + co + '|' + w16 + 'x' + h16;
+  if (_tuneMem.has(key)) return _tuneMem.get(key);
+  const hasSg = !!(device.features && device.features.has && device.features.has('subgroups'));
+  if (convTuneDatasetFlag() === '0') {
+    if (!_tuneDisabledLogged) {
+      _tuneDisabledLogged = true;
+      console.info('[HDR Vision] RIFE 卷积内核调优已禁用（dataset.rifeTune=0），使用默认内核');
+    }
+    _tuneMem.set(key, null);
+    return null;
+  }
+  // 1) 持久化缓存（写完 storage.local；命中即零等待）
+  const store = await loadTuneStore();
+  const hit = store.entries[key];
+  if (hit) {
+    const cached = sanitizeConvTune(hit.tune, co, hasSg);
+    if (cached) {
+      _tuneMem.set(key, cached);
+      console.info('[HDR Vision] RIFE 卷积内核命中缓存（' + w16 + '×' + h16 + ' 网格）：'
+        + describeConvTune(cached));
+      return cached;
+    }
+    delete store.entries[key];   // 损坏/过期的条目：清掉重调
+  }
+  // 2) 首次（或缓存失效）：实测各变体选最快的一个，一次性 ~5s 量级
+  const timeoutMs = convTuneTimeoutMs();
+  console.info('[HDR Vision] RIFE 卷积内核首次调优（' + w16 + '×' + h16 + ' 网格 · '
+    + (hasSg ? 'subgroups 可用' : '无 subgroups') + ' · 约数秒，仅首次）…');
+  const t0 = performance.now();
+  let timedOut = false;
+  let timer = 0;
+  let best = null;
+  try {
+    const tuning = tuneConvRB(device, {
+      ci, co, w16, h16, s2ci: c0.shape[0],
+      shouldStop: () => timedOut,
+    });
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => { timedOut = true; resolve(null); }, timeoutMs);
+    });
+    best = await Promise.race([tuning, timeout]);
+    clearTimeout(timer);
+    if (timedOut && best === null) {
+      // 超时放弃：调优器在下个 chunk 边界收到 shouldStop 自行返回 null，晚到
+      // 的结果不再需要（.catch 防未处理拒绝），本会话用默认内核。
+      tuning.catch(() => {});
+      console.warn('[HDR Vision] RIFE 卷积内核调优超时（>' + Math.round(timeoutMs / 1000)
+        + 's），使用默认内核（本会话不再重试）');
+    }
+  } catch (e) {
+    clearTimeout(timer);
+    best = null;
+    console.warn('[HDR Vision] RIFE 卷积内核调优失败，使用默认内核:',
+      e && e.message ? e.message : String(e));
+  }
+  const tune = sanitizeConvTune(best, co, hasSg);
+  if (!tune) {
+    _tuneMem.set(key, null);
+    return null;
+  }
+  const elapsed = performance.now() - t0;
+  _tuneMem.set(key, tune);
+  console.info('[HDR Vision] RIFE 卷积内核已调优（' + Math.round(elapsed) + 'ms）：'
+    + describeConvTune(tune) + '，已缓存');
+  saveTuneEntry(key, tune, elapsed).catch(() => {});
+  return tune;
+}
+
 // 初始化 RT（懒加载；按「device + 尺寸」键控 —— 两者任一变化都必须重建：
 // 管线几何在 createRT 时写死，旧实例对不上新纹理会只写左上角/报校验错）
 async function ensureRT(device, w, h) {
@@ -61,6 +292,8 @@ async function ensureRT(device, w, h) {
         return null;
       }
       const { bin, manifest } = await loadWeights();
+      // ★ 2.2.2：卷积内核自动调优（命中缓存零等待；首次 ~5s，失败/超时回退默认）
+      const convTune = await ensureConvTune(device, w, h, manifest);
       const rt = await createRT(device, {
         w, h,
         weightsBin: bin,
@@ -68,6 +301,7 @@ async function ensureRT(device, w, h) {
         textureInput: true,
         textureOutput: true,
         sparseRefine: true,
+        convTune: convTune || undefined,
       });
       _rt = rt;
       _rtKey = key;
@@ -172,6 +406,14 @@ function _noteFullStatic(staticNow) {
   if (_fullStaticStreak >= FULL_STATIC_VERDICTS) _fullStaticArmed = true;
 }
 
+// ★ 2.2.2：GPU 计时探针逃逸阀 —— dataset.rifeGpuProbe='wall' 回到旧的墙钟口径
+//   （含队列前序/同步往返；现场对比「探针污染」或驱动时间戳异常时兜底用）。
+function gpuProbeWallMode() {
+  try {
+    return (globalThis.document?.documentElement?.dataset?.rifeGpuProbe || '') === 'wall';
+  } catch { return false; }
+}
+
 // prepPair + runT（每对帧调用一次 trunk + 一次 head）
 async function generateMid(device, prevTex, currTex, w, h) {
   const mid = ensureMidTex(device, w, h);
@@ -179,20 +421,33 @@ async function generateMid(device, prevTex, currTex, w, h) {
     const rt = await ensureRT(device, w, h);   // ★ 必须在 try 内：初始化失败要能降级
     if (!rt) return null;
     const t0 = performance.now();
-    if (rt.runPair) { // extension path: ONE submit for trunk + head (half-speed t=0.5)
-      rt.runPair(prevTex, currTex, 0.5, mid);
-    } else {
-      rt.prepPair(prevTex, currTex);
-      rt.runT(0.5, mid);
+    // ★ 2.2.2：优先走 pass 级 GPU 计时（runPairTimed：时间戳只夹 RIFE 自己的
+    //   compute pass）。旧墙钟口径 onSubmittedWorkDone - t0 会把同帧主管线、
+    //   输入中转、队列积压与同步唤醒往返都算进来（真机 53.8ms 即此；实测积压
+    //   13.24ms 时探针 19.05ms ≈ 13.24 + 5.9），会把正常 RIFE 假判成超预算。
+    const timed = (rt.runPairTimed && !gpuProbeWallMode())
+      ? rt.runPairTimed(prevTex, currTex, 0.5, mid)
+      : null;
+    if (!timed) {
+      if (rt.runPair) { // extension path: ONE submit for trunk + head (half-speed t=0.5)
+        rt.runPair(prevTex, currTex, 0.5, mid);
+      } else {
+        rt.prepPair(prevTex, currTex);
+        rt.runT(0.5, mid);
+      }
     }
     // ★ P2-5：不再每帧 await onSubmittedWorkDone —— await 会把 busy 串行化到
     //   GPU 完成，取消下一帧输入拷贝与本帧 GPU 工作的重叠。改为后台记账：
-    //   「提交→完成」墙钟在完成回调里取（探针口径不变），探针读回同样挂在
-    //   回调上（mapAsync 自带队列同步语义，不需要额外等待）。设备丢失等
-    //   异常吞掉 —— gpuMs 传 null，由调用侧探针丢弃。
-    const done = (device.queue.onSubmittedWorkDone
+    //   探针读回同样挂在完成回调上（mapAsync 自带队列同步语义，无需额外等待）。
+    //   设备丢失等异常吞掉 —— gpuMs 传 null，由调用侧探针丢弃。
+    // ★ 2.2.2：墙钟只作无时间戳能力/读回失败时的兜底；done 优先解析为
+    //   pass 级时间戳差值（只含 RIFE 自身 GPU 执行时间，不受队列积压污染）。
+    const wall = (device.queue.onSubmittedWorkDone
       ? device.queue.onSubmittedWorkDone()
       : Promise.resolve()).then(() => performance.now() - t0).catch(() => null);
+    const done = Promise.all([wall, timed ? timed.gpuMs : null])
+      .then(([wallMs, tsMs]) => (typeof tsMs === 'number' && Number.isFinite(tsMs) ? tsMs : wallMs))
+      .catch(() => null);
     return {
       mid,
       done: done.then((gpuMs) => {

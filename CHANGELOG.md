@@ -8,6 +8,128 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [2.2.4] — 2026-12-15
+
+RIFE 帧率上限自动关闭插帧：源帧率达到「RIFE 最高帧率」（默认 60fps）时
+真正关闭 RIFE 并退回原始帧渲染，而不是仅跳过生成。旧版命中上限后残留的
+mid 仍被渲染路径继续当作插值帧使用（画面冻结），在途生成回来还会写回；
+且起播第一秒帧率未知时仍会先生成 mid（首次会白跑一次数秒调优）。
+
+### 修复
+
+- **60fps 源自动关闭 RIFE 插帧**（`src/content/video.js`）：
+  - 进入判定用当前窗口最小 mediaTime 差值提前估帧率（`_estimateSrcFps`），
+    `≥ rifeMaxFps` 即关闭：`_closeRifeForFpsCap` 清 mid / 绑定组 / prev、
+    递增 `_rifeEpoch` 使在途 `generateMid` 结果作废（`.then` 里比对）；
+    渲染侧下一帧自然退回原帧。日志：
+    `RIFE 已自动关闭：源帧率 60fps ≥ 上限 60fps（不插帧）`。
+  - 起播先攒够 3 个 media 差值样本再启动 RIFE（`_mediaSamples`）：避免接管
+    瞬间隔帧回调把 60fps 误判成 30fps 而白跑调优；60fps 源起播几帧即关闭，
+    全程不触发调优，也不占用 RIFE runtime。
+  - 恢复只看每 1s 窗口实测的 `_srcFps`，且须连续 2s 低于 `上限-5`（迟滞）：
+    窗口内瞬时估计偏低或单个掉帧窗口不触发恢复，消除 60fps 源「关→开→关」
+    的抖动；恢复日志 `RIFE 恢复插帧：源帧率 30fps 低于上限 60fps`。
+  - 换源重置 `_srcFps` / `_mediaSamples`（新片源重新判定）；诊断
+    `rife.capped` 上报触发关闭时的实测源帧率。
+
+### 工程
+
+- 新增单测 `tools/test/rife-fps-cap.test.js`（10 条：vm 沙箱真跑
+  闸门/关闭/恢复方法，覆盖起播 60fps、30fps 不误伤、迟滞与 2s 持续恢复、
+  上限 30 边界、测量空窗、上限缺失、源码锚点）。
+- 真机验收（有头 Chrome + 未打包扩展，ffmpeg 由 sdr.mp4 生成
+  1920×1080@60fps 测试素材，14/14 通过）：60fps 起播即关闭且不调优；
+  30fps 正常插帧；同一 `<video>` 元素换源 30→60→30 关闭/恢复均生效。
+
+---
+
+## [2.2.3] — 2026-12-15
+
+RIFE convblock 内核第二轮优化（路线图第 4 条）：新 v4 内核（对齐 pair
+staging + vec4 权重预取 + 4 路展开）经自动调优接入生产。本机 80×45 网格
+单 convblock 0.1837 → 0.1125ms（-39%），8 层合计省约 0.57ms/中间帧；
+mid 输出与旧内核逐字节一致（0/3,686,400 字节差异）；门禁口径单 mid 吞吐
+tuned 1.9ms vs 默认内核 4.3ms（约 -56%）。调优缓存版本升至 v2（旧条目
+自动失效重调一次）。
+
+### 性能
+
+- **convblock v4 内核（`wgslConvRBV4`）**：微基准消融显示旧 tuned 内核里
+  纯 FMA 只占约 1/3，tile staging/同步与权重加载才是大头（staging 约
+  90µs）。v4 保留每线程 2×2 像素 × 4 输出通道与累加顺序（ci → ky → kx，
+  逐位等价），三处改动：
+  - 输入 tile 改为行结构化 staging：tile 起点左移 2 列对齐源偶数列，按
+    `vec2<f16>` 整对读取（绑定 `array<vec2<f16>>`），消除逐元素除模与
+    边界分支；列填充提高线程参与度；slab 整除 CI 时 staging 按 4 路展开
+    （先发 4 个独立 load 再 store）。staging 耗时 90µs → 19µs 量级。
+  - 权重 init 时打包为 `array<vec4<f32>>`（`wgslPackW4V`，值仍是
+    f32(f16(w)) 逐位同值），内核一次 128-bit 读并把 9 个 tap 权重外提
+    预取；同地址广播由 L1 合并，**不再依赖 subgroups 特性**。
+  - 窗口按对齐 pair 读 3 对/行（原 2 对，前对 .y / 中对 .x、.y / 后对 .x）。
+- 调优器 `tuneConvRB` 增补 v4 变体族（16×8/slab12、8×8/slab16、
+  16×4/slab12，逐卡实测选择；结果形如 `{v4:true, coc:4, slab, wgx, wgy, s2}`）；
+  `rife.js` 校验 v4 条目（shared 上限、co%4），`CONV_TUNE_VERSION` 1→2
+  使旧缓存整体失效并重调一次。
+- 调优测量稳健性：编译后先热身时钟，全部变体复测一轮取 min —— 单次
+  30-dispatch 采样在时钟波动下曾让 16×8 / 8×8 排序翻转（二者实测仅差 ~2%）。
+
+### 工程
+
+- 单测 `tools/test/rife-autotune.test.js` 更新到 v2 缓存 / v4 返回形状，
+  新增「v4 条目 shared 超限丢弃」「无 subgroups 设备保留 v4」「v1 缓存失效」
+  3 条断言（该文件共 13 条）。
+- 门禁 `check-rife-tune.js` 探针口径上限放宽为 tuned×2.5（积压 kernel
+  是满负载 ALU，跑完可能降频；关键判据仍是 gpuMs ≪ 积压且墙钟包含积压）。
+- 内核微基准（消融/候选对比/逐位比对）脚本与原始数据放在工作区
+  `.workbuddy/conv-opt/`（未入仓）。
+
+---
+
+## [2.2.2] — 2026-12-15
+
+RIFE 两项收尾：卷积内核自动调优接入生产（吞吐约 -40%，画质逐字节不变）；
+GPU 耗时探针与性能剖析工具改用 pass 级时间戳（只量 RIFE 自身，真机日志与
+档位判定不再被队列积压/同步往返污染）。
+
+### 性能
+
+- **卷积内核自动调优（convTune）接入生产**：`controller._requestDevice` 按
+  适配器能力追加 `subgroups` 与 `timestamp-query`；`rife.js` 在 `ensureRT`
+  创建 RT 前调用 `tuneConvRB`（实测 w4 / v2 / sg / 宽 workgroup / coc / slab
+  变体），把最快配置传给 `createRT`。本机 RX 6800 XT 720p 单 mid 吞吐
+  **4.2 → 2.5ms（约 -40%）**，输出与默认内核逐字节一致（3,686,400 字节 0 差异）。
+- 调优结果按 `(vendor:architecture|模型通道|w16×h16)` 写入
+  `chrome.storage.local`（最多保留 8 条，淘汰最旧）：首次约 5s，之后新会话
+  命中缓存零等待（实测 5.5s → 0.7s）；缓存条目逐字段校验（shared 内存
+  ≤16KB、coc 整除通道数、无 subgroups 设备自动降级 sg），坏条目丢弃重调。
+- 调优失败/超时（默认 15s，`dataset.rifeTuneTimeout` 可覆盖）回退默认内核，
+  不阻塞 RIFE 启动；`dataset.rifeTune='0'` 可禁用调优。
+- **GPU 耗时探针口径修正**：`createRT` 新增 `runPairTimed` —— 与 `runPair`
+  同一 submit，用 pass 级时间戳夹住 RIFE 自己的 compute pass（trunk 起 →
+  head 止）随队列读回；`generateMid` 的 `done` 优先解析为时间戳差值，墙钟
+  `onSubmittedWorkDone - t0` 仅作无时间戳/读回失败时兜底（`dataset.rifeGpuProbe='wall'`
+  可强制旧口径对比）。旧探针把同帧主管线、输入中转、队列积压与同步唤醒往返
+  都算进来（实测积压 20.43ms 时旧墙钟 29.2ms，新探针 2.105ms），会把正常的
+  RIFE 误判超预算而假降档到 480p/360p 甚至帧混合。
+
+### 工程
+
+- 新增门禁 `tools/check-rife-tune.js`（`npm run rife:tune`，挂入 `check` 链）：
+  无头 Chrome 加载真实 `rife.js` 验证「首次调优 → 持久化 → 二次命中缓存 →
+  数值等价（max ≤ 2/255）→ 吞吐不劣化 → 积压下探针 gpuMs 只含 RIFE 自身
+  （且 runPairTimed 输出与 runPair 逐像素一致）」。
+- 新增单测 `tools/test/rife-autotune.test.js`（调优接线 10 条）与
+  `tools/test/rife-timing.test.js`（探针口径 5 条：时间戳优先/回退墙钟/旧
+  runtime/逃逸阀/源码锚点）。
+- `tools/profile-rife.js` 重写口径：`requestDevice` 申请 `timestamp-query`
+  （旧版没申请导致 `tsOK` 恒 false、一直走有缺陷的墙钟缩放法）；输出 GPU 忙时
+  （pass 时间戳）/ 吞吐 / 墙钟三口径 + 逐 pass 分解，删掉「dispatch 提交开销
+  主导」误判文案；`--check` 阈值优先用 GPU 忙时（无时间戳退回吞吐，默认 7.0ms）。
+- `tuneConvRB` 增加 `shouldStop` 中止回调（chunk 边界检查、finally 释放缓冲）；
+  顺手修正 `recordHead` 非 tfact 分支把 dispatch 记在已结束 pass 上的笔误
+  （当前 tfact 权重不走该路径）；eslint 为 `tools/perf-retest/page*.js`
+  （内联进页面的浏览器脚本）单独声明环境。
+
 ## [2.2.1] — 2026-12-15
 
 弹窗信息架构微调：帧插值从折叠的高级设置里拎出来，紧跟「取帧方式」常驻显示。

@@ -99,9 +99,10 @@ npm run perf:frames # 每帧 GPU 耗时采集（4K×画质矩阵，定标余量�
 npm run test:acceptance # 真机验收矩阵（有头 Chrome + 扩展加载 + 截图取证）
 npm run coverage       # 覆盖率门禁（tools 单测口径，对 §6.1 门槛设防）
 npm run rife:contract  # RIFE 帧插值数值契约（无头 Chrome 真跑 runtime）
+npm run rife:tune      # RIFE 卷积内核自动调优门禁（首次调优/缓存命中/数值等价/吞吐）
 ```
 
-`check` 与 `check:node` 的关系是**一条链加一个子集**：`check:node` 只装纯 Node 能跑的环节，CI（`.github/workflows/check.yml`）也只调它，两边共用同一份定义。往 `check` 里加环节时**必须同时加进 `check:node`**，否则本地绿、远端不查，两边就开始漂移。`check-wgsl` / `check-shader-parity` / `check-dual-output` / `probe-knobs` / `check-rife-contract` / `baseline` 需要真实 Chrome + WebGPU，刻意留在 `check` 里 —— 托管 runner 没有 GPU，放进去只会变成假红灯（`check-rife-contract` 无 f16 时记 SKIP 而非失败）。`check-coverage` 是纯 Node，同时进 `check` 与 `check:node`。
+`check` 与 `check:node` 的关系是**一条链加一个子集**：`check:node` 只装纯 Node 能跑的环节，CI（`.github/workflows/check.yml`）也只调它，两边共用同一份定义。往 `check` 里加环节时**必须同时加进 `check:node`**，否则本地绿、远端不查，两边就开始漂移。`check-wgsl` / `check-shader-parity` / `check-dual-output` / `probe-knobs` / `check-rife-contract` / `check-rife-parity` / `check-rife-tune` / `baseline` 需要真实 Chrome + WebGPU，刻意留在 `check` 里 —— 托管 runner 没有 GPU，放进去只会变成假红灯（`check-rife-contract` / `check-rife-tune` 无 f16 时记 SKIP 而非失败）。`check-coverage` 是纯 Node，同时进 `check` 与 `check:node`。
 
 工具脚本都在 `tools/`：
 
@@ -120,7 +121,8 @@ npm run rife:contract  # RIFE 帧插值数值契约（无头 Chrome 真跑 runti
 | `check-coverage.js` | 覆盖率门禁：tools 单测口径（编排类工具靠运行验证，排除），对设计门槛 50/52/24 设防 |
 | `check-rife-contract.js` | RIFE 帧插值数值契约：无头 Chrome 真跑 framegen runtime，纯色对凸包 + 渐变对均值断言；无 f16 记 SKIP |
 | `check-rife-parity.js` | RIFE texture 路径质量门禁：staticSkip/refine A/B 数值、时序对称性、静态 PSNR、慢运动闪烁检测、显存往返零增长、720p 全链/静态墙钟 CI 阈值；无 f16 记 SKIP |
-| `profile-rife.js` | RIFE 帧时分解：timestamp-query 可用时逐 pass 计时，否则用 640p/720p/1088p 墙钟缩放法估算 dispatch 占比；`--check` 启用 CI 阈值（默认 7.0ms，`RIFE_PERF_MAX_MS` 可覆盖） |
+| `check-rife-tune.js` | RIFE 自动调优 + GPU 探针门禁：真实 rife.js 走首次调优→持久化→二次命中缓存；调优 vs 默认内核逐像素等价（max ≤ 2/255）、吞吐不劣化；队列积压下探针 gpuMs 只含 RIFE 自身 pass；无 f16 记 SKIP |
+| `profile-rife.js` | RIFE 帧时分解：GPU 忙时（pass 时间戳，requestDevice 申请 `timestamp-query`）/ 吞吐 / 墙钟三口径 + 逐 pass 分解；无时间戳设备只给吞吐/墙钟；`--check` CI 阈值（默认 7.0ms，`RIFE_PERF_MAX_MS` 可覆盖） |
 
 `tools/local-video/` 是本地调试用的静态服务器与测试页（Windows 下双击 `start.cmd`）。
 

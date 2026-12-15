@@ -93,6 +93,30 @@ export default [
     },
   },
   {
+    // tools/perf-retest/page*.js 是被 runner 内联进无头 Chrome 页面执行的浏览器
+    // 脚本（与 rife-rt.js 同页拼接），不是 Node 模块；Promise 执行器里直接 await
+    // 是测量脚本的便利写法，不参与生产 lint 规则。
+    files: ['tools/perf-retest/page*.js'],
+    languageOptions: {
+      ecmaVersion: 2022,
+      sourceType: 'script',
+      globals: {
+        ...globals.browser,
+        GPUTextureUsage: 'readonly',
+        GPUBufferUsage: 'readonly',
+        GPUMapMode: 'readonly',
+        createRT: 'readonly',
+        tuneConvRB: 'readonly',
+      },
+    },
+    rules: {
+      'no-unused-vars': ['error', { args: 'none', caughtErrors: 'none', varsIgnorePattern: '^_' }],
+      'no-undef': 'error',
+      'no-empty': ['error', { allowEmptyCatch: true }],
+      'no-async-promise-executor': 'off',
+    },
+  },
+  {
     files: ['eslint.config.mjs'],
     languageOptions: { ecmaVersion: 2022, sourceType: 'module', globals: globals.node },
   },

@@ -1,0 +1,44 @@
+{
+  "ex": {
+    "default": {
+      "n": 6,
+      "min": 4.063,
+      "med": 4.125,
+      "max": 4.287
+    },
+    "w4": {
+      "n": 6,
+      "min": 3.919,
+      "med": 4.059,
+      "max": 4.3
+    },
+    "w4+v2": {
+      "n": 6,
+      "min": 3.381,
+      "med": 3.478,
+      "max": 3.944
+    },
+    "w4+v2+sg": {
+      "n": 6,
+      "min": 2.894,
+      "med": 2.987,
+      "max": 3.125
+    },
+    "sg_only": {
+      "n": 6,
+      "min": 3.438,
+      "med": 3.563,
+      "max": 3.712
+    },
+    "best(coc4,slab12,wg16x8,sg,w4,v2)": {
+      "n": 6,
+      "min": 2.288,
+      "med": 2.425,
+      "max": 2.544
+    }
+  },
+  "errors": [
+    "w4+wide_wg: The total use of workgroup storage (16416 bytes) is larger than the maximum allowed (16384 bytes). This adapter supports a higher maxComputeWorkgroupStorageSize of 32768, which can be specified in requiredLimits when calling requestDevice(). Limits differ by hardware, so always check the adapter limits prior to requesting a higher limit.\n - While initializing [ComputePipeline (unlabeled)]\n"
+  ],
+  "subgroups": true
+}

@@ -358,9 +358,16 @@ class HDRController {
       // ★ 2.1 阶段 4：RIFE 的 FP16 compute 需要 shader-f16 特性。
       //   device.features 只反映「已启用」的特性，必须在请求时显式声明；
       //   否则设备支持也用不上，帧插值会永久降级到帧混合。
+      // ★ 2.2.2：RIFE 卷积内核自动调优（rife.js ensureConvTune → tuneConvRB）：
+      //   - subgroups：候选变体里的 subgroup 广播版本（权重不入 shared）通常最快，
+      //     不声明则 device.features 里没有它，调优器会静默跳过整组 sg 变体；
+      //   - timestamp-query：调优器用它给每个变体计时（比墙钟轮询少一个数量级
+      //     的同步；缺失时 tuneConvRB 自动退回墙钟路径，不影响功能）。
       const requiredFeatures = [];
       try {
         if (adapter.features.has('shader-f16')) requiredFeatures.push('shader-f16');
+        if (adapter.features.has('subgroups')) requiredFeatures.push('subgroups');
+        if (adapter.features.has('timestamp-query')) requiredFeatures.push('timestamp-query');
       } catch { /* 旧实现没有 features 集合，按不支持处理 */ }
       const desc = {};
       if (requiredFeatures.length) desc.requiredFeatures = requiredFeatures;
@@ -371,10 +378,18 @@ class HDRController {
         this._adapterInfo = {
           vendorID: info.vendorID || 0,
           deviceID: info.deviceID || 0,
+          vendor: info.vendor || '',
+          architecture: info.architecture || '',
+          device: info.device || '',
           deviceType: info.deviceType || 'cpu',
           description: info.description || '',
         };
       } catch { this._adapterInfo = null; }
+      // ★ 2.2.2：把适配器身份挂到 device 上 —— rife.js 的调优缓存以
+      //   (vendor, architecture, 输入网格) 为键，只有 device 传进 ensureRT。
+      if (this._adapterInfo) {
+        try { nextDevice.__hdrAdapterInfo = this._adapterInfo; } catch { /* 只读实现 */ }
+      }
       // P0-1：替换引用前释放旧 device（lost 回调 reason='destroyed' 会被忽略）。
       // 放在 await 之后：申请失败时不会把还能用的旧 device 提前弄没。
       const previous = this.device;

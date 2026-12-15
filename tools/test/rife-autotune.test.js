@@ -1,0 +1,296 @@
+'use strict';
+/**
+ * 2.2.2：RIFE 卷积内核自动调优（convTune）接入的行为测试。
+ *
+ * 被测对象是 src/content/rife.js 的 ensureRT → ensureConvTune：
+ *   - 首次 (适配器, 模型, 网格) 调优一次，结果传给 createRT 并写入 chrome.storage.local
+ *   - 同键只调一次（内存缓存）；新会话 / 新上下文命中持久化缓存，零等待
+ *   - 损坏/越界/超 16KB shared 的缓存条目丢弃重调
+ *   - 调优失败 / 超时 → 回退默认内核（不阻塞 RIFE），本会话不再重试
+ *   - 设备无 subgroups 时 sg 变体降级（重新验算 shared 内存）
+ *   - dataset.rifeTune='0' 禁用；条目数上限 8（淘汰最旧）
+ *
+ * 做法：vm 沙箱载入真实 rife.js，stub 掉 tuneConvRB / createRT / fetch / chrome。
+ * 运行：node --test tools/test/*.test.js
+ */
+
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const ROOT = path.resolve(__dirname, '..', '..');
+const rifePath = path.join(ROOT, 'src/content/rife.js');
+const rifeSrc = fs.readFileSync(rifePath, 'utf8');
+
+const STORAGE_KEY = 'hdr_vision_rife_conv_tune';
+const KEY_720 = 'amd:rdna-2|96x96|80x45';
+// tuneConvRB 在本机 720p 上的真实返回形状（含 ms/s2.ms，sanitize 应剔除计时字段）
+// 第 4 条优化后本机胜出的是 v4 内核（v2 缓存版本开始）
+const GOOD_TUNE = {
+  v4: true, coc: 4, slab: 12, wgx: 16, ms: 0.1127,
+  s2: { coc: 8, w4: true, ms: 0.3031 },
+};
+
+const MANIFEST = {
+  'block0.convblock.0.0.weight': { shape: [96, 96, 3, 3], offset: 0 },
+  'block0.conv0.0.0.weight': { shape: [48, 6, 3, 3], offset: 0 },
+};
+
+const plain = (x) => JSON.parse(JSON.stringify(x));
+const flush = () => new Promise((r) => setTimeout(r, 0));
+
+function makeStorage(initial) {
+  const data = JSON.parse(JSON.stringify(initial || {}));
+  const writes = [];
+  return {
+    data,
+    writes,
+    api: {
+      get: async (key) => (key in data ? { [key]: data[key] } : {}),
+      set: async (obj) => {
+        writes.push(JSON.parse(JSON.stringify(obj)));
+        Object.assign(data, JSON.parse(JSON.stringify(obj)));
+      },
+    },
+  };
+}
+
+function makeDevice({ subgroups = true, info = { vendor: 'amd', architecture: 'rdna-2', device: '' } } = {}) {
+  const features = new Set(['shader-f16', 'timestamp-query']);
+  if (subgroups) features.add('subgroups');
+  return {
+    features,
+    __hdrAdapterInfo: info,
+    queue: { onSubmittedWorkDone: async () => {} },
+  };
+}
+
+function makeCtx({ storage, tuneConvRB, createRT, dataset = {} } = {}) {
+  const logs = [];
+  const tuneCalls = [];
+  const rtCalls = [];
+  const ctx = {
+    console: {
+      info: (...a) => logs.push(['info', a.map(String).join(' ')]),
+      warn: (...a) => logs.push(['warn', a.map(String).join(' ')]),
+      error: (...a) => logs.push(['error', a.map(String).join(' ')]),
+      log: (...a) => logs.push(['log', a.map(String).join(' ')]),
+    },
+    performance: { now: () => performance.now() },
+    setTimeout,
+    clearTimeout,
+    document: { documentElement: { dataset } },
+    chrome: {
+      runtime: { getURL: (p) => 'ext://' + p },
+      storage: { local: storage ? storage.api : undefined },
+    },
+    fetch: async (url) => {
+      const s = String(url);
+      if (s.endsWith('.bin')) return { ok: true, arrayBuffer: async () => new ArrayBuffer(16) };
+      if (s.endsWith('.json')) return { ok: true, json: async () => MANIFEST };
+      return { ok: false };
+    },
+    tuneConvRB: (dev, opts) => {
+      tuneCalls.push({ dev, opts: plain({ ...opts, shouldStop: undefined }) });
+      if (tuneConvRB) return tuneConvRB(dev, opts);
+      return Promise.resolve(GOOD_TUNE);
+    },
+    createRT: async (dev, opts) => {
+      rtCalls.push(plain({ ...opts, weightsBin: undefined, weightsManifest: undefined }));
+      if (createRT) return createRT(dev, opts);
+      return { __fake: true, opts, destroy() {}, runPair() {} };
+    },
+  };
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(rifeSrc, ctx);
+  return {
+    HdrRife: ctx.HdrRife,
+    logs,
+    tuneCalls,
+    rtCalls,
+    hasLog: (kind, sub) => logs.some(([k, m]) => k === kind && m.includes(sub)),
+  };
+}
+
+test('首次 ensureRT：调优一次、convTune 传给 createRT、写入 storage', async () => {
+  const storage = makeStorage();
+  const device = makeDevice();
+  const h = makeCtx({ storage });
+  const rt = await h.HdrRife.ensureRT(device, 1280, 720);
+  assert.ok(rt && rt.__fake);
+  assert.equal(h.tuneCalls.length, 1, '首次应调优一次');
+  assert.equal(h.tuneCalls[0].dev, device);
+  assert.deepEqual(plain(h.tuneCalls[0].opts), { ci: 96, co: 96, w16: 80, h16: 45, s2ci: 48 });
+  assert.equal(h.rtCalls.length, 1);
+  assert.deepEqual(h.rtCalls[0].convTune, {
+    v4: true, coc: 4, slab: 12, wgx: 16,
+    s2: { coc: 8, w4: true },
+  });
+  assert.ok(h.hasLog('info', '首次调优') && h.hasLog('info', '已调优'), '应有首次调优/完成日志');
+  await flush();
+  const saved = storage.data[STORAGE_KEY];
+  assert.ok(saved && saved.v === 2, '应写入带版本号的条目（当前 v2）');
+  assert.deepEqual(saved.entries[KEY_720].tune, h.rtCalls[0].convTune);
+  // 同键再调：命中内存缓存，不再调优 / 不再 createRT
+  const rt2 = await h.HdrRife.ensureRT(device, 1280, 720);
+  assert.equal(rt2, rt);
+  assert.equal(h.tuneCalls.length, 1);
+  assert.equal(h.rtCalls.length, 1);
+});
+
+test('新会话命中持久化缓存：零调优、零写入，createRT 仍拿到 convTune', async () => {
+  const storage = makeStorage({
+    [STORAGE_KEY]: { v: 2, entries: { [KEY_720]: { tune: GOOD_TUNE, at: Date.now(), ms: 5200 } } },
+  });
+  const h = makeCtx({ storage });
+  const rt = await h.HdrRife.ensureRT(makeDevice(), 1280, 720);
+  assert.ok(rt);
+  assert.equal(h.tuneCalls.length, 0, '命中缓存不得再调优');
+  assert.equal(h.rtCalls[0].convTune.coc, 4);
+  assert.equal(h.rtCalls[0].convTune.v4, true);
+  assert.ok(h.hasLog('info', '命中缓存'));
+  assert.equal(storage.writes.length, 0, '命中缓存不应回写 storage');
+});
+
+test('损坏缓存（shared 内存超限）丢弃并重调', async () => {
+  // coc4/slab20/wgx16/wgy8/w4 且非 sg：shared = 20*612*2 + 4*20*9*4 = 27360 > 16384
+  const bad = { coc: 4, slab: 20, wgx: 16, wgy: 8, sg: false, w4: true, v2: true };
+  const storage = makeStorage({
+    [STORAGE_KEY]: { v: 2, entries: { [KEY_720]: { tune: bad, at: 1, ms: 1 } } },
+  });
+  const h = makeCtx({ storage });
+  await h.HdrRife.ensureRT(makeDevice(), 1280, 720);
+  assert.equal(h.tuneCalls.length, 1, '坏条目必须触发重调');
+  assert.equal(h.rtCalls[0].convTune.slab, 12, '应使用新调优结果而非坏条目');
+  await flush();
+  assert.equal(storage.data[STORAGE_KEY].entries[KEY_720].tune.slab, 12);
+});
+
+test('调优抛错：回退默认内核继续初始化；本会话不再重试同键', async () => {
+  const storage = makeStorage();
+  let tuneCalls = 0;
+  const h = makeCtx({
+    storage,
+    tuneConvRB: async () => { tuneCalls++; throw new Error('boom'); },
+  });
+  const device = makeDevice();
+  const rt = await h.HdrRife.ensureRT(device, 1280, 720);
+  assert.ok(rt, '调优失败不得让 ensureRT 失败');
+  assert.equal(h.rtCalls[0].convTune, undefined, '失败时不应传 convTune');
+  assert.ok(h.hasLog('warn', '调优失败'));
+  await flush();
+  assert.equal(storage.writes.length, 0, '失败不应写缓存');
+  // destroy 后同键重建：内存里的失败标记仍生效，不再重试
+  h.HdrRife.destroy();
+  await h.HdrRife.ensureRT(device, 1280, 720);
+  assert.equal(tuneCalls, 1, '同键失败本会话只尝试一次');
+  assert.equal(h.rtCalls.length, 2);
+  assert.equal(h.rtCalls[1].convTune, undefined);
+});
+
+test('dataset.rifeTune=0 禁用调优：直接默认内核', async () => {
+  const storage = makeStorage();
+  const h = makeCtx({ storage, dataset: { rifeTune: '0' } });
+  await h.HdrRife.ensureRT(makeDevice(), 1280, 720);
+  assert.equal(h.tuneCalls.length, 0);
+  assert.equal(h.rtCalls[0].convTune, undefined);
+  assert.ok(h.hasLog('info', '调优已禁用'));
+});
+
+test('调优超时（dataset.rifeTuneTimeout）：中止并回退默认内核', async () => {
+  const storage = makeStorage();
+  let stopped = false;
+  const h = makeCtx({
+    storage,
+    dataset: { rifeTuneTimeout: '25' },
+    tuneConvRB: (dev, opts) => new Promise((resolve) => {
+      const tick = () => {
+        if (opts.shouldStop && opts.shouldStop()) { stopped = true; resolve(null); return; }
+        setTimeout(tick, 5);
+      };
+      tick();
+    }),
+  });
+  const t0 = performance.now();
+  const rt = await h.HdrRife.ensureRT(makeDevice(), 1280, 720);
+  assert.ok(rt, '超时后仍应返回可用 RT');
+  assert.equal(h.rtCalls[0].convTune, undefined);
+  assert.ok(h.hasLog('warn', '调优超时'));
+  assert.ok(performance.now() - t0 < 2000, '不应等到默认 15s 超时');
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(stopped, true, '超时后 tuneConvRB 应通过 shouldStop 收到中止信号');
+  await flush();
+  assert.equal(storage.writes.length, 0, '超时结果不缓存');
+});
+
+test('设备无 subgroups：sg 变体降级并重新验算 shared 内存', async () => {
+  // 非 sg 版本 shared = 8*612*2 + 4*8*9*4 = 10944 ≤ 16384 → 可降级使用
+  const tune = { coc: 4, slab: 8, wgx: 16, wgy: 8, sg: true, w4: true, v2: true };
+  const h = makeCtx({ tuneConvRB: async () => tune });
+  await h.HdrRife.ensureRT(makeDevice({ subgroups: false }), 1280, 720);
+  assert.deepEqual(h.rtCalls[0].convTune, { coc: 4, slab: 8, sg: false, w4: true, v2: true, wgx: 16 });
+  // coc4/slab12/wgx16/wgy8/w4 的 sg 变体（shared=14688）降级后 16416 > 16384 → 整条丢弃
+  const h2 = makeCtx({
+    tuneConvRB: async () => ({ coc: 4, slab: 12, wgx: 16, wgy: 8, sg: true, w4: true, v2: true }),
+  });
+  await h2.HdrRife.ensureRT(makeDevice({ subgroups: false }), 1280, 720);
+  assert.equal(h2.rtCalls[0].convTune, undefined);
+});
+
+test('v4 条目：shared 超限丢弃重调；无 subgroups 设备仍保留 v4（不依赖广播）', async () => {
+  // v4 coc4/slab20/wgx16/wgy8：shared = 20*18*18*4 = 25920 > 16384 → 丢弃重调
+  const badV4 = { v4: true, coc: 4, slab: 20, wgx: 16, wgy: 8 };
+  const storage = makeStorage({
+    [STORAGE_KEY]: { v: 2, entries: { [KEY_720]: { tune: badV4, at: 1, ms: 1 } } },
+  });
+  const h = makeCtx({ storage });
+  await h.HdrRife.ensureRT(makeDevice(), 1280, 720);
+  assert.equal(h.tuneCalls.length, 1, '坏 v4 条目必须触发重调');
+  assert.equal(h.rtCalls[0].convTune.v4, true);
+  assert.equal(h.rtCalls[0].convTune.slab, 12);
+  // 无 subgroups：v4 不是 sg 变体，不应被降级/丢弃
+  const h2 = makeCtx({ tuneConvRB: async () => GOOD_TUNE });
+  await h2.HdrRife.ensureRT(makeDevice({ subgroups: false }), 1280, 720);
+  assert.deepEqual(h2.rtCalls[0].convTune, { v4: true, coc: 4, slab: 12, wgx: 16, s2: { coc: 8, w4: true } });
+  // 旧版本号（v1）缓存整体失效：重新调优
+  const old = makeStorage({ [STORAGE_KEY]: { v: 1, entries: { [KEY_720]: { tune: GOOD_TUNE, at: 1, ms: 1 } } } });
+  const h3 = makeCtx({ storage: old });
+  await h3.HdrRife.ensureRT(makeDevice(), 1280, 720);
+  assert.equal(h3.tuneCalls.length, 1, 'v1 缓存应失效（调优器/变体表变更）');
+});
+
+test('无 chrome.storage 也能工作（本会话现调，不持久化）', async () => {
+  const h = makeCtx({ storage: null });
+  const rt = await h.HdrRife.ensureRT(makeDevice(), 1280, 720);
+  assert.ok(rt);
+  assert.equal(h.tuneCalls.length, 1);
+  assert.equal(h.rtCalls[0].convTune.coc, 4);
+});
+
+test('缓存条目上限 8：超出按时间淘汰最旧', async () => {
+  const storage = makeStorage();
+  const h = makeCtx({ storage });
+  const device = makeDevice();
+  const widths = [1280, 1264, 1248, 1232, 1216, 1200, 1184, 1168, 1152, 1136];
+  for (const w of widths) await h.HdrRife.ensureRT(device, w, 720);
+  await flush();
+  const entries = storage.data[STORAGE_KEY].entries;
+  const keys = Object.keys(entries);
+  assert.equal(keys.length, 8, '最多保留 8 条');
+  assert.ok(!keys.some((k) => k.endsWith('|' + (1280 / 16) + 'x45')), '最旧的 1280 条目应被淘汰');
+  assert.ok(keys.some((k) => k.endsWith('|' + (1136 / 16) + 'x45')), '最新条目应保留');
+  assert.ok(keys.every((k) => k.startsWith('amd:rdna-2|96x96|')), '键含适配器与模型通道');
+});
+
+test('源码锚点：controller 申请 subgroups/timestamp-query；tuneConvRB 支持 shouldStop', () => {
+  const ctl = fs.readFileSync(path.join(ROOT, 'src/content/controller.js'), 'utf8');
+  assert.ok(/if \(adapter\.features\.has\('subgroups'\)\) requiredFeatures\.push\('subgroups'\)/.test(ctl));
+  assert.ok(/if \(adapter\.features\.has\('timestamp-query'\)\) requiredFeatures\.push\('timestamp-query'\)/.test(ctl));
+  assert.ok(/__hdrAdapterInfo = this\._adapterInfo/.test(ctl), 'device 上应挂适配器身份');
+  const rt = fs.readFileSync(path.join(ROOT, 'src/content/rife-rt.js'), 'utf8');
+  assert.ok(/async function tuneConvRB\(device, \{ ci, co, w16, h16, s2ci, shouldStop \}\)/.test(rt));
+  assert.ok(/shouldStop && shouldStop\(\)\) return null/.test(rt), '中止信号须有出口');
+});

@@ -1,27 +1,22 @@
 #!/usr/bin/env node
 /**
- * RIFE 帧插值 dispatch 占比量化（profileT 的 CLI 封装 + 分辨率缩放法 fallback）。
+ * RIFE 帧时分解：GPU 忙时 / 吞吐 / 墙钟三口径 + 逐 pass 时间戳。
  *
- * 为什么单独一个工具：tools/perf-frames.js 只测主管线着色器，RIFE framegen
- * 不在其覆盖内；而「AMD 上瓶颈是 dispatch 提交开销而非 ALU」目前只有融合
- * 实验的真机反证（unfused 21.5ms vs 融合 37.8ms），没有逐阶段数字。
+ * 2026-12-15 重测修正（见 docs/rife-perf-retest-2026-12-15.md）：
+ *   - GPU 忙时：runPairTimed 用 pass 级时间戳夹住 RIFE 自己的 compute pass
+ *     （trunk 起 → head 止），只含 RIFE 的 GPU 执行时间；
+ *   - 吞吐：连发 12 个 runPair 再 await 的总墙钟 / 12（摊薄同步往返，期望每帧成本）；
+ *   - 墙钟：runPair + await onSubmittedWorkDone，含 ~2-4ms 同步唤醒往返与队列
+ *     前序（同帧主管线/中转/积压）—— 不能当 RIFE 算力，也不是 dispatch 开销；
+ *   - 逐 pass 分解：profileT（把生产单 pass 拆成多 pass 计时，量级参考）。
  *
- * 两种口径（按设备能力自动选择）：
- *   A. timestamp-query 可用 → 借 rife-rt.js 内置 profileT 逐 pass 计时，
- *      dispatch 占比 = (墙钟 − Σ阶段GPU) / 墙钟；
- *   B. timestamp-query 不可用（多数桌面驱动如此，本机实测即此）→ 分辨率缩放法：
- *      dispatch 数基本恒定（~15/帧）而 ALU 随像素数线性增长，跨
- *      640x352 / 1280x720 / 1920x1088（均 16 倍数，createRT 硬性要求）测
- *      submit→done 墙钟中位数 —— 若耗时增长远小于像素比（4.1× / 2.3×），
- *      dispatch/提交开销主导。实测（AMD RDNA2）：3.10 / 6.00 / 9.20ms，
- *      线性分解 dispatch 开销 ≈ 帧时的 40~55%。
+ * 关键：timestamp-query 必须显式写进 requestDevice({requiredFeatures}) ——
+ * device.features 只反映「已启用」特性。旧版没申请，tsOK 恒为 false，
+ * 只能退回墙钟缩放法并误把同步往返当 dispatch 开销。
  *
- * 诚实口径：
- *   - profileT 为计时把生产单 pass 拆成多 pass（barrier 行为有差异），
- *     阶段时间是量级参考，墙钟才是生产口径；
- *   - 每配置 12 次采样取中位数，波动 >10% 属正常。
+ * 无 timestamp-query 的设备：自动降级为吞吐/墙钟口径（不输出 dispatch 占比）。
  *
- * 用法：node tools/profile-rife.js [--res 1280x720] [--out report.json]
+ * 用法：node tools/profile-rife.js [--res 1280x720] [--out report.json] [--check]
  */
 'use strict';
 
@@ -53,7 +48,9 @@ window.__run = async () => {
     if (!adapter) return { skipped: '没有可用的 WebGPU adapter' };
     const f16 = adapter.features.has('shader-f16');
     if (!f16) return { skipped: '设备不支持 shader-f16' };
-    const device = await adapter.requestDevice({ requiredFeatures: ['shader-f16'] });
+    const req = ['shader-f16'];
+    if (adapter.features.has('timestamp-query')) req.push('timestamp-query');
+    const device = await adapter.requestDevice({ requiredFeatures: req });
     const info = adapter.info || {};
     const bin = Uint8Array.from(atob(${JSON.stringify(binB64)}), (c) => c.charCodeAt(0)).buffer;
     const manifest = ${JSON.stringify(manifest)};
@@ -92,23 +89,45 @@ window.__run = async () => {
         w: W, h: H, weightsBin: bin, weightsManifest: manifest,
         textureInput: true, textureOutput: true, sparseRefine: true,
       });
-      // warmup：管线编译 + 权重上传不落进测量窗口
+      // warmup：管线编译 + 权重上传 + 时钟预热不落进测量窗口
       rtOne.prepPair(texA, texB);
       rtOne.runT(0.5, outTex);
+      for (let i = 0; i < 4; i++) rtOne.runPair(texA, texB, 0.5, outTex);
       await device.queue.onSubmittedWorkDone();
 
+      // 1) 吞吐：连发 12 个 runPair 再 await（摊薄同步往返）
+      const tp = [];
+      for (let r = 0; r < 5; r++) {
+        const s = performance.now();
+        for (let k = 0; k < 12; k++) rtOne.runPair(texA, texB, 0.5, outTex);
+        await device.queue.onSubmittedWorkDone();
+        tp.push((performance.now() - s) / 12);
+      }
+
+      // 2) GPU 忙时：pass 级时间戳（只含 RIFE 自己的 compute pass）
+      const gpu = [];
+      if (tsOK && rtOne.runPairTimed) {
+        for (let i = 0; i < 8; i++) {
+          const g = await rtOne.runPairTimed(texA, texB, 0.5, outTex).gpuMs;
+          if (typeof g === 'number' && Number.isFinite(g)) gpu.push(g);
+        }
+      }
+
+      // 3) 墙钟：submit→done（含同步唤醒往返与队列前序，仅作对照/兜底）
       const wall = [];
-      const stageTimes = [];
-      const N = 12;
-      for (let i = 0; i < N; i++) {
-        rtOne.prepPair(texA, texB);
+      for (let i = 0; i < 12; i++) {
         const t0 = performance.now();
-        rtOne.runT(0.5, outTex);
+        rtOne.runPair(texA, texB, 0.5, outTex);
         await device.queue.onSubmittedWorkDone();
         wall.push(performance.now() - t0);
-        if (tsOK) {
+      }
+
+      // 4) 逐 pass 分解（profileT：单 pass 拆多 pass，量级参考）
+      const stageTimes = [];
+      if (tsOK) {
+        for (let i = 0; i < 3; i++) {
           const prof = await rtOne.profileT(texA, texB, 0.5, outTex);
-          if (typeof prof === 'string') {
+          if (typeof prof === 'string' && prof.includes('ms')) {
             const parts = prof.split(' · ').map((s) => {
               const m = s.match(/^([\\w]+): ([\\d.]+)ms$/);
               return m ? { name: m[1], ms: parseFloat(m[2]) } : null;
@@ -117,25 +136,30 @@ window.__run = async () => {
           }
         }
       }
-      const entry = { res: W + 'x' + H, wallMed: med(wall),
-        wallSamples: wall.map((v) => Math.round(v * 10) / 10) };
+      const entry = {
+        res: W + 'x' + H,
+        gpuMed: gpu.length ? med(gpu) : null,
+        gpuSamples: gpu.map((v) => Math.round(v * 100) / 100),
+        throughputMed: med(tp),
+        wallMed: med(wall),
+        wallSamples: wall.map((v) => Math.round(v * 10) / 10),
+      };
       if (stageTimes.length) {
         const names = stageTimes[0].map((p) => p.name);
         const stageMed = {};
-        stageTimes.forEach((run) => run.forEach((p) => {
-          stageMed[p.name] = stageMed[p.name] ? (stageMed[p.name] + p.ms) / 2 : p.ms;
-        }));
-        const sumStages = Object.values(stageMed).reduce((a, b) => a + b, 0);
+        names.forEach((n) => {
+          const vals = stageTimes.map((run) => { const f = run.find((p) => p.name === n); return f ? f.ms : 0; });
+          stageMed[n] = med(vals);
+        });
         entry.stageMed = stageMed;
-        entry.sumStages = sumStages;
-        entry.dispatchShare = Math.max(0, (entry.wallMed - sumStages) / entry.wallMed * 100);
+        entry.sumStages = Object.values(stageMed).reduce((a, b) => a + b, 0);
         entry.dispatchCount = names.length;
       }
       results.push(entry);
       rtOne.destroy(); texA.destroy(); texB.destroy(); outTex.destroy();
     }
     device.destroy();
-    return { skipped: null, mode: tsOK ? 'timestamp-query' : 'resolution-scaling',
+    return { skipped: null, mode: tsOK ? 'timestamp-query' : 'throughput-wall',
       device: { vendor: info.vendor || '', architecture: info.architecture || '' }, results };
   } catch (e) {
     return { error: e && e.message ? e.message : String(e) };
@@ -146,10 +170,7 @@ window.__run = async () => {
 
 (async () => {
   const args = parseArgs();
-  // 主分辨率 + 低/高两档：timestamp 可用时首档出逐阶段分解；不可用时三档
-  // 墙钟做缩放法判读（dispatch 数恒定 vs ALU 随像素线性增长的斜率分离）
-  // 主分辨率 + 低/高两档（均 16 倍数 —— createRT 硬性要求）：
-  // 640x352（像素 ≈ 720p 的 1/4.1）与 1920x1088（≈ 2.3×），做缩放法斜率分离
+  // 主分辨率 + 低/高两档（均 16 倍数 —— createRT 硬性要求）：看吞吐随像素的缩放
   const resList = [args.res, '640x352', '1920x1088'].filter(
     (r, i, a) => a.indexOf(r) === i);
   const run = await runInChrome(
@@ -158,13 +179,17 @@ window.__run = async () => {
   if (run.error) { console.log('FAIL：' + run.error); process.exit(1); }
   print(run, args);
   // Phase 3：CI 阈值模式（本机口径，可用 RIFE_PERF_MAX_MS 覆盖）。
-  //   全链墙钟中位数超阈即失败 —— 任何让 RIFE 变慢的改动在这里现形。
+  //   优先用 GPU 忙时（pass 时间戳，只含 RIFE 自身）；无时间戳时退回吞吐。
+  //   任何让 RIFE 变慢的改动在这里现形。
   if (args.check) {
     const maxMs = Number(process.env.RIFE_PERF_MAX_MS || 7.0);
     const primary = run.results[0];
     if (!primary) { console.log('FAIL：无可评估的主分辨率结果'); process.exit(1); }
-    const ok = primary.wallMed <= maxMs;
-    console.log(`CI 阈值: ${primary.res} 全链中位 ${primary.wallMed.toFixed(2)}ms ≤ ${maxMs}ms ${ok ? 'PASS' : 'FAIL'}`);
+    const useGpu = primary.gpuMed != null;
+    const value = useGpu ? primary.gpuMed : primary.throughputMed;
+    const label = useGpu ? 'GPU 忙时' : '吞吐';
+    const ok = value <= maxMs;
+    console.log(`CI 阈值: ${primary.res} ${label}中位 ${value.toFixed(2)}ms ≤ ${maxMs}ms ${ok ? 'PASS' : 'FAIL'}`);
     if (!ok) process.exit(1);
   }
 })().catch((e) => { console.log('FAIL：' + e.message); process.exit(1); });
@@ -176,45 +201,29 @@ function print(run, args) {
   console.log('');
   for (const r of run.results) {
     console.log('## ' + r.res);
+    console.log('- GPU 忙时中位（pass 时间戳）: ' + (r.gpuMed == null
+      ? '不可用（设备无 timestamp-query）' : r.gpuMed.toFixed(2) + 'ms'));
+    console.log('- 吞吐中位（连发/摊薄同步）: ' + r.throughputMed.toFixed(2) + 'ms');
+    console.log('- submit→await 墙钟中位: ' + r.wallMed.toFixed(2) + 'ms（含同步往返与队列前序，不是算力）');
     if (r.stageMed) {
+      console.log('');
       console.log('| 阶段 | GPU ms |');
       console.log('|------|--------|');
       for (const [name, ms] of Object.entries(r.stageMed)) {
         console.log('| ' + name + ' | ' + ms.toFixed(3) + ' |');
       }
-      console.log('| **Σ 阶段合计** | **' + r.sumStages.toFixed(3) + '** |');
+      console.log('| **Σ 逐 pass 合计** | **' + r.sumStages.toFixed(3) + '** |');
       console.log('');
-      console.log('submit→done 墙钟中位数: ' + r.wallMed.toFixed(2) + 'ms');
-      console.log('dispatch 占比 ≈ ' + r.dispatchShare.toFixed(1) + '%（dispatch 数 ' + r.dispatchCount + '）');
-    } else {
-      console.log('submit→done 墙钟中位数: ' + r.wallMed.toFixed(2) + 'ms（样本 ' +
-        r.wallSamples.join(', ') + '）');
+      console.log('逐 pass 合计（单 pass 拆多 pass 的计时，量级参考；dispatch 数 ' + r.dispatchCount + '）');
     }
     console.log('');
   }
-  if (run.mode === 'resolution-scaling' && run.results.length >= 3) {
-    const wLo = run.results.find((r) => r.res === '640x352');
-    const w720 = run.results.find((r) => r.res === '1280x720');
-    const wHi = run.results.find((r) => r.res === '1920x1088');
-    if (wLo && w720 && wHi) {
-      const tRatio = w720.wallMed / wLo.wallMed;      // 像素 ×4.1
-      const hRatio = wHi.wallMed / w720.wallMed;      // 像素 ×2.3
-      console.log('缩放法判读：720p/640p 耗时比 ' + tRatio.toFixed(2) + '（像素比 4.1×）；' +
-        '1088p/720p 耗时比 ' + hRatio.toFixed(2) + '（像素比 2.3×）');
-      if (tRatio < 2 && hRatio < 1.6) {
-        console.log('结论: 耗时增长远小于像素增长 —— dispatch/提交开销主导，继续压 launch 的 ROI 高。');
-      } else {
-        console.log('结论: 耗时随像素明显增长 —— ALU/带宽主导，融合/量化类优化 ROI 更高。');
-      }
-    }
-  } else if (run.results[0] && run.results[0].dispatchShare !== undefined) {
-    const d = run.results[0].dispatchShare;
-    if (d > 50) {
-      console.log('结论: dispatch/提交开销主导 —— 继续压 launch 的 ROI 高（半速已摊销 2×，');
-      console.log('      其余只能减 dispatch 数或降分辨率/降通道）。');
-    } else {
-      console.log('结论: ALU/带宽主导 —— 融合/量化类优化 ROI 高于继续压 launch。');
-    }
+  if (run.mode === 'timestamp-query') {
+    console.log('结论: 耗时主体是 GPU 执行本身（GPU 忙时≈吞吐）；墙钟多出的是同步唤醒往返与队列前序，');
+    console.log('      不是 dispatch 开销（见 docs/rife-perf-retest-2026-12-15.md §2.3/§2.5）。');
+  } else {
+    console.log('提示: 设备无 timestamp-query，只有吞吐/墙钟口径；墙钟含同步往返与队列前序，');
+    console.log('      不能据此推断 dispatch 占比。');
   }
   if (args.outFile) {
     fs.writeFileSync(args.outFile, JSON.stringify(run, null, 2), 'utf8');
