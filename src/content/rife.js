@@ -315,17 +315,31 @@ async function ensureConvTune(device, w, h, manifest) {
 
 // 初始化 RT（懒加载；按「device + 尺寸」键控 —— 两者任一变化都必须重建：
 // 管线几何在 createRT 时写死，旧实例对不上新纹理会只写左上角/报校验错）
+// ★ 2.2.6：真实站点常有多个 <video>（主视频 + 预览/小窗，尺寸各异）同时走
+//   RIFE。旧实现只保留全局唯一 rt：不同尺寸互相替换，且单飞 promise 也被覆盖；
+//   现按 (device, 尺寸) 缓存最多 RT_CACHE_MAX 个，同键单飞按 flight 表跟踪。
+const RT_CACHE_MAX = 2;
+let _rtCache = [];            // [{ device, key, rt }] 多尺寸并存（LRU 淘汰）
+const _initFlights = [];      // [{ device, key, promise }] 同键单飞（不同尺寸可并行）
+
 async function ensureRT(device, w, h) {
   const key = w + 'x' + h;
   if (_rt && _rtDevice === device && _rtKey === key) return _rt;
+  for (const e of _rtCache) {
+    if (e.device === device && e.key === key) {
+      _rt = e.rt; _rtKey = key; _rtDevice = device;
+      return e.rt;
+    }
+  }
   if (_initPromise && _initDevice === device && _initKey === key) return _initPromise;
+  for (const f of _initFlights) if (f.device === device && f.key === key) return f.promise;
   // 失败退避：权重/编译错误不应每帧重试刷屏
   if (_initFailedAt && performance.now() - _initFailedAt < INIT_RETRY_MS) return null;
 
   _initKey = key;
   _initDevice = device;
-  _initPromise = (async () => {
-    const prev = _rt;
+  const flight = { device, key, promise: null };
+  const promise = (async () => {
     try {
       _f16Supported = detectF16(device);
       if (!_f16Supported) {
@@ -344,22 +358,33 @@ async function ensureRT(device, w, h) {
         sparseRefine: true,
         convTune: convTune || undefined,
       });
+      // 入缓存：剔除同键旧项、换 device 的失效项，超出上限按最旧淘汰
+      const dropped = [];
+      _rtCache = _rtCache.filter((e) => {
+        if (e.device === device && e.key === key) { dropped.push(e); return false; }
+        if (e.device !== device) { dropped.push(e); return false; }
+        return true;
+      });
+      _rtCache.push({ device, key, rt });
+      while (_rtCache.length > RT_CACHE_MAX) dropped.push(_rtCache.shift());
       _rt = rt;
       _rtKey = key;
       _rtDevice = device;
       _initFailedAt = 0;
       _initFailLogged = false;
-      // 旧实例在新实例建成后才释放：新构建失败时仍可回用旧实例。
-      // 销毁排队到队列静默之后 —— 在途 submit 可能还在采样它的缓冲。
-      if (prev && prev !== rt) {
-        const release = () => { try { prev.destroy(); } catch {} };
-        if (device.queue.onSubmittedWorkDone) {
+      // 旧实例在新实例建成后、队列静默后释放（destroy 掉的纹理可能仍被
+      // 在途 submit 引用，Dawn 会报 Destroyed texture used in a submit）。
+      for (const old of dropped) {
+        if (!old || !old.rt || old.rt === rt) continue;
+        const oldRt = old.rt;
+        const release = () => { try { oldRt.destroy(); } catch {} };
+        if (old.device === device && device.queue.onSubmittedWorkDone) {
           device.queue.onSubmittedWorkDone().then(release).catch(release);
         } else release();
       }
       return rt;
     } catch (e) {
-      _rt = null; _rtKey = ''; _rtDevice = null;
+      if (_rtKey === key && _rtDevice === device) { _rt = null; _rtKey = ''; _rtDevice = null; }
       _initFailedAt = performance.now();
       if (!_initFailLogged) {
         _initFailLogged = true;
@@ -367,11 +392,18 @@ async function ensureRT(device, w, h) {
           + 's 后重试（本窗口内用帧混合）:', e && e.message ? e.message : String(e));
       }
       return null;
-    } finally {
-      _initPromise = null;
     }
   })();
-  return _initPromise;
+  flight.promise = promise;
+  _initFlights.push(flight);
+  _initPromise = promise;
+  const finish = () => {
+    const i = _initFlights.indexOf(flight);
+    if (i >= 0) _initFlights.splice(i, 1);
+    if (_initPromise === promise) _initPromise = null;
+  };
+  promise.then(finish, finish);
+  return promise;
 }
 
 // 中间帧纹理退役队列：尺寸变化时旧 mid 不能立即销毁 —— 渲染管线每帧的
@@ -456,8 +488,11 @@ function gpuProbeWallMode() {
 }
 
 // prepPair + runT（每对帧调用一次 trunk + 一次 head）
-async function generateMid(device, prevTex, currTex, w, h) {
-  const mid = ensureMidTex(device, w, h);
+// ★ 2.2.6：outTex 由调用方（每个 VideoRenderer）持有并传入 —— 多视频并存时
+//   各自写自己的 mid 输出纹理，不再共用全局 _midTex 导致互相销毁/覆盖。
+//   未传时保持旧行为（ensureMidTex 全局复用，兼容单视频调用方与单测）。
+async function generateMid(device, prevTex, currTex, w, h, outTex) {
+  const mid = outTex || ensureMidTex(device, w, h);
   try {
     const rt = await ensureRT(device, w, h);   // ★ 必须在 try 内：初始化失败要能降级
     if (!rt) return null;
@@ -516,7 +551,16 @@ async function generateMid(device, prevTex, currTex, w, h) {
 }
 
 function destroy() {
-  if (_rt) { try { _rt.destroy(); } catch {} _rt = null; }
+  const seen = new Set();
+  const drop = (rt) => {
+    if (!rt || seen.has(rt)) return;
+    seen.add(rt);
+    try { rt.destroy(); } catch {}
+  };
+  if (_rt) { drop(_rt); _rt = null; }
+  for (const e of _rtCache) drop(e.rt);
+  _rtCache = [];
+  _initFlights.length = 0;
   if (_midTex) { try { _midTex.destroy(); } catch {} _midTex = null; }
   _rtKey = '';
   _rtDevice = null;

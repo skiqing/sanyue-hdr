@@ -173,6 +173,7 @@ class VideoRenderer {
     //   videoTexture，也从 <video> 直接拷），并保证 prev 真的是上一帧而不是刚拷的当前帧。
     this._rifePrevTex = null;
     this._rifeCurrTex = null;
+    this._rifeOutTex = null;  // ★ 2.2.6：每渲染器自持的 mid 输出纹理（多视频并存互不销毁）
     this._rifeTexW = 0;
     this._rifeTexH = 0;
     this._rifeHasPrev = false;
@@ -1527,7 +1528,8 @@ class VideoRenderer {
     //   不进画面；非降采样时内容 = 源尺寸（高补齐行由两段式拷贝填充）。
     this._rifeContentW = factor < 1 ? Math.floor(w * factor) : w;
     this._rifeContentH = factor < 1 ? Math.floor(h * factor) : h;
-    if (this._rifePrevTex && this._rifeCurrTex && this._rifeTexW === texW && this._rifeTexH === texH) return;
+    if (this._rifePrevTex && this._rifeCurrTex && this._rifeOutTex
+        && this._rifeTexW === texW && this._rifeTexH === texH) return;
     for (const key of ['_rifePrevTex', '_rifeCurrTex']) {
       if (this[key]) { try { this[key].destroy(); } catch {} }
       this[key] = this.device.createTexture({
@@ -1541,6 +1543,32 @@ class VideoRenderer {
           GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
       });
     }
+    // ★ 2.2.6：mid 输出纹理改为每渲染器自持（经 generateMid 的 outTex 传入）。
+    //   旧实现由 HdrRife 全局唯一 _midTex 复用：同一页面两个 <video>（主视频 +
+    //   预览/小窗）尺寸不同时，后生成的一路把前一路仍在渲染采样的 mid 销毁，
+    //   Dawn 报「Destroyed texture used in a submit」风暴 → 熔断回退帧混合。
+    const oldOut = this._rifeOutTex;
+    this._rifeOutTex = this.device.createTexture({
+      size: [texW, texH, 1],
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
+        GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT |
+        GPUTextureUsage.COPY_SRC,
+    });
+    // 旧纹理可能仍被在途 submit 采样：等队列静默再销毁
+    if (oldOut) {
+      const releaseOld = () => { try { oldOut.destroy(); } catch {} };
+      if (this.device.queue && this.device.queue.onSubmittedWorkDone) {
+        this.device.queue.onSubmittedWorkDone().then(releaseOld).catch(releaseOld);
+      } else releaseOld();
+    }
+    this._rifeMidTex = null;
+    this._rifeMidW = 0;
+    this._rifeMidH = 0;
+    this._rifeBindGroup = null;
+    this._rifeBindGroupTex = null;
+    this._rifeBindGroupTexW = 0;
+    this._rifeBindGroupTexH = 0;
     this._rifeTexW = texW;
     this._rifeTexH = texH;
     this._rifeHasPrev = false;   // 尺寸变化后上一帧失效
@@ -1658,7 +1686,7 @@ class VideoRenderer {
   }
 
   // 关闭 RIFE 插帧：作废 mid / 绑定组 / prev 与在途生成，渲染侧下一帧自然
-  //   退回原始帧。mid 纹理由 HdrRife 持有复用，这里只解除引用。
+  //   退回原始帧。mid 纹理由渲染器自持（_rifeOutTex），这里只解除引用。
   _closeRifeForFpsCap() {
     this._rifeMidTex = null;
     this._rifeMidW = 0;
@@ -1819,7 +1847,7 @@ class VideoRenderer {
     // ★ 2.2.4：捕获生成代号 —— 在途期间被帧率上限关闭（或重置）时丢弃结果
     const rifeEpoch = this._rifeEpoch || 0;
     this._rifeBusy = true;
-    globalThis.HdrRife.generateMid(this.device, prevTex, currTex, this._rifeTexW, this._rifeTexH)
+    globalThis.HdrRife.generateMid(this.device, prevTex, currTex, this._rifeTexW, this._rifeTexH, this._rifeOutTex)
       .then((result) => {
         if (!result || !result.mid) return;
         if ((this._rifeEpoch || 0) !== rifeEpoch) return; // 已关闭/重置：丢弃在途 mid
@@ -3438,13 +3466,20 @@ class VideoRenderer {
       try { this._prevFrameTexture.destroy(); } catch {}
       this._prevFrameTexture = null;
     }
-    // ★ 阶段 4：RIFE 中间帧纹理清理
-    if (this._rifeMidTex) {
-      try { this._rifeMidTex.destroy(); } catch {}
-      this._rifeMidTex = null;
-    }
-    for (const key of ['_rifePrevTex', '_rifeCurrTex']) {
-      if (this[key]) { try { this[key].destroy(); } catch {} this[key] = null; }
+    // ★ 2.2.6：RIFE 纹理清理 —— mid 输出纹理归渲染器自持；在途 generateMid
+    //   可能仍引用它们，统一等队列静默再销毁（Dawn 不再报 Destroyed texture）。
+    this._rifeMidTex = null;
+    const rifeTexs = [this._rifeOutTex, this._rifePrevTex, this._rifeCurrTex].filter(Boolean);
+    this._rifeOutTex = null;
+    this._rifePrevTex = null;
+    this._rifeCurrTex = null;
+    const releaseRifeTexs = () => {
+      for (const t of rifeTexs) { try { t.destroy(); } catch {} }
+    };
+    if (rifeTexs.length) {
+      if (this.device && this.device.queue && this.device.queue.onSubmittedWorkDone) {
+        this.device.queue.onSubmittedWorkDone().then(releaseRifeTexs).catch(releaseRifeTexs);
+      } else releaseRifeTexs();
     }
     if (this.canvas && this.canvas.parentElement) {
       this.canvas.parentElement.removeChild(this.canvas);

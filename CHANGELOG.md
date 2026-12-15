@@ -8,6 +8,33 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [2.2.6] — 2026-12-15
+
+真实站点验收修复：同一页面存在多个不同尺寸 `<video>`（主视频 + 预览/小窗，
+B 站等站点常见）时，RIFE 全局单例运行时会互相替换/销毁对方的中间帧纹理，
+Dawn 报「Destroyed texture used in a submit」风暴，10s 内超过 8 次后被熔断
+回退帧混合。现改为多尺寸运行时缓存 + 每渲染器自持 mid 输出纹理。
+
+### 修复
+
+- **多视频/多尺寸 RIFE 共存（`rife.js` / `video.js`）**：
+  - `HdrRife.ensureRT` 由全局唯一运行时改为按 `(device, 尺寸)` 缓存，最多同时
+    保留 2 个实例（LRU，最旧实例等 `onSubmittedWorkDone` 队列静默后再销毁）；
+    同键并发初始化按 flight 表单飞，不同尺寸可并行初始化且互不覆盖。
+  - 中间帧输出纹理不再由 `HdrRife` 全局唯一 `_midTex` 复用：每个
+    `VideoRenderer` 在 `_ensureRifeTextures` 自持 `_rifeOutTex`，经
+    `generateMid(..., outTex)` 传入；未传时保持旧的 `ensureMidTex` 行为。
+    `video.js` 尺寸变化/销毁时旧纹理等队列静默后统一释放，不再触发
+    「Destroyed texture used in a submit」。
+  - 新增回归单测 `tools/test/rife-multivideo.test.js`（6 条：双尺寸并存不互相
+    销毁、同键单飞、LRU 淘汰、outTex 优先/回退、源码锚点）。
+- **真实站点验收（B 站公开视频页 + 本地双视频回归）**：全新 profile 首次
+  调优选 v4/s2 v4 → 生效；同 profile 热启动命中缓存；640×360 + 360×360 双视频
+  同时插帧均生效、无 GPU uncaptured error/熔断；重载后 40×23 与 23×23 两个
+  网格均命中缓存。15/15 PASS。
+
+---
+
 ## [2.2.5] — 2026-12-15
 
 RIFE conv0b（stride-2 3×3，48→96）内核 v4 优化：套用 convblock v4 的思路 ——
