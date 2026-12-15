@@ -550,6 +550,58 @@ async function generateMid(device, prevTex, currTex, w, h, outTex) {
   }
 }
 
+// ★ 2.2.8：一次 trunk + 多相位 head 生成一组中间帧（整数倍率，以及被
+//   「最高帧率」钳制后的小数相位都走这里）。outTexs 与 ts 一一对应，
+//   由调用方（每个 VideoRenderer）持有并传入，多视频并存互不覆盖。
+async function generateMids(device, prevTex, currTex, w, h, ts, outTexs) {
+  if (!Array.isArray(ts) || !ts.length || !Array.isArray(outTexs) || outTexs.length < ts.length) {
+    return null;
+  }
+  try {
+    const rt = await ensureRT(device, w, h);
+    if (!rt) return null;
+    const t0 = performance.now();
+    let timed = null;
+    if (rt.runPairMultiTimed && !gpuProbeWallMode()) {
+      timed = rt.runPairMultiTimed(prevTex, currTex, ts, outTexs);
+    } else if (rt.prepPair && rt.runT) {
+      rt.prepPair(prevTex, currTex);
+      for (let i = 0; i < ts.length; i++) rt.runT(ts[i], outTexs[i]);
+    } else if (ts.length === 1 && rt.runPair) {
+      rt.runPair(prevTex, currTex, ts[0], outTexs[0]);
+    } else {
+      throw new Error('rt has no multi-timestep path');
+    }
+    const wall = (device.queue.onSubmittedWorkDone
+      ? device.queue.onSubmittedWorkDone()
+      : Promise.resolve()).then(() => performance.now() - t0).catch(() => null);
+    const done = Promise.all([wall, timed ? timed.gpuMs : null])
+      .then(([wallMs, tsMs]) => (typeof tsMs === 'number' && Number.isFinite(tsMs) ? tsMs : wallMs))
+      .catch(() => null);
+    return {
+      mids: outTexs.slice(0, ts.length),
+      done: done.then((gpuMs) => {
+        if (rt.pollStatic) {
+          const sample = _fullStaticMode() || (_staticProbeTick++ & 1) === 0;
+          if (sample) {
+            rt.pollStatic().then((st) => {
+              if (st !== null) {
+                const skip = st && !staticSkipDisabled();
+                rt.setStatic(skip);
+                _noteFullStatic(skip);
+              }
+            }).catch(() => {});
+          }
+        }
+        return gpuMs;
+      }),
+    };
+  } catch (e) {
+    console.warn('[HDR Vision] RIFE 多相位生成失败，降级帧混合:', e.message);
+    return null;
+  }
+}
+
 function destroy() {
   const seen = new Set();
   const drop = (rt) => {
@@ -585,5 +637,5 @@ function isFullStatic() { return _fullStaticArmed; }
 
 // 暴露到全局（content script 非模块环境）
 if (typeof globalThis !== 'undefined') {
-  globalThis.HdrRife = { ensureRT, generateMid, destroy, isF16Supported, ensureMidTex, isFullStatic };
+  globalThis.HdrRife = { ensureRT, generateMid, generateMids, destroy, isF16Supported, ensureMidTex, isFullStatic };
 }

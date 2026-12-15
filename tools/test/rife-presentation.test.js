@@ -1,0 +1,473 @@
+'use strict';
+/**
+ * 2.2.8：倍率插帧 + 输出帧率上限的呈现调度回归。
+ *
+ * 语义：有效输出 outFps = min(源帧率 × rifeMultiplier, rifeMaxFps)，
+ *   mEff = outFps / 源帧率（被上限钳制后可为小数）。每对源帧按相位余数规划
+ *   输出槽位：相位 ∈ (0,1) 各生成一张 mid，落在 1 的边界是源帧 B。
+ *   呈现循环按输出周期抽槽，未到槽位的 rAF 拍不提交。
+ *
+ * 运行：node --test tools/test/*.test.js
+ */
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const ROOT = path.resolve(__dirname, '..', '..');
+const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+const videoSrc = read('src/content/video.js');
+const rifeSrc = read('src/content/rife.js');
+const rifeRtSrc = read('src/content/rife-rt.js');
+
+function loadRuntime() {
+  const noop = () => {};
+  class FakeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  }
+  const ctx = {
+    console: { log: noop, info: noop, warn: noop, error: noop },
+    Promise, Map, Set, WeakSet, WeakMap, Math, Object, Array, JSON,
+    String, Number, Boolean, Error, TypeError, Float32Array, Uint16Array, Uint8Array, Date,
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    performance: { now: () => 0 },
+    document: {
+      createElement: () => ({ style: {}, getContext: () => null }),
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      addEventListener: noop,
+      body: null,
+      documentElement: null,
+    },
+    window: {},
+    navigator: { platform: 'Win32', gpu: null },
+    MutationObserver: FakeObserver,
+    IntersectionObserver: FakeObserver,
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: noop,
+    GPUBufferUsage: {}, GPUShaderStage: {}, GPUMapMode: {},
+    VideoFrame: class { close() {} },
+  };
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  const bundle = [
+    '../shared/settings-schema.js', 'core.js', 'shaders.js', 'utils.js', 'tone-lut.js',
+    'shared-resources.js', 'base.js', 'video.js',
+  ].map((name) => read('src/content/' + name)).join('\n');
+  vm.runInContext(bundle + '\nthis.__R = { VideoRenderer };', ctx);
+  ctx.__R.ctx = ctx;
+  return ctx.__R;
+}
+
+function makeStub(R, overrides) {
+  const stub = Object.create(R.VideoRenderer.prototype);
+  Object.assign(stub, {
+    destroyed: false,
+    isRendering: true,
+    settings: { frameInterpolation: 2, rifeMultiplier: 2, rifeMaxFps: 60 },
+    _rifeDegraded: false,
+    _rifeFpsCapped: false,
+    hdrMode: 0,
+    _rifeCorsBlocked: false,
+    device: {},
+    video: { paused: false },
+    _rifeMidTex: null,
+    _rifeMidTexs: [],
+    _rifePrevTex: null,
+    _rifeHasPrev: false,
+    _rifeDrawKind: '',
+    _rifeDrawTex: null,
+    _rifeTexActive: false,
+    _rifeSrcTickAt: 0,
+    _rifeSrcTickSeq: 0,
+    _rifeMidPending: false,
+    _rifeMidShown: false,
+    _rifeEpoch: 0,
+    _rifeRafId: 0,
+    _rifeSrcBindGroup: null,
+    _rifeOutFps: 0,
+    _rifeOutPeriod: 0,
+    _rifeEffMul: 1,
+    _rifeOutCarry: 0,
+    _rifeSlots: [],
+    _rifeSlotIdx: 0,
+    _rifePairReady: false,
+    _rifePairTexB: null,
+    _rifeNextSlotAt: 0,
+    _rifeLateSlots: 0,
+    _rifeBgCache: [],
+    _srcFps: 0,
+    _mediaDtMin: 0,
+    draws: [],
+    _drawOnce(v) { this.draws.push({ kind: this._rifeDrawKind, tex: this._rifeDrawTex, v }); },
+    _ensureRifePresenter() { this.ensured = (this.ensured || 0) + 1; },
+  }, overrides || {});
+  return stub;
+}
+
+test('2.2.8 行为：源帧 tick 刷新目标、重置待呈现状态并拉起 rAF 呈现循环', () => {
+  const R = loadRuntime();
+  const stub = makeStub(R, { _mediaDtMin: 1 / 30 });
+  stub._rifeMidPending = true;
+  stub._rifeMidShown = true;
+  R.VideoRenderer.prototype._rifeOnSourceTick.call(stub, 1000);
+  assert.equal(stub._rifeSrcTickAt, 1000);
+  assert.equal(stub._rifeSrcTickSeq, 1, '每个源帧推进序号（在途结果以它判过期）');
+  assert.equal(stub._rifeMidPending, false, '上一轮 mid 不得在本轮源帧画面上出现');
+  assert.equal(stub._rifeMidShown, false);
+  assert.equal(stub.ensured, 1, '源帧 tick 必须确保 rAF 呈现循环在跑');
+  assert.equal(stub._rifeOutFps, 60, '30fps × 2× = 60fps');
+  assert.ok(Math.abs(stub._rifeOutPeriod - 1000 / 60) < 1e-6);
+  assert.equal(stub._rifeNextSlotAt, 1000, '首个输出槽锚定源帧 tick 时刻');
+});
+
+test('2.2.8 行为：正常源帧间隔保留 prev；>250ms 的暂停/seek 间隙整对作废', () => {
+  const R = loadRuntime();
+  const tick = R.VideoRenderer.prototype._rifeOnSourceTick;
+  const stub = makeStub(R, {
+    _rifePrevTex: { id: 'prev' }, _rifeMidTex: { id: 'mid' }, _rifeHasPrev: true,
+    _rifeSlots: [{ kind: 'source', tex: { id: 's' } }],
+  });
+  tick.call(stub, 1000);
+  tick.call(stub, 1033);
+  assert.equal(stub._rifeHasPrev, true, '正常源帧间隔不重置 prev');
+  assert.notEqual(stub._rifeMidTex, null, '正常源帧间隔不清 mid');
+
+  tick.call(stub, 1400); // gap 367ms
+  assert.equal(stub._rifeHasPrev, false, '跨暂停的旧 prev 不能用作插值')
+  assert.equal(stub._rifeMidTex, null);
+  assert.equal(stub._rifeMidPending, false);
+  assert.equal(stub._rifeMidShown, false);
+  assert.equal(stub._rifeSlots.length, 0, '旧槽位队列整对作废');
+  assert.equal(stub._rifeOutCarry, 0);
+  assert.equal(stub._rifeNextSlotAt, 1400, '恢复后首槽重新锚定当前源帧 tick');
+  assert.equal(stub._rifeEpoch, 1, '在途生成作废');
+});
+
+test('2.2.8 目标：有效输出 = min(源×倍率, 最高帧率)，上限钳制后有效倍率可为小数', () => {
+  const R = loadRuntime();
+  const upd = R.VideoRenderer.prototype._rifeUpdateTarget;
+  const cases = [
+    // [秒/帧, mul, limit, out, effMul]
+    [1 / 30, 2, 60, 60, 2],
+    [1 / 24, 2, 60, 48, 2],
+    [1 / 24, 3, 60, 60, 2.5],
+    [1 / 24, 4, 60, 60, 2.5],
+    [1 / 30, 3, 60, 60, 2],
+    [1 / 30, 4, 60, 60, 2],
+    [1 / 30, 2, 40, 40, 40 / 30],
+    [1 / 30, 2, 120, 60, 2],
+    [1 / 60, 2, 120, 120, 2],
+    [1 / 24, 2, 30, 30, 1.25],
+  ];
+  for (const [dt, mul, limit, out, eff] of cases) {
+    const stub = makeStub(R, { _mediaDtMin: dt, settings: { frameInterpolation: 2, rifeMultiplier: mul, rifeMaxFps: limit } });
+    const t = upd.call(stub);
+    assert.ok(t, `src=${Math.round(1 / dt)} mul=${mul} limit=${limit} 应有目标`);
+    assert.ok(Math.abs(stub._rifeOutFps - out) < 1e-6, `outFps ${out}`);
+    assert.ok(Math.abs(stub._rifeEffMul - eff) < 1e-6, `effMul ${eff}`);
+    assert.ok(Math.abs(stub._rifeOutPeriod - 1000 / out) < 1e-6);
+  }
+  // 源帧率达到上限（60fps 源 + 上限 60）→ 无目标（由 _rifeFpsCapGate 关闭）
+  const cappedSrc = makeStub(R, { _mediaDtMin: 1 / 60, settings: { frameInterpolation: 2, rifeMultiplier: 2, rifeMaxFps: 60 } });
+  assert.equal(upd.call(cappedSrc), null);
+  assert.equal(cappedSrc._rifeOutFps, 0);
+  // 上限无效/缺失 → 只用倍率
+  const noLimit = makeStub(R, { _mediaDtMin: 1 / 30, settings: { frameInterpolation: 2, rifeMultiplier: 3 } });
+  assert.equal(upd.call(noLimit).out, 90);
+  // 非法倍率回落 2×
+  const badMul = makeStub(R, { _mediaDtMin: 1 / 30, settings: { frameInterpolation: 2, rifeMultiplier: 'x', rifeMaxFps: 120 } });
+  assert.equal(upd.call(badMul).out, 60);
+  // mEff 变化时清空相位余数与旧槽位
+  const chg = makeStub(R, { _mediaDtMin: 1 / 30, _rifeEffMul: 3, _rifeOutCarry: 0.4, _rifeSlots: [{ kind: 'source' }], _rifeSlotIdx: 1 });
+  upd.call(chg);
+  assert.equal(chg._rifeOutCarry, 0, '有效倍率变化后相位重排');
+  assert.equal(chg._rifeSlots.length, 0);
+  assert.equal(chg._rifeSlotIdx, 0);
+});
+
+test('2.2.8 相位规划：整数倍率等分；小数倍率按余数交替并保持平均帧数', () => {
+  const R = loadRuntime();
+  const plan = R.VideoRenderer.prototype._planRifePair;
+
+  // 2×：每对 [mid 0.5, source]
+  const s2 = makeStub(R);
+  const p2a = plan.call(s2, 2);
+  assert.deepEqual([...p2a.entries.map((e) => e.type)], ['mid', 'source']);
+  assert.deepEqual([...p2a.phases], [0.5]);
+  s2._rifeOutCarry = p2a.carry;
+  const p2b = plan.call(s2, 2);
+  assert.deepEqual([...p2b.phases], [0.5], '2× 每对相位稳定不变');
+
+  // 3×：每对 [mid 1/3, mid 2/3, source]
+  const s3 = makeStub(R);
+  const p3 = plan.call(s3, 3);
+  assert.deepEqual([...p3.entries.map((e) => e.type)], ['mid', 'mid', 'source']);
+  assert.ok(Math.abs(p3.phases[0] - 1 / 3) < 1e-9 && Math.abs(p3.phases[1] - 2 / 3) < 1e-9);
+
+  // 4×：每对 3 张 mid + source
+  const s4 = makeStub(R);
+  const p4 = plan.call(s4, 4);
+  assert.deepEqual([...p4.phases.map((v) => Math.round(v * 100) / 100)], [0.25, 0.5, 0.75]);
+  assert.equal(p4.entries.length, 4);
+  assert.equal(p4.entries[3].type, 'source');
+
+  // 2.5×（24×3 被上限 60 钳制）：交替 2 槽 / 3 槽，2 对共 5 槽
+  const s25 = makeStub(R);
+  const seq = [];
+  for (let i = 0; i < 4; i++) {
+    const p = plan.call(s25, 2.5);
+    seq.push([...p.entries.map((e) => (e.type === 'source' ? 'S' : Math.round(e.phase * 10) / 10))]);
+    s25._rifeOutCarry = p.carry;
+  }
+  assert.deepEqual(seq[0], [0.4, 0.8]);
+  assert.deepEqual(seq[1], [0.2, 0.6, 'S']);
+  assert.deepEqual(seq[2], [0.4, 0.8], '2 对（5 槽）后回到同一相位');
+  assert.deepEqual(seq[3], [0.2, 0.6, 'S']);
+
+  // 1.333×（30×2 被上限 40 钳制）：4 槽 / 3 对
+  const s13 = makeStub(R);
+  const seq13 = [];
+  for (let i = 0; i < 3; i++) {
+    const p = plan.call(s13, 40 / 30);
+    seq13.push([...p.entries.map((e) => (e.type === 'source' ? 'S' : Math.round(e.phase * 100) / 100))]);
+    s13._rifeOutCarry = p.carry;
+  }
+  assert.deepEqual(seq13[0], [0.75]);
+  assert.deepEqual(seq13[1], [0.5]);
+  assert.deepEqual(seq13[2], [0.25, 'S'], '3 对共 4 槽 => 平均 4/3 输出');
+});
+
+test('2.2.8 行为：按输出周期抽槽——未到槽位不提交，描述符消费完回退延迟源帧', () => {
+  const R = loadRuntime();
+  const present = R.VideoRenderer.prototype._rifePresentTick;
+  const mid = { id: 'mid0' };
+  const srcB = { id: 'srcB' };
+  const prev = { id: 'prev' };
+  const stub = makeStub(R, {
+    _rifeOutPeriod: 1000 / 60,
+    _rifePrevTex: prev,
+    _rifeHasPrev: true,
+    _rifeSlots: [{ kind: 'mid', tex: mid }, { kind: 'source', tex: srcB }],
+    _rifeSlotIdx: 0,
+  });
+
+  present.call(stub, 100);
+  assert.equal(stub.draws.length, 1);
+  assert.equal(stub.draws[0].kind, 'mid');
+  assert.equal(stub.draws[0].tex, mid);
+  assert.ok(Math.abs(stub._rifeNextSlotAt - (100 + 1000 / 60)) < 1e-6);
+
+  present.call(stub, 105); // 未到下一个槽位（+16.67ms）→ 不提交
+  assert.equal(stub.draws.length, 1, '未到输出槽位的 rAF 拍必须跳过提交');
+
+  present.call(stub, 118);
+  assert.equal(stub.draws.length, 2);
+  assert.equal(stub.draws[1].kind, 'source');
+  assert.equal(stub.draws[1].tex, srcB);
+
+  present.call(stub, 135); // 描述符已消费完 → 兜底延迟源帧 prev
+  assert.equal(stub.draws.length, 3);
+  assert.equal(stub.draws[2].kind, 'source');
+  assert.equal(stub.draws[2].tex, prev);
+
+  // 落后超过 1.5 个周期：对齐当前槽，计 lateSlots，不补画
+  const late = makeStub(R, {
+    _rifeOutPeriod: 10, _rifeNextSlotAt: 100, _rifePrevTex: prev, _rifeHasPrev: true,
+  });
+  present.call(late, 200);
+  assert.equal(late.draws.length, 1);
+  assert.equal(late._rifeLateSlots, 1);
+  assert.ok(late._rifeNextSlotAt > 200 && late._rifeNextSlotAt <= 211);
+});
+
+test('2.2.8 行为：暂停/未启用/上限关闭时呈现拍不画（不空转提交）', () => {
+  const R = loadRuntime();
+  const present = R.VideoRenderer.prototype._rifePresentTick;
+  const paused = makeStub(R, { video: { paused: true }, _rifeMidTex: { id: 'mid' }, _rifeOutPeriod: 16 });
+  present.call(paused, 100);
+  assert.equal(paused.draws.length, 0, '暂停不再提交帧');
+
+  const blend = makeStub(R, { settings: { frameInterpolation: 1 }, _rifeMidTex: { id: 'mid' }, _rifeOutPeriod: 16 });
+  present.call(blend, 100);
+  assert.equal(blend.draws.length, 0, '非 RIFE 模式不跑呈现循环');
+
+  const capped = makeStub(R, { _rifeFpsCapped: true, _rifeMidTex: { id: 'mid' }, _rifeOutPeriod: 16 });
+  present.call(capped, 100);
+  assert.equal(capped.draws.length, 0, '帧率上限关闭后不跑呈现循环');
+});
+
+test('2.2.8 行为：绘制纹理选择——槽位指定纹理 / 延迟源帧 / 无 prev 回退实时帧', () => {
+  const R = loadRuntime();
+  const pick = R.VideoRenderer.prototype._rifeFrameTexForDraw;
+  const mid = { id: 'mid' };
+  const mid2 = { id: 'mid2' };
+  const prev = { id: 'prev' };
+  const stub = makeStub(R, { _rifeMidTex: mid, _rifePrevTex: prev, _rifeHasPrev: true });
+
+  stub._rifeDrawKind = 'mid';
+  assert.equal(pick.call(stub), mid, '无 drawTex 时退回 legacy _rifeMidTex');
+  stub._rifeDrawTex = mid2;
+  assert.equal(pick.call(stub), mid2, '槽位指定的多相位 mid 优先');
+  stub._rifeDrawKind = 'source';
+  stub._rifeDrawTex = null;
+  assert.equal(pick.call(stub), prev, 'source 拍画延迟一帧的源帧');
+  stub._rifeDrawTex = { id: 'srcB' };
+  assert.equal(pick.call(stub).id, 'srcB', '槽位指定源帧 B 优先于 prev');
+  stub._rifeDrawTex = null;
+  stub._rifeHasPrev = false;
+  assert.equal(pick.call(stub), null, '首帧/生成失败后没有 prev，回退实时取帧');
+  stub._rifeHasPrev = true;
+  stub._rifeDrawKind = '';
+  assert.equal(pick.call(stub), mid, '非 tick 重绘（设置变更等）沿用旧口径');
+  stub.video = { paused: true };
+  assert.equal(pick.call(stub), null, '暂停重绘走实时取帧停在当前帧');
+  stub.video = { paused: false };
+  stub._rifeDegraded = true;
+  assert.equal(pick.call(stub), null, '降级后不再绑定 RIFE 纹理');
+});
+
+test('2.2.8 行为：rAF 呈现循环逐拍续订、暂停即停、可显式取消', () => {
+  const R = loadRuntime();
+  const ctx = R.ctx;
+  const queue = [];
+  let seq = 0;
+  const cancelled = [];
+  ctx.requestAnimationFrame = (fn) => { queue.push(fn); return ++seq; };
+  ctx.cancelAnimationFrame = (id) => { cancelled.push(id); };
+
+  const stub = makeStub(R, { _rifePrevTex: { id: 'prev' }, _rifeHasPrev: true, _rifeOutPeriod: 0 });
+  const ens = R.VideoRenderer.prototype._ensureRifePresenter;
+  const stop = R.VideoRenderer.prototype._stopRifePresenter;
+  ens.call(stub);
+  assert.equal(queue.length, 1);
+  assert.equal(stub._rifeRafId, 1);
+  ens.call(stub);
+  assert.equal(queue.length, 1, '已在跑时不重复起循环');
+  assert.equal(stub.ensured, undefined, '桩把 _ensureRifePresenter 覆盖了');
+
+  const step = queue.shift();
+  stub._rifeRafId = 0;
+  step(100);
+  assert.equal(stub.draws.length, 1);
+  assert.equal(queue.length, 1, '活跃且未暂停：续订下一拍');
+  assert.equal(stub._rifeRafId, 2);
+
+  // 暂停：本拍不画、不再续订
+  stub.video = { paused: true };
+  const step2 = queue.shift();
+  stub._rifeRafId = 0;
+  step2(116);
+  assert.equal(stub.draws.length, 1, '暂停拍不画');
+  assert.equal(queue.length, 0, '暂停后循环停止');
+
+  // 恢复：源帧 tick 会重新拉起
+  stub.video = { paused: false };
+  ens.call(stub);
+  assert.equal(queue.length, 1, '恢复后重新起循环');
+
+  // 显式停止：取消在途 rAF
+  stub._rifeRafId = 7;
+  stop.call(stub);
+  assert.deepEqual(cancelled, [7]);
+  assert.equal(stub._rifeRafId, 0);
+});
+
+test('2.2.8 行为：重置呈现状态清空调度字段并停止 rAF、作废旧结果序号', () => {
+  const R = loadRuntime();
+  const stub = makeStub(R, {
+    _rifeDrawKind: 'mid', _rifeDrawTex: { id: 'm' }, _rifeTexActive: true,
+    _rifeMidPending: true, _rifeMidShown: true, _rifeSrcTickAt: 1234, _rifeSrcTickSeq: 5,
+    _rifeSrcBindGroup: {}, _rifeSrcBindGroupTex: {},
+    _rifeSrcBindGroupW: 640, _rifeSrcBindGroupH: 360,
+    _rifeSlots: [{ kind: 'source' }], _rifeSlotIdx: 1, _rifePairReady: true,
+    _rifePairTexB: {}, _rifeMidTexs: [{}], _rifeOutCarry: 0.3, _rifeNextSlotAt: 777,
+    _rifeOutFps: 60, _rifeOutPeriod: 16.7, _rifeEffMul: 2, _rifeBgCache: [{}],
+  });
+  let stopped = 0;
+  stub._stopRifePresenter = () => { stopped++; };
+  R.VideoRenderer.prototype._resetRifePresentationState.call(stub);
+  assert.equal(stub._rifeDrawKind, '');
+  assert.equal(stub._rifeDrawTex, null);
+  assert.equal(stub._rifeTexActive, false);
+  assert.equal(stub._rifeMidPending, false);
+  assert.equal(stub._rifeMidShown, false);
+  assert.equal(stub._rifeSrcTickAt, 0);
+  assert.equal(stub._rifeSrcTickSeq, 6, '序号递增使在途生成结果作废');
+  assert.equal(stub._rifeSrcBindGroup, null, '绑定组缓存一并作废');
+  assert.equal(stub._rifeSrcBindGroupW, 0);
+  assert.equal(stub._rifeSlots.length, 0);
+  assert.equal(stub._rifeSlotIdx, 0);
+  assert.equal(stub._rifePairReady, false);
+  assert.equal(stub._rifePairTexB, null);
+  assert.equal(stub._rifeMidTexs.length, 0);
+  assert.equal(stub._rifeOutCarry, 0);
+  assert.equal(stub._rifeNextSlotAt, 0);
+  assert.equal(stub._rifeOutPeriod, 0);
+  assert.equal(stub._rifeEffMul, 1);
+  assert.equal(stub._rifeBgCache.length, 0);
+  assert.equal(stopped, 1, '必须取消 rAF 循环');
+});
+
+test('2.2.8 源码锚点：rVFC 取帧+生成，呈现走按输出周期抽槽的 _rifePresentTick', () => {
+  // rVFC 回调：源帧 tick + 触发 mid 生成（非 RIFE 才直接 _drawOnce）
+  const rvfcAt = videoSrc.indexOf('_renderWithVideoFrameCallback() {');
+  assert.ok(rvfcAt >= 0);
+  const rvfcEnd = videoSrc.indexOf('\n  _stopVideoFrameCallback', rvfcAt);
+  const rvfcBody = videoSrc.slice(rvfcAt, rvfcEnd > 0 ? rvfcEnd : rvfcAt + 4000);
+  assert.ok(rvfcBody.includes('this._rifeOnSourceTick('), 'rVFC 必须调用源帧 tick');
+  assert.ok(rvfcBody.includes('this._maybeGenerateRifeMid()'), 'rVFC 必须触发 mid 生成');
+  const oldPathAt = rvfcBody.indexOf('this._maybeGenerateRifeMid()');
+  assert.ok(rvfcBody.indexOf('this._drawOnce(true)') > oldPathAt,
+    'rVFC 的 _drawOnce 只应存在于非 RIFE 呈现的旧路径分支');
+
+  // rAF 回退回调也触发 mid 生成
+  const rafAt = videoSrc.indexOf('_renderWithAnimationFrame() {');
+  assert.ok(rafAt >= 0);
+  const rafBody = videoSrc.slice(rafAt, videoSrc.indexOf('\n  }', rafAt) + 3);
+  assert.ok(rafBody.includes('this._maybeGenerateRifeMid()'), 'rAF 回退路径也必须生成 mid');
+
+  // _renderFrame：统一 copy 布局绑定组（按纹理），uniform 在绑定确定后更新
+  const frameAt = videoSrc.indexOf('const rifeTex = this._rifeFrameTexForDraw();');
+  assert.ok(frameAt >= 0);
+  const frameHead = videoSrc.slice(frameAt, frameAt + 1800);
+  assert.ok(frameHead.indexOf('this._updateUniformBuffer()') > frameHead.indexOf('this._rifeTexActive = true'),
+    'UV 修正依赖 _rifeTexActive，uniform 必须在绑定确定后更新');
+  assert.ok(frameHead.includes('this._createRifeSrcBindGroup(rifeTex)'),
+    '源帧与多相位 mid 复用同一 copy 布局绑定组（按纹理缓存）');
+  assert.ok(/const rifeActive = this\.settings\?\.frameInterpolation >= 2 && this\._rifeTexActive && !this\._rifeDegraded;/.test(videoSrc),
+    'copy 管线选择必须看本帧实际绑定的纹理 _rifeTexActive');
+
+  // 呈现抽槽：输出周期 + 下一槽位时刻
+  const presentAt = videoSrc.indexOf('  _rifePresentTick(ts) {');
+  assert.ok(presentAt > 0);
+  const presentBody = videoSrc.slice(presentAt, videoSrc.indexOf('\n  _rifeDrawSlot(', presentAt));
+  assert.ok(presentBody.includes('const period = this._rifeOutPeriod;'), '按输出周期抽槽');
+  assert.ok(presentBody.includes('if (now + 0.5 < this._rifeNextSlotAt) return;'), '未到槽位跳过提交');
+  assert.ok(presentBody.includes('this._rifeNextSlotAt += period;'));
+
+  // 生成：多相位 generating + epoch/seq 过期丢弃 + 槽位发布
+  assert.ok(videoSrc.includes('const rifeEpoch = this._rifeEpoch || 0;'));
+  assert.ok(/if \(\(this\._rifeEpoch \|\| 0\) !== rifeEpoch\) return;/.test(videoSrc));
+  assert.ok(videoSrc.includes('this._planRifePair(target.mEff)'), '按有效倍率规划相位');
+  assert.ok(videoSrc.includes('globalThis.HdrRife.generateMids('), '多相位生成走 generateMids');
+  assert.ok(videoSrc.includes('generateMid(this.device, prevTex, currTex, this._rifeTexW, this._rifeTexH, this._rifeOutTex)'),
+    '无 generateMids 时保留单相位 generateMid 回退');
+  assert.ok(videoSrc.includes('this._rifeSlots = carrySlots.concat(descs);'), '发布槽位并保留未消费源帧槽');
+  assert.ok(/if \(\(this\._rifeSrcTickSeq \|\| 0\) === srcSeq\) \{/.test(videoSrc));
+
+  // 关闭 RIFE / 停止渲染时都要停呈现循环并清槽位
+  assert.ok(/_closeRifeForFpsCap\(\) \{[\s\S]*?this\._stopRifePresenter\(\);/.test(videoSrc), '帧率上限关闭时停 rAF');
+  assert.ok(/stopRendering\(\) \{[\s\S]{0,1400}_stopRifePresenter\(\)/.test(videoSrc), 'stopRendering 时停 rAF');
+
+  // rife.js / rife-rt.js：多相位生成接口
+  assert.ok(rifeSrc.includes('async function generateMids(device, prevTex, currTex, w, h, ts, outTexs)'));
+  assert.ok(rifeSrc.includes('runPairMultiTimed(prevTex, currTex, ts, outTexs)'));
+  assert.ok(rifeSrc.includes('generateMids, destroy'));
+  assert.ok(rifeRtSrc.includes('function runPairMultiTimed(a, b, ts, outTexs)'));
+  assert.ok(rifeRtSrc.includes('runPairMulti, runPairMultiTimed'));
+});

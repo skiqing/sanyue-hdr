@@ -13,6 +13,8 @@
  *   2. refine A/B：sparseRefine=false 的 RT 与生产 RT 的 mid 对比 —— 同上
  *   3. 时序一致性：同一对帧重复生成逐位一致（max ≤ 6/255）；mid(A,B) vs
  *      mid(B,A) 的对称性仅报告（模型固有属性，不设门禁）
+ *   3b. 多相位等价：runPairMulti / runPairMultiTimed 每个相位输出 vs 单独
+ *      prepPair+runT 同相位（max ≤ 6/255）—— 整数倍率插帧的数值防线
  *   4. 静态 PSNR：同一对帧连续生成 6 次 mid，相邻 mid 的 PSNR ≥ 40dB
  *      （静态内容重复生成必须逐位近似 —— 闪烁/颤振的数值根因）
  *   5. 闪烁检测：慢运动 100 帧，mid 中心均值序列的帧间差不得出现
@@ -90,13 +92,13 @@ window.__run = async () => {
       size: [W, H, 1], format: 'rgba8unorm',
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
     });
-    const readMid = async () => {
+    const readTex = async (tex) => {
       const buf = device.createBuffer({
         size: W * 4 * H,
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
       });
       const enc = device.createCommandEncoder();
-      enc.copyTextureToBuffer({ texture: outTex }, { buffer: buf, bytesPerRow: W * 4 }, [W, H]);
+      enc.copyTextureToBuffer({ texture: tex }, { buffer: buf, bytesPerRow: W * 4 }, [W, H]);
       device.queue.submit([enc.finish()]);
       await buf.mapAsync(GPUMapMode.READ);
       const arr = new Uint8Array(buf.getMappedRange());
@@ -104,6 +106,7 @@ window.__run = async () => {
       buf.unmap(); buf.destroy();
       return out;
     };
+    const readMid = () => readTex(outTex);
     const lum = (px) => {
       const l = new Float32Array(W * H);
       for (let i = 0, j = 0; i < px.length; i += 4, j++) l[j] = (px[i] + px[i + 1] + px[i + 2]) / 3;
@@ -198,6 +201,37 @@ window.__run = async () => {
     const lumBA = lum(await readMid());
     results.symmetryInfo = compare(lumAB, lumBA);   // 仅参考，不设门禁
     tsA.destroy(); tsB.destroy();
+
+    // 3b) 多相位等价（2.2.8）：runPairMulti「一次 trunk + 每相位一个 head」的
+    //     每个输出必须与单独 prepPair+runT 同相位结果一致；runPairMultiTimed
+    //     （带 timestamp-query 探针）同样等价 —— 这是整数倍率插帧的数值防线。
+    const extraOuts = [0, 1, 2].map(() => device.createTexture({
+      size: [W, H, 1], format: 'rgba8unorm',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+    }));
+    const PH = [0.25, 0.5, 0.75];
+    const refLums = [];
+    for (const p of PH) {
+      rtMain.prepPair(tA, tB); rtMain.runT(p, outTex);
+      await device.queue.onSubmittedWorkDone();
+      refLums.push(lum(await readMid()));
+    }
+    rtMain.runPairMulti(tA, tB, PH, extraOuts);
+    await device.queue.onSubmittedWorkDone();
+    let worstMulti = { max: 0, mean: 0 };
+    for (let i = 0; i < PH.length; i++) {
+      const c = compare(refLums[i], lum(await readTex(extraOuts[i])));
+      if (c.max > worstMulti.max) worstMulti = c;
+    }
+    results.multiPhase = worstMulti;
+    if (typeof rtMain.runPairMultiTimed === 'function') {
+      rtMain.runPairMultiTimed(tA, tB, [0.5], [extraOuts[0]]);
+      await device.queue.onSubmittedWorkDone();
+      results.multiPhaseTimed = compare(refLums[1], lum(await readTex(extraOuts[0])));
+    } else {
+      results.multiPhaseTimed = { max: 0, mean: 0 };
+    }
+    for (const t of extraOuts) t.destroy();
 
     // 4) 静态 PSNR：同一对帧（完全相同）连续生成 6 次 mid
     const mids = [];
@@ -358,6 +392,9 @@ window.__run = async () => {
   check('时序一致性：同对帧重复生成逐位一致（max ≤ 6/255）',
     r.determinism.max <= 6,
     `max=${r.determinism.max.toFixed(1)}/255 mean=${r.determinism.mean.toFixed(2)}/255`);
+  check('多相位等价：runPairMulti/Timed 各相位 vs 单独 runT（max ≤ 6/255）',
+    r.multiPhase.max <= 6 && r.multiPhaseTimed.max <= 6,
+    `multi max=${r.multiPhase.max.toFixed(1)}/255 · timed max=${r.multiPhaseTimed.max.toFixed(1)}/255`);
   if (r.symmetryInfo) {
     console.log(`  （参考）mid(A,B) vs mid(B,A) 对称性: max=${r.symmetryInfo.max.toFixed(1)}/255 —— 模型固有属性，不设门禁`);
   }

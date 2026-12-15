@@ -174,6 +174,7 @@ class VideoRenderer {
     this._rifePrevTex = null;
     this._rifeCurrTex = null;
     this._rifeOutTex = null;  // ★ 2.2.6：每渲染器自持的 mid 输出纹理（多视频并存互不销毁）
+    this._rifeOutTexs = [];   // ★ 2.2.8：多相位 mid 输出纹理组（每对最多 4 张，按倍率取用）
     this._rifeTexW = 0;
     this._rifeTexH = 0;
     this._rifeHasPrev = false;
@@ -187,6 +188,37 @@ class VideoRenderer {
     this._rifeCapFps = 0;             // 触发关闭时的实测源帧率（诊断用）
     this._rifeEpoch = 0;              // 生成代号：关闭/重置使在途 generateMid 结果作废
     this._rifeCapLowSince = 0;        // 关闭态下窗口帧率持续偏低的起始时刻（恢复迟滞）
+    // ★ 2.2.7：60fps 呈现调度 —— 源帧 tick 画延迟一帧的源帧，rAF 在源帧中点画 mid。
+    //   旧实现只在 rVFC 回调里画，30fps 源只能输出 30 次/秒（且每次都画上一对 mid，
+    //   真实源帧反而被跳过）。现在两拍交替，30fps 源可真正输出 60 次/秒。
+    this._rifeDrawKind = '';          // '' | 'source' | 'mid'（本次 _drawOnce 的类型）
+    this._rifeTexActive = false;      // 本帧实际绑定了 RIFE 纹理（UV 修正用）
+    this._rifeSrcTickAt = 0;          // 上一次源帧 tick 的时刻（rVFC now 时基，ms）
+    this._rifeSrcTickSeq = 0;         // 源帧序号（在途 mid 完成时比对是否过期）
+    this._rifeMidPending = false;     // 本轮 mid 已生成、待呈现
+    this._rifeMidShown = false;       // 本轮 mid 是否已呈现
+    this._rifeRafId = 0;              // 60Hz 呈现循环句柄
+    this._rifeSrcBindGroup = null;    // 延迟源帧（prevTex）绑定组独立缓存
+    this._rifeSrcBindGroupTex = null;
+    this._rifeSrcBindGroupW = 0;
+    this._rifeSrcBindGroupH = 0;
+    // ★ 2.2.8：倍率插帧 + 输出帧率上限（不参考显示器刷新率）。
+    //   有效输出 = min(源帧率 × 倍率, rifeMaxFps)；每对源帧按相位规划生成若干 mid，
+    //   呈现循环按输出周期抽槽（未到槽位的 rAF 拍不提交）。
+    this._rifeOutFps = 0;             // 有效输出帧率（诊断/呈现用）
+    this._rifeOutPeriod = 0;          // 输出槽位周期（ms）
+    this._rifeEffMul = 1;             // 有效倍率 = outFps / srcFps（上限钳制后可为小数）
+    this._rifeOutCarry = 0;           // 相位规划跨 pair 的余数（0..1）
+    this._rifeSlots = [];             // 当前 pair 的输出槽位描述符队列 { kind, tex }
+    this._rifeSlotIdx = 0;            // 下一个待消费的槽位
+    this._rifePairReady = false;      // 当前 pair 的 mid 是否已发布
+    this._rifePairTexB = null;        // 当前 pair 的源帧 B 纹理（source 槽位用）
+    this._rifeMidTexs = [];           // 当前 pair 的各相位 mid 纹理
+    this._rifeDrawTex = null;         // 本次 _drawOnce 实际绑定的 RIFE 纹理
+    this._rifeNextSlotAt = 0;         // 下一个输出槽位的时刻（rAF ts 时基，ms）
+    this._rifeLateSlots = 0;          // 迟到/回退槽位计数（诊断）
+    this._rifePublishedSeq = 0;       // 已发布 pair 对应的源帧序号
+    this._rifeBgCache = [];           // copy 布局绑定组小缓存（源/mid 纹理交替绑定）
     // ★ 2.1：RIFE 输入降采样（rifeDownscale 开启时长边降到 720p）
     this._rifeDownscaleFactor = 1;   // 内容宽高 × factor = RIFE 纹理内容区
     this._rifeTierIdx = 0;           // 慢 GPU 自适应阶梯（0=720p/原尺寸 1=480p 2=360p）
@@ -1034,7 +1066,7 @@ class VideoRenderer {
     //   画面横向压缩 + 偏移。内容区拷贝（853×480）+ 双轴修正保证严格源比例。
     let uv = this._uvParams || null;
     if (uv && this.settings?.frameInterpolation >= 2 && !this._rifeDegraded
-        && this._rifeMidTex && this._rifeTexW && this._rifeContentW) {
+        && this._rifeTexActive && this._rifeTexW && this._rifeContentW) {
       const kx = this._rifeContentW / this._rifeTexW;
       const ky = (this._rifeContentH || this.video.videoHeight) / this._rifeTexH;
       if (kx !== 1 || ky !== 1) {
@@ -1394,7 +1426,16 @@ class VideoRenderer {
         // ★ 1.2.53：metadata 里的 presentedFrames / processingDuration 是浏览器免费
         //   给出的时序事实，用来区分「解码少给帧」和「我们少画帧」。
         this._noteFrameMetadata(metadata, now);
-        this._drawOnce(true);
+        // ★ 2.2.7：源帧 tick 只负责取当前帧并生成这一对的 mid。RIFE 激活时呈现
+        //   交给 60Hz rAF 循环统一驱动（源帧/mid 交替 = 30fps 源输出 60fps）；
+        //   未激活时保持旧路径，本次回调直接画一帧。
+        this._rifeOnSourceTick(now);
+        if (this._rifePresentActive()) {
+          this._maybeGenerateRifeMid();
+        } else {
+          this._drawOnce(true);
+          this._maybeGenerateRifeMid();
+        }
       } catch (e) {
         this._noteCallbackError(e);
       }
@@ -1424,6 +1465,7 @@ class VideoRenderer {
         //   速率差会恒定偏 0.5 帧/秒，正好压在告警阈值上。
         this._noteFrameMetadata(null, now);
         this._drawOnce(true);
+        this._maybeGenerateRifeMid();
       } catch (e) {
         this._noteCallbackError(e);
       }
@@ -1543,11 +1585,15 @@ class VideoRenderer {
           GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
       });
     }
-    // ★ 2.2.6：mid 输出纹理改为每渲染器自持（经 generateMid 的 outTex 传入）。
-    //   旧实现由 HdrRife 全局唯一 _midTex 复用：同一页面两个 <video>（主视频 +
-    //   预览/小窗）尺寸不同时，后生成的一路把前一路仍在渲染采样的 mid 销毁，
-    //   Dawn 报「Destroyed texture used in a submit」风暴 → 熔断回退帧混合。
+    // ★ 2.2.6：mid 输出纹理改为每渲染器自持（经 generateMid/generateMids 的
+    //   outTex 传入）。旧实现由 HdrRife 全局唯一 _midTex 复用：同一页面两个
+    //   <video>（主视频 + 预览/小窗）尺寸不同时，后生成的一路把前一路仍在渲染
+    //   采样的 mid 销毁，Dawn 报「Destroyed texture used in a submit」风暴。
+    // ★ 2.2.8：一次分配 4 张（最高 4× 倍率 / 上限钳制后的小数相位最坏需要 4 张），
+    //   首张仍写 _rifeOutTex（旧口径/诊断/销毁锚点沿用），其余放 _rifeOutTexs。
     const oldOut = this._rifeOutTex;
+    const oldOuts = (this._rifeOutTexs && this._rifeOutTexs.length)
+      ? this._rifeOutTexs.slice() : (oldOut ? [oldOut] : []);
     this._rifeOutTex = this.device.createTexture({
       size: [texW, texH, 1],
       format: 'rgba8unorm',
@@ -1555,9 +1601,19 @@ class VideoRenderer {
         GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT |
         GPUTextureUsage.COPY_SRC,
     });
+    this._rifeOutTexs = [this._rifeOutTex];
+    for (let i = 1; i < 4; i++) {
+      this._rifeOutTexs.push(this.device.createTexture({
+        size: [texW, texH, 1],
+        format: 'rgba8unorm',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
+          GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT |
+          GPUTextureUsage.COPY_SRC,
+      }));
+    }
     // 旧纹理可能仍被在途 submit 采样：等队列静默再销毁
-    if (oldOut) {
-      const releaseOld = () => { try { oldOut.destroy(); } catch {} };
+    if (oldOuts.length) {
+      const releaseOld = () => { for (const t of oldOuts) { try { t.destroy(); } catch {} } };
       if (this.device.queue && this.device.queue.onSubmittedWorkDone) {
         this.device.queue.onSubmittedWorkDone().then(releaseOld).catch(releaseOld);
       } else releaseOld();
@@ -1569,6 +1625,21 @@ class VideoRenderer {
     this._rifeBindGroupTex = null;
     this._rifeBindGroupTexW = 0;
     this._rifeBindGroupTexH = 0;
+    this._rifeSrcBindGroup = null;
+    this._rifeSrcBindGroupTex = null;
+    this._rifeSrcBindGroupW = 0;
+    this._rifeSrcBindGroupH = 0;
+    this._rifeBgCache = [];
+    this._rifeMidTexs = [];
+    this._rifeSlots = [];
+    this._rifeSlotIdx = 0;
+    this._rifePairReady = false;
+    this._rifePairTexB = null;
+    this._rifeDrawTex = null;
+    this._rifeOutCarry = 0;
+    this._rifeNextSlotAt = 0;
+    this._rifeMidPending = false;
+    this._rifeMidShown = false;
     this._rifeTexW = texW;
     this._rifeTexH = texH;
     this._rifeHasPrev = false;   // 尺寸变化后上一帧失效
@@ -1685,6 +1756,64 @@ class VideoRenderer {
     return this._srcFps || 0;
   }
 
+  // ★ 2.2.8：有效输出目标（不参考显示器刷新率）。
+  //   outFps = min(源帧率 × rifeMultiplier, rifeMaxFps)；mEff = outFps / 源帧率。
+  //   源帧率达到 rifeMaxFps 时 _rifeFpsCapGate 已关闭插帧，这里 mEff<=1.02 时
+  //   也返回 null（源帧率≈上限，插了没有收益）。mEff 变化时相位余数清零重排。
+  _rifeUpdateTarget() {
+    const rawMul = Number(this.settings?.rifeMultiplier);
+    const mul = Number.isFinite(rawMul) && rawMul >= 1 ? Math.min(4, rawMul) : 2;
+    const rawLimit = Number(this.settings?.rifeMaxFps);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 0;
+    const src = this._estimateSrcFps() || 0;
+    let out = src > 0 ? src * mul : 0;
+    if (limit > 0 && out > limit) out = limit;
+    const mEff = src > 0 ? out / src : 0;
+    if (!(src > 0) || !(mEff > 1.02)) {
+      this._rifeOutFps = 0;
+      this._rifeOutPeriod = 0;
+      this._rifeEffMul = 1;
+      return null;
+    }
+    if (Math.abs(mEff - (this._rifeEffMul || 1)) > 1e-3) {
+      this._rifeOutCarry = 0;
+      this._rifeSlots = [];
+      this._rifeSlotIdx = 0;
+      this._rifePairReady = false;
+    }
+    this._rifeOutFps = out;
+    this._rifeOutPeriod = 1000 / out;
+    this._rifeEffMul = mEff;
+    return { src, out, mEff, period: 1000 / out, mul, limit };
+  }
+
+  // ★ 2.2.8：一对源帧的输出槽位相位规划。相位从 carry 起按 d=1/mEff 递增，
+  //   落在 (0,1) 的相位各生成一张 mid，落在 1 的边界是源帧 B（source 槽）。
+  //   例：2× -> [mid .5, source]；3× -> [mid .333, mid .667, source]；
+  //   2.5×（上限钳制）-> 交替 [mid .4, mid .8] / [mid .2, mid .6, source]。
+  //   余数 carry 跨 pair 延续，保证平均输出帧数 = outFps 且相位均匀。
+  _planRifePair(mEff) {
+    const d = 1 / mEff;
+    let p = this._rifeOutCarry || 0;
+    if (p <= 1e-6) p += d;
+    const entries = [];
+    const phases = [];
+    let guard = 0;
+    while (p <= 1 + 1e-6 && guard++ < 8) {
+      if (p >= 1 - 1e-6) {
+        entries.push({ type: 'source' });
+      } else if (phases.length < 4) {
+        entries.push({ type: 'mid', idx: phases.length, phase: p });
+        phases.push(p);
+      }
+      p += d;
+    }
+    let carry = p - 1;
+    if (!(carry > 1e-6) || carry >= 1) carry = 0;
+    if (!entries.length) { entries.push({ type: 'source' }); carry = 0; }
+    return { entries, phases, carry };
+  }
+
   // 关闭 RIFE 插帧：作废 mid / 绑定组 / prev 与在途生成，渲染侧下一帧自然
   //   退回原始帧。mid 纹理由渲染器自持（_rifeOutTex），这里只解除引用。
   _closeRifeForFpsCap() {
@@ -1700,6 +1829,29 @@ class VideoRenderer {
     this._rifeGpuTimes = [];
     this._rifeHalfRate = false;
     this._rifeCapLowSince = 0;
+    // ★ 2.2.7：呈现调度与延迟源帧绑定组一并清掉（不能停在旧 prev/旧 mid 上）
+    // ★ 2.2.8：多相位队列/纹理/相位余数/输出槽时钟一并作废
+    this._rifeMidPending = false;
+    this._rifeMidShown = false;
+    this._rifeSrcTickAt = 0;
+    this._rifeSrcTickSeq = (this._rifeSrcTickSeq || 0) + 1;
+    this._rifeSrcBindGroup = null;
+    this._rifeSrcBindGroupTex = null;
+    this._rifeSrcBindGroupW = 0;
+    this._rifeSrcBindGroupH = 0;
+    this._rifeMidTexs = [];
+    this._rifeSlots = [];
+    this._rifeSlotIdx = 0;
+    this._rifePairReady = false;
+    this._rifePairTexB = null;
+    this._rifeDrawTex = null;
+    this._rifeOutCarry = 0;
+    this._rifeNextSlotAt = 0;
+    this._rifeOutFps = 0;
+    this._rifeOutPeriod = 0;
+    this._rifeEffMul = 1;
+    this._rifeBgCache = [];
+    if (typeof this._stopRifePresenter === 'function') this._stopRifePresenter();
     // 代号递增：在途 generateMid 的 then 回调比对后丢弃结果（否则会把 mid
     //   写回，关闭后画面又跳回旧的插值帧）
     this._rifeEpoch = (this._rifeEpoch || 0) + 1;
@@ -1756,6 +1908,155 @@ class VideoRenderer {
       return true;
     }
     return false;
+  }
+
+  // ★ 2.2.7：RIFE 呈现是否处于可工作状态（HDR 源/降级/帧率上限关闭/风暴/跨域时
+  //   都不能走 RIFE 纹理路径，渲染侧要退回实时取帧路径，否则会冻结在旧 prev 纹理上）
+  _rifePresentActive() {
+    return !this.destroyed && this.isRendering
+      && this.settings?.frameInterpolation >= 2 && !this._rifeDegraded
+      && !this._rifeFpsCapped && this.hdrMode <= 0 && !this._rifeCorsBlocked
+      && !_gpuErrorStorm(this.device);
+  }
+
+  // ★ 2.2.8：本帧应绑定的 RIFE 纹理。
+  //   呈现槽位通过 _rifeDrawTex 指定当前要画的源帧或某一相位的 mid；
+  //   其它事件重绘（暂停/设置改动）沿用旧口径，暂停时退回实时取帧让画面停在当前帧。
+  _rifeFrameTexForDraw() {
+    if (!this._rifePresentActive()) return null;
+    if (this._rifeDrawKind === 'mid') {
+      return this._rifeDrawTex || this._rifeMidTex || null;
+    }
+    if (this._rifeDrawKind === 'source') {
+      if (this._rifeDrawTex) return this._rifeDrawTex;
+      return (this._rifeHasPrev && this._rifePrevTex) ? this._rifePrevTex : null;
+    }
+    if (this.video && this.video.paused) return null;
+    return this._rifeMidTex || this._rifeDrawTex || null;
+  }
+
+  // ★ 2.2.8：源帧 tick 调度。rVFC 在源帧上屏时回调（30fps 源 = 30 次/秒）：
+  //   推进源帧序号、刷新有效输出目标（倍率 × 源帧率，受最高帧率上限钳制）、
+  //   确保呈现循环在跑；相位规划与 mid 生成由随后的 _maybeGenerateRifeMid 完成。
+  _rifeOnSourceTick(now) {
+    if (!this._rifePresentActive()) return;
+    const t = (typeof now === 'number' && now > 0) ? now : performance.now();
+    const prevAt = this._rifeSrcTickAt;
+    if (prevAt > 0 && t > prevAt && t - prevAt > 250) {
+      // 暂停/seek/切集后恢复：旧 prev/mid 与新帧不连续，整对作废重新起播
+      //   （否则会把跨暂停的旧帧当 prev，插出一帧闪回/重影）
+      this._rifeHasPrev = false;
+      this._rifeMidTex = null;
+      this._rifeMidTexs = [];
+      this._rifeSlots = [];
+      this._rifeSlotIdx = 0;
+      this._rifePairReady = false;
+      this._rifePairTexB = null;
+      this._rifeMidPending = false;
+      this._rifeMidShown = false;
+      this._rifeOutCarry = 0;
+      this._rifeNextSlotAt = 0;
+      this._rifeEpoch = (this._rifeEpoch || 0) + 1;
+    }
+    this._rifeSrcTickAt = t;
+    this._rifeSrcTickSeq = (this._rifeSrcTickSeq || 0) + 1;
+    this._rifeMidPending = false;
+    this._rifeMidShown = false;
+    this._rifeUpdateTarget();
+    if (!this._rifeNextSlotAt) this._rifeNextSlotAt = t;
+    this._ensureRifePresenter();
+  }
+
+  _ensureRifePresenter() {
+    if (this._rifeRafId || typeof requestAnimationFrame !== 'function') return;
+    const loop = (ts) => {
+      this._rifeRafId = 0;
+      if (this.destroyed || !this.isRendering) return;
+      this._rifePresentTick(ts);
+      if (this._rifePresentActive() && !(this.video && this.video.paused)) {
+        this._rifeRafId = requestAnimationFrame(loop);
+      }
+    };
+    this._rifeRafId = requestAnimationFrame(loop);
+  }
+
+  _stopRifePresenter() {
+    if (this._rifeRafId && typeof cancelAnimationFrame === 'function') {
+      try { cancelAnimationFrame(this._rifeRafId); } catch {}
+    }
+    this._rifeRafId = 0;
+  }
+
+  // ★ 2.2.8：呈现调度与绑定组一起作废（开关切换 / 降级 / 换源 / 关闭）
+  _resetRifePresentationState() {
+    this._rifeDrawKind = '';
+    this._rifeTexActive = false;
+    this._rifeMidPending = false;
+    this._rifeMidShown = false;
+    this._rifeSrcTickAt = 0;
+    this._rifeSrcTickSeq = (this._rifeSrcTickSeq || 0) + 1;
+    this._rifeSrcBindGroup = null;
+    this._rifeSrcBindGroupTex = null;
+    this._rifeSrcBindGroupW = 0;
+    this._rifeSrcBindGroupH = 0;
+    this._rifeMidTexs = [];
+    this._rifeSlots = [];
+    this._rifeSlotIdx = 0;
+    this._rifePairReady = false;
+    this._rifePairTexB = null;
+    this._rifeDrawTex = null;
+    this._rifeOutCarry = 0;
+    this._rifeNextSlotAt = 0;
+    this._rifeOutFps = 0;
+    this._rifeOutPeriod = 0;
+    this._rifeEffMul = 1;
+    this._rifeBgCache = [];
+    this._stopRifePresenter();
+  }
+
+  // ★ 2.2.8：按输出周期抽槽呈现。rAF 只作驱动脉冲：未到输出槽位直接跳过本次提交
+  //   （30fps × 2 = 60fps 时每拍一个槽；上限/高倍率不同步时自然抽稀）。
+  //   每个槽位消费当前 pair 的一个描述符（mid 相位或源帧 B），没有就绪描述符时
+  //   画延迟源帧兜底，避免冻结/错序。
+  _rifePresentTick(ts) {
+    if (!this._rifePresentActive() || !this.video || this.video.paused) return;
+    const now = (typeof ts === 'number') ? ts : performance.now();
+    const period = this._rifeOutPeriod;
+    if (!(period > 0)) {
+      // 目标未就绪（源帧率估计为空）：每拍画延迟源帧兜底
+      this._rifeDrawSlot({ kind: 'source', tex: null });
+      return;
+    }
+    if (!this._rifeNextSlotAt) this._rifeNextSlotAt = now;
+    if (now + 0.5 < this._rifeNextSlotAt) return;
+    if (now - this._rifeNextSlotAt > period * 1.5) {
+      // 落后超过一个槽位（后台节流/卡顿恢复）：对齐当前槽，不补画积压
+      this._rifeNextSlotAt = now;
+      this._rifeLateSlots = (this._rifeLateSlots || 0) + 1;
+    }
+    this._rifeNextSlotAt += period;
+    const desc = (this._rifeSlotIdx < this._rifeSlots.length)
+      ? this._rifeSlots[this._rifeSlotIdx++] : null;
+    if (desc && desc.tex) {
+      this._rifeDrawSlot(desc);
+      return;
+    }
+    if (desc) this._rifeLateSlots = (this._rifeLateSlots || 0) + 1;
+    const fb = (this._rifeHasPrev && this._rifePrevTex) ? this._rifePrevTex : null;
+    this._rifeDrawSlot({ kind: 'source', tex: fb });
+  }
+
+  _rifeDrawSlot(desc) {
+    const kind = (desc && desc.kind === 'mid') ? 'mid' : 'source';
+    let tex = (desc && desc.tex) || null;
+    if (kind === 'mid' && !tex) tex = this._rifeMidTex || null;
+    if (kind === 'source' && !tex) tex = (this._rifeHasPrev && this._rifePrevTex) ? this._rifePrevTex : null;
+    this._rifeDrawKind = kind;
+    this._rifeDrawTex = tex;
+    try { this._drawOnce(true); } finally {
+      this._rifeDrawKind = '';
+      this._rifeDrawTex = null;
+    }
   }
 
   // ★ P1-6：与取帧方式无关的中间帧生成。
@@ -1834,6 +2135,11 @@ class VideoRenderer {
     const w = this.video.videoWidth;
     const h = this.video.videoHeight;
     if (!w || !h) return;
+    // ★ 2.2.8：按倍率 + 最高帧率算有效输出目标，并按输出周期规划本对源帧的相位
+    const target = this._rifeUpdateTarget();
+    if (!target) return;
+    const plan = this._planRifePair(target.mEff);
+    if (!plan.phases.length) return;
     // 16 对齐由 _ensureRifeTextures 补齐（1080 → 1088），不再因源高非
     // 16 倍数而静默放弃 —— 1080p 是最常见的分辨率，不该被无声吞掉。
     this._ensureRifeTextures(w, h);
@@ -1844,19 +2150,55 @@ class VideoRenderer {
     }
     const prevTex = this._rifePrevTex;
     const currTex = this._rifeCurrTex;
-    // ★ 2.2.4：捕获生成代号 —— 在途期间被帧率上限关闭（或重置）时丢弃结果
+    const outTexs = (this._rifeOutTexs || []).slice(0, plan.phases.length);
+    if (outTexs.length < plan.phases.length) return;
+    // ★ 2.2.4：捕获生成代号 —— 在途期间被关闭/重置时丢弃结果
     const rifeEpoch = this._rifeEpoch || 0;
+    // 捕获源帧序号（完成时源帧已推进则过期）
+    const srcSeq = this._rifeSrcTickSeq || 0;
     this._rifeBusy = true;
-    globalThis.HdrRife.generateMid(this.device, prevTex, currTex, this._rifeTexW, this._rifeTexH, this._rifeOutTex)
+    const gen = typeof globalThis.HdrRife.generateMids === 'function'
+      ? globalThis.HdrRife.generateMids(this.device, prevTex, currTex, this._rifeTexW, this._rifeTexH, plan.phases, outTexs)
+      : (plan.phases.length === 1
+        ? globalThis.HdrRife.generateMid(this.device, prevTex, currTex, this._rifeTexW, this._rifeTexH, this._rifeOutTex)
+        : null);
+    if (!gen) { this._rifeBusy = false; return; }
+    gen
       .then((result) => {
-        if (!result || !result.mid) return;
+        if (!result) return;
+        const mids = result.mids || (result.mid ? [result.mid] : null);
+        if (!mids || !mids.length) return;
         if ((this._rifeEpoch || 0) !== rifeEpoch) return; // 已关闭/重置：丢弃在途 mid
-        this._rifeMidTex = result.mid;
+        this._rifeMidTex = mids[0];
         // ★ 2.1：mid 纹理是降采样后的尺寸（_rifeTexW/H），绑定组复用判据
         //   必须按它比对，否则切换开关后复用旧绑定组会尺寸不匹配。
         this._rifeMidW = this._rifeTexW;
         this._rifeMidH = this._rifeTexH;
         this._swapRifeTextures();   // 当前帧成为下一轮的 prev
+        // ★ 2.2.8：mid 就绪 → 发布本对的输出槽位（相位 mid + 边界源帧 B）。
+        //   源帧已推进时丢弃过期结果；上一对未消费的 source 槽（纹理仍是本对
+        //   输入 prevTex，下一 tick 才会被覆盖）保留在前，保证内容时间连续。
+        if ((this._rifeSrcTickSeq || 0) === srcSeq) {
+          this._rifeOutCarry = plan.carry;
+          const descs = plan.entries.map((e) => (e.type === 'source'
+            ? { kind: 'source', tex: currTex }
+            : { kind: 'mid', tex: mids[e.idx] }));
+          const carrySlots = [];
+          if (this._rifeSlotIdx < this._rifeSlots.length) {
+            for (const d of this._rifeSlots.slice(this._rifeSlotIdx)) {
+              if (d && d.kind === 'source' && d.tex === prevTex) carrySlots.push(d);
+              if (carrySlots.length >= 2) break;
+            }
+          }
+          this._rifeSlots = carrySlots.concat(descs);
+          this._rifeSlotIdx = 0;
+          this._rifePairReady = true;
+          this._rifePairTexB = currTex;
+          this._rifeMidTexs = mids;
+          this._rifePublishedSeq = this._rifeSrcTickSeq || 0;
+          this._rifeMidPending = true;
+          this._rifeMidShown = false;
+        }
         // ★ 正向日志：RIFE 生效此前是静默的（只有降级才打 warn），真机无法确认
         //   「到底跑没跑」。首次生效打一条 info，恢复后（降级→再生效）再打一次。
         if (!this._rifeActiveLogged) {
@@ -1879,6 +2221,18 @@ class VideoRenderer {
         else this._noteRifeGpuMs(result.gpuMs || 0);
       })
       .catch((e) => {
+        // ★ 2.2.7：生成失败要解除 prev 常驻 —— 否则 source tick 会一直画旧的
+        //   prev 纹理（画面冻结）。下一帧只建 prev、重新尝试生成。
+        this._rifeMidTex = null;
+        this._rifeHasPrev = false;
+        this._rifeMidPending = false;
+        this._rifeMidShown = false;
+        this._rifeMidTexs = [];
+        this._rifeSlots = [];
+        this._rifeSlotIdx = 0;
+        this._rifePairReady = false;
+        this._rifePairTexB = null;
+        this._rifeOutCarry = 0;
         // 静默吞错会让真机无从排查（纹理创建失败 / shader 编译错等都走这里）
         console.warn('[HDR Vision] RIFE 生成失败，降级到帧混合:',
           e && e.message ? e.message : String(e));
@@ -1905,6 +2259,9 @@ class VideoRenderer {
       //   帧率先用实测 media 差值，未出时用回调率兜底；两者都还没有时不决策。
       const fps = Math.max(1, this._srcFps || this._cbFps || 0);
       if (fps > 0) {
+        // ★ 2.2.8：gpuMs 是「一对源帧整组输出」的总耗时（多相位 = trunk + 各 head
+        //   之和），生成节奏仍是每源帧一对 —— 所以预算按源帧间隔口径比对，
+        //   不按输出周期分摊（否则 2×/3× 会被误判超预算而错误降级）。
         const budget = 1000 / fps;      // 帧间隔（60fps ≈ 16.7ms）
         const limit = Math.min(16, budget * 0.8);   // 留 20% 给主管线渲染
         if (mid > limit) {
@@ -1970,6 +2327,13 @@ class VideoRenderer {
     this._rifeTierIdx = (this._rifeTierIdx || 0) + 1;
     this._rifeGpuTimes = [];
     this._rifeMidTex = null;      // 旧 mid 按旧尺寸采样，必须作废
+    this._rifeMidTexs = [];
+    this._rifeSlots = [];
+    this._rifeSlotIdx = 0;
+    this._rifePairReady = false;
+    this._rifeOutCarry = 0;
+    this._rifeMidPending = false;
+    this._rifeMidShown = false;
     this._rifeActiveLogged = false;
     console.info('[HDR Vision] RIFE 生成超预算（中位 ' + mid.toFixed(1) + 'ms > ' + why
       + '），输入降至 ' + ['720p', '480p', '360p'][this._rifeTierIdx]);
@@ -1981,6 +2345,7 @@ class VideoRenderer {
     this._rifeDegradeAt = performance.now();   // 恢复探测冷却基准
     this._rifeDegradeReason = reason;          // 诊断面板展示
     this._rifeMidTex = null;
+    this._resetRifePresentationState();
     this._rifeActiveLogged = false;   // 恢复后可再打一次正向日志
     console.warn('[HDR Vision] RIFE GPU 耗时超标（中位 ' + mid.toFixed(1)
       + 'ms · ' + reason + ' · 输入 ' + this._rifeTexW + 'x' + this._rifeTexH
@@ -2222,6 +2587,12 @@ class VideoRenderer {
           status: times.length ? 'active' : 'warming',
           // ★ 2.1：帧率上限生效时诊断面板显示实测源帧率，便于确认跳过原因
           capped: this._rifeFpsCapped ? (this._rifeCapFps || this._srcFps) : null,
+          // ★ 2.2.8：倍率 / 有效倍率 / 实际输出目标帧率 / 当前 pair 相位数 / 迟到槽
+          mul: Number(this.settings?.rifeMultiplier) || 2,
+          effMul: this._rifeEffMul ? Math.round(this._rifeEffMul * 100) / 100 : 1,
+          outFps: this._rifeOutFps ? Math.round(this._rifeOutFps * 10) / 10 : null,
+          phases: (this._rifeMidTexs && this._rifeMidTexs.length) || 0,
+          lateSlots: this._rifeLateSlots || 0,
           // ★ 2.1：降采样生效时诊断面板标注输入分辨率，便于确认开关真的作用了
           downscale: this._rifeDownscaleFactor < 1 ? '720p' : null,
           gpuMs: times.length ? Math.round((times.reduce((a, b) => a + b, 0) / times.length) * 10) / 10 : null,
@@ -2293,6 +2664,38 @@ class VideoRenderer {
       this._rifeBindGroupTexH = h;
     }
     return this._rifeBindGroup;
+  }
+
+  // ★ 2.2.7：延迟源帧绑定组；★ 2.2.8：接受任意 RIFE 纹理（源帧/多相位 mid），
+  //   按纹理身份小缓存 —— 呈现槽位会在源帧与多张 mid 之间交替，单槽每帧重建。
+  _createRifeSrcBindGroup(tex) {
+    const t = tex || this._rifePrevTex;
+    if (!t) return null;
+    const w = this._rifeTexW;
+    const h = this._rifeTexH;
+    if (!w || !h) return null;
+    if (!Array.isArray(this._rifeBgCache)) this._rifeBgCache = [];
+    for (const e of this._rifeBgCache) {
+      if (e.tex === t && e.w === w && e.h === h) return e.bg;
+    }
+    const bg = this.device.createBindGroup({
+      layout: this.shared.getCopyLayout(),
+      entries: [
+        { binding: 0, resource: t.createView() },
+        { binding: 1, resource: this.shared.sampler },
+        { binding: 2, resource: { buffer: this.uniformBuffer } },
+        { binding: 3, resource: this.shared.toneLut.view },
+        { binding: 4, resource: this.shared.toneLut.sampler },
+        { binding: 5, resource: this._prevFrameView() || this.shared.toneLut.view },
+      ],
+    });
+    this._rifeBgCache.push({ tex: t, w, h, bg });
+    if (this._rifeBgCache.length > 8) this._rifeBgCache.shift();
+    this._rifeSrcBindGroup = bg;
+    this._rifeSrcBindGroupTex = t;
+    this._rifeSrcBindGroupW = w;
+    this._rifeSrcBindGroupH = h;
+    return bg;
   }
 
   // ★ 真机诊断：把任意纹理读回并贴成页面右下角 img（bpr 按 256 对齐，
@@ -2707,6 +3110,8 @@ class VideoRenderer {
     this._rifeBindGroupTexW = 0;
     this._rifeBindGroupTexH = 0;
     this._rifeHasPrev = false;
+    // ★ 2.2.7：呈现调度/延迟源帧绑定组随状态重置一起清
+    this._resetRifePresentationState();
     // 中转 canvas 按内容尺寸复用，尺寸变了必须重建（否则画布尺寸与
     // 拷贝目标不匹配 —— drawImage 会静默缩放错内容）
     this._rifeInputCanvas = null;
@@ -3045,6 +3450,9 @@ class VideoRenderer {
     //   让新集在首窗口内被误关，旧集 30fps 会让新 60fps 集晚一秒才关）
     this._srcFps = 0;
     this._mediaSamples = 0;
+    // ★ 2.2.7：换源后旧片源的源帧/中间帧节奏与 prev/mid 都不再适用
+    this._rifeHasPrev = false;
+    this._resetRifePresentationState();
 
     // 新片源的补齐情况 / HDR 标记可能与上一集不同
     this.probe = probeSource(this.video);
@@ -3223,18 +3631,25 @@ class VideoRenderer {
       // ★ 每个片源检测一次顶部绿条（源帧自带时裁掉）；换源必须重新判定（P1-1）
       if (!this._syncSourceState()) return this._skip('source');
 
-      this._updateUniformBuffer();
-
-      let bindGroup;
-      // ★ 阶段 4：RIFE 中间帧优先（frameInterpolation=2 且已生成）
-      if (this.settings?.frameInterpolation >= 2 && this._rifeMidTex) {
-        bindGroup = this._createRifeBindGroup();
+      // ★ 2.2.7：RIFE 呈现调度 —— source tick 画延迟一帧的源帧（prevTex），
+      //   mid tick 画刚生成的 mid，两拍交替 = 30fps 源输出 60 次/秒。
+      //   rVFC 回调时新帧刚到达、mid 还没生成，所以源帧延迟一帧显示。
+      // ★ 2.2.8：源帧与各相位 mid 都是全画幅同尺寸纹理，统一走 copy 布局绑定组
+      //   （按纹理身份小缓存，源/mid 交替绑定不重建）
+      const rifeTex = this._rifeFrameTexForDraw();
+      let bindGroup = null;
+      this._rifeTexActive = false;
+      if (rifeTex) {
+        bindGroup = this._createRifeSrcBindGroup(rifeTex);
         if (bindGroup) {
-          // RIFE 路径成功，跳过外部纹理 / copy 路径
-        } else {
+          this._rifeTexActive = true;
+        } else if (rifeTex === this._rifeMidTex) {
           this._rifeMidTex = null; // 绑定失败，下次重试
         }
       }
+      // RIFE 激活时绑定组是 copy 布局（binding 0 = mid / 源帧纹理），必须先把
+      //   UV 修正的开关定下来再更新 uniform（inactive 时退回 external/copy 路径）
+      this._updateUniformBuffer();
       if (!bindGroup && this.useExternalTexture) {
         // ★ 路径 1：importExternalTexture（零拷贝，AVC 基本都走这条）
         try {
@@ -3299,7 +3714,7 @@ class VideoRenderer {
       // RIFE 生效时绑定组是 copy 布局（binding 0 = mid 纹理），管线必须同布局 ——
       // external 布局管线的 binding 0 是 texture_external，绑 mid 视图会报
       // 「Bind group layout does not match」并废掉整个 command buffer。
-      const rifeActive = this.settings?.frameInterpolation >= 2 && !!this._rifeMidTex && !this._rifeDegraded;
+      const rifeActive = this.settings?.frameInterpolation >= 2 && this._rifeTexActive && !this._rifeDegraded;
       const pipeline = rifeActive
         ? this.shared.getCopyPipeline(this.canvasFormat)
         : this.pipeline;
@@ -3326,21 +3741,12 @@ class VideoRenderer {
       this.device.queue.submit([commandEncoder.finish()]);
 
       // ★ 阶段 4：帧混合 / RIFE —— 画完之后更新上一帧
-      if (this.settings?.frameInterpolation > 0) {
-        if (this.settings?.frameInterpolation >= 2) {
-          // ★ RIFE 模式：与取帧路径解耦，直接从 <video> 取 prev/curr（P1-6）
-          if (!this._rifeDegraded) {
-            // ★ 步骤 3e：不再用 deviceType 预判算力。
-            //   Windows D3D12 后端上 adapter.info.deviceType 不可靠（可能为空
-            //   被 || 'cpu' 兜底成 cpu，或误报 low-power），RX6800XT 等独显
-            //   会被误杀。真实算力交给下面的帧时探针（8ms 阈值）判定；
-            //   shader-f16 缺失时 createRT 会失败，由 .catch() 降级。
-            this._maybeGenerateRifeMid();
-          }
-        } else {
-          // 帧混合：prevFrameTexture 在「画完之后」更新为当前帧
-          this._copyCurrentToPrevFrame();
-        }
+      //（RIFE mid 生成已挪到源帧回调：_renderWithVideoFrameCallback /
+      //  _renderWithAnimationFrame 每帧调用一次 _maybeGenerateRifeMid，
+      //  60Hz 呈现拍的 _renderFrame 不再触发生成）
+      if (this.settings?.frameInterpolation > 0 && this.settings?.frameInterpolation < 2) {
+        // 帧混合：prevFrameTexture 在「画完之后」更新为当前帧
+        this._copyCurrentToPrevFrame();
       }
 
       if (!this._hasRenderedOnce) {
@@ -3385,6 +3791,17 @@ class VideoRenderer {
 
   stopRendering() {
     this.isRendering = false;
+    this._stopRifePresenter();
+    this._rifeDrawKind = '';
+    this._rifeDrawTex = null;
+    this._rifeMidPending = false;
+    this._rifeMidShown = false;
+    this._rifeSlots = [];
+    this._rifeSlotIdx = 0;
+    this._rifePairReady = false;
+    this._rifeMidTexs = [];
+    this._rifeNextSlotAt = 0;
+    this._rifeOutCarry = 0;
     this._stopCanvasWatch();
     if (this.videoFrameCallbackId !== null && this.video) {
       try { this.video.cancelVideoFrameCallback(this.videoFrameCallbackId); } catch {}
@@ -3469,10 +3886,17 @@ class VideoRenderer {
     // ★ 2.2.6：RIFE 纹理清理 —— mid 输出纹理归渲染器自持；在途 generateMid
     //   可能仍引用它们，统一等队列静默再销毁（Dawn 不再报 Destroyed texture）。
     this._rifeMidTex = null;
-    const rifeTexs = [this._rifeOutTex, this._rifePrevTex, this._rifeCurrTex].filter(Boolean);
+    const rifeTexs = [this._rifeOutTex, this._rifePrevTex, this._rifeCurrTex]
+      .concat((this._rifeOutTexs || []).slice(1))
+      .filter(Boolean);
     this._rifeOutTex = null;
+    this._rifeOutTexs = [];
     this._rifePrevTex = null;
     this._rifeCurrTex = null;
+    this._rifeMidTexs = [];
+    this._rifeSlots = [];
+    this._rifePairTexB = null;
+    this._rifeBgCache = [];
     const releaseRifeTexs = () => {
       for (const t of rifeTexs) { try { t.destroy(); } catch {} }
     };

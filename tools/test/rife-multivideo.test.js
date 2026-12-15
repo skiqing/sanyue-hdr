@@ -182,6 +182,47 @@ test('generateMid 优先写调用方自持 outTex；未传时回退全局 ensure
   await g2.done;
 });
 
+test('2.2.8 generateMids：一次多相位调用，outTexs 一一对应，优先时间戳 gpuMs', async () => {
+  const device = makeDevice();
+  const calls = [];
+  const { HdrRife } = makeCtx(async () => ({
+    destroy() {},
+    pollStatic: null,
+    runPairMultiTimed(a, b, ts, outTexs) {
+      calls.push({ a, b, ts: [...ts], outTexs: [...outTexs] });
+      return { gpuMs: Promise.resolve(7.5) };
+    },
+  }));
+  await HdrRife.ensureRT(device, 1280, 720);
+  const texs = [{ id: 1 }, { id: 2 }, { id: 3 }];
+  const g = await HdrRife.generateMids(device, { a: 1 }, { b: 2 }, 1280, 720, [0.25, 0.5, 0.75], texs);
+  assert.ok(g && g.mids, 'generateMids 返回 mids');
+  assert.deepEqual([...g.mids.map((t) => t.id)], [1, 2, 3], 'outTexs 按相位一一对应');
+  assert.equal(calls.length, 1, '一次多相位调用');
+  assert.deepEqual(calls[0].ts, [0.25, 0.5, 0.75]);
+  assert.deepEqual(calls[0].outTexs.map((t) => t.id), [1, 2, 3]);
+  assert.equal(await g.done, 7.5, '时间戳 gpuMs 优先于墙钟');
+});
+
+test('2.2.8 generateMids：无计时多相位接口时回退 prepPair + 逐相位 runT', async () => {
+  const device = makeDevice();
+  const order = [];
+  const { HdrRife } = makeCtx(async () => ({
+    destroy() {},
+    pollStatic: null,
+    prepPair() { order.push('trunk'); },
+    runT(t, outTex) { order.push('head:' + t + ':' + outTex.id); },
+  }));
+  await HdrRife.ensureRT(device, 1280, 720);
+  const texs = [{ id: 'a' }, { id: 'b' }];
+  const g = await HdrRife.generateMids(device, {}, {}, 1280, 720, [1 / 3, 2 / 3], texs);
+  assert.ok(g && g.mids, '回退路径也返回 mids');
+  assert.deepEqual(order, ['trunk', 'head:0.3333333333333333:a', 'head:0.6666666666666666:b'],
+    'trunk 一次，随后每个相位各一个 head');
+  const ms = await g.done;
+  assert.ok(ms === null || typeof ms === 'number', 'done 解析为数值或 null');
+});
+
 test('源码锚点：video.js 每渲染器自持 mid 输出纹理并传给 generateMid', () => {
   assert.ok(videoSrc.includes('this._rifeOutTex = null'), '渲染器初始化自持输出纹理字段');
   const at = videoSrc.indexOf('_ensureRifeTextures(w, h) {');

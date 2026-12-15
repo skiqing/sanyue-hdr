@@ -13,7 +13,7 @@
 - **实时 HDR 增强**：用 WebGPU 在 GPU 上逐帧做色调映射，支持 BT.2446a、BT.2394、ACES 与自定义幂函数曲线
 - **高精度缩放**（`scaleAlgorithm`）：缩放倍率 ≥2.5 时可选 lanczos-3（Mitchell-Netravali）或 bicubic（Catmull-Rom），默认 box 保持零差异
 - **色域映射**（`gamutMapping`）：广色域源输出前收敛到目标色域，clip 等比缩放保色相、compress 软压缩更平滑；默认关闭
-- **帧插值**（`frameInterpolation`）：帧混合（blend）或 RIFE v7-small 神经插帧（rife，需 Chrome 121+ 的 `shader-f16`；核显/低功耗/超时自动降级）；默认关闭
+- **帧插值**（`frameInterpolation`）：帧混合（blend）或 RIFE v7-small 神经插帧（rife，需 Chrome 121+ 的 `shader-f16`；核显/低功耗/超时自动降级）；RIFE 模式支持 2–4× 插帧倍率（`rifeMultiplier`）与最高输出帧率上限（`rifeMaxFps`，输出 = min(源帧率×倍率, 该值)）；默认关闭
 - **双层合成**：把画面拆成低频 base 与高频 detail，压高光时不压平局部对比
 - **HDR 源智能处理**：PQ / HLG HDR 视频可接管增强，也可原样跳过交给系统播放
 - **去色带 / 锐化**：多尺度自适应 deband 与 CAS 锐化，两个独立开关，可同时开启

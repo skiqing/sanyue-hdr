@@ -8,6 +8,61 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [2.2.8] — 2026-12-16
+
+整数倍率插帧 + 最高帧率上限：「倍率」决定每对源帧要插几步，`rifeMaxFps`
+仍作输出帧率上限（`outFps = min(源帧率 × 倍率, 该值)`）；呈现调度改为按输出
+周期抽槽，不再只靠源帧回调驱动。
+
+### 新增
+
+- **RIFE 插帧倍率（`rifeMultiplier`，2/3/4，默认 2）**：
+  - 有效输出 `outFps = min(源帧率 × 倍率, rifeMaxFps)`，`mEff = outFps / 源帧率`
+    （被上限钳制后可为小数，如 24fps × 3 = 60fps → 2.5×）。源帧率达到上限时
+    仍由原上限闸门自动关闭插帧（保留原功能）。
+  - 相位规划：每对源帧按 `1/mEff` 递推相位，落在 (0,1) 的相位各生成一张 mid，
+    落在 1 的边界是源帧 B；余数 carry 跨 pair 延续，保证平均输出帧数 = outFps
+    且相位均匀（2× → [.5, 源B]；3× → [.33, .67, 源B]；2.5× → 交替
+    [.4, .8] / [.2, .6, 源B]）。
+  - popup「帧插值」板块新增「RIFE 插帧倍率」滑块（关闭/非 rife 模式联动禁用），
+    `rifeMaxFps` 文案更新为输出帧率上限口径；诊断 `rife` 新增
+    `mul / effMul / outFps / phases / lateSlots`。
+- **多相位一次生成（`rife-rt.js` / `rife.js`）**：新增 `runPairMulti` /
+  `runPairMultiTimed`（trunk 与时间 t 无关，一次 trunk + 每相位一个 head）与
+  `generateMids`；无多相位路径时回退 `prepPair + runT`，单相位回退 `runPair`。
+- **抽槽呈现（`video.js`）**：RIFE 激活后由 rAF 按输出周期 `1000/outFps`
+  消费输出槽位（相位 mid / 源帧 B / 上一对未消费的源帧槽），未到槽位不提交，
+  描述符耗尽画延迟源帧兜底；落后超过 1.5 个周期对齐当前槽不补画；暂停/seek/
+  切集产生 >250ms 间隙时整对作废重排。非整除节奏（如 24fps × 2 = 48fps 在
+  60Hz 上）自然抽稀为 3:2 交错。
+
+### 性能与修复
+
+- 每渲染器自持 4 张 mid 输出纹理（`_rifeOutTexs`，首张沿用 `_rifeOutTex`）；
+  源帧与各相位 mid 统一走 copy 布局绑定组并按纹理身份小缓存（≤8 项）；
+  生成失败/降级/换源/停止/销毁路径同步清理槽位与多相位状态。
+- GPU 探针 gpuMs 仍是「一对源帧整组输出」的总耗时，预算按源帧间隔口径比对
+  （不按输出周期分摊，避免多相位被误判超预算而错误降级）。
+- 修复：RIFE 生成失败时解除 prev 常驻（旧实现会一直画旧 prev 导致画面冻结）；
+  降级/换源时重置呈现调度与延迟源帧绑定组。
+
+### 验收与工程
+
+- 新增/重写 `tools/test/rife-presentation.test.js`（10 条：目标表、相位规划、
+  抽槽行为、纹理选择、rAF 续订、重置、源码锚点）；`rife-multivideo.test.js`
+  补 `generateMids` 多相位与回退用例；`settings.test.js` 补倍率默认/范围/夹紧。
+  单测 490/490 通过。
+- `check-rife-parity` 新增多相位等价门禁：`runPairMulti` / `runPairMultiTimed`
+  每个相位输出与单独 `prepPair + runT` 逐位一致（max = 0.0/255）。
+- 真机诊断（本地 720p 30/24fps 8 场景 + B 站 24fps 4 场景 + popup 界面）
+  全部通过、零 GPU 报错/异常：B 站 24fps 2×/上限 60 → 输出 48fps；3×/上限 60 →
+  有效 2.5× 输出 60.0fps；2×/上限 30 → 输出 30fps。
+- 其余门禁（lint / wgsl / shader-parity / dual-output / probe-knobs /
+  rife-contract / rife-tune / coverage / verify-baseline / baseline --check）
+  全部通过。
+
+---
+
 ## [2.2.6] — 2026-12-15
 
 真实站点验收修复：同一页面存在多个不同尺寸 `<video>`（主视频 + 预览/小窗，

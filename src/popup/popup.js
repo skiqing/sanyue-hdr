@@ -183,6 +183,8 @@
     frameInterpolation: document.getElementById('frame-interpolation'),
     frameInterpStatus: document.getElementById('frame-interp-status'),
     rifeDownscale: document.getElementById('rife-downscale'),
+    rifeMultiplier: document.getElementById('rife-multiplier'),
+    rifeMultiplierValue: document.getElementById('rife-multiplier-value'),
     rifeMaxFps: document.getElementById('rife-max-fps'),
     rifeMaxFpsValue: document.getElementById('rife-max-fps-value'),
 
@@ -1083,6 +1085,10 @@
     // ★ 2.1：RIFE 降采样开关（仅 rife 模式有意义，blend/off 下置灰不隐藏）
     el.rifeDownscale.checked = settings.rifeDownscale === true;
     el.rifeDownscale.disabled = settings.frameInterpolation < 2;
+    // ★ 2.2.8：RIFE 插帧倍率（仅 rife 模式有意义）
+    el.rifeMultiplier.value = settings.rifeMultiplier;
+    el.rifeMultiplierValue.textContent = settings.rifeMultiplier + '×';
+    el.rifeMultiplier.disabled = settings.frameInterpolation < 2;
     // ★ 2.1：RIFE 最高帧率（rifeMaxFps）—— 同样仅 rife 模式有意义
     el.rifeMaxFps.value = settings.rifeMaxFps;
     el.rifeMaxFpsValue.textContent = settings.rifeMaxFps + ' fps';
@@ -1654,7 +1660,15 @@
     el.frameInterpolation.addEventListener('change', () => {
       settings.frameInterpolation = enumIndex(HDRSettings.FRAME_INTERPOLATION_MODES, el.frameInterpolation.value);
       el.rifeDownscale.disabled = settings.frameInterpolation < 2;
+      el.rifeMultiplier.disabled = settings.frameInterpolation < 2;
       el.rifeMaxFps.disabled = settings.frameInterpolation < 2;
+      markDirty();
+    });
+
+    // ★ 2.2.8：RIFE 插帧倍率（整数 2/3/4）
+    el.rifeMultiplier.addEventListener('input', () => {
+      settings.rifeMultiplier = Math.round(parseFloat(el.rifeMultiplier.value));
+      el.rifeMultiplierValue.textContent = settings.rifeMultiplier + '×';
       markDirty();
     });
 

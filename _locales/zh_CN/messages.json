@@ -305,7 +305,15 @@
    },
    "rifeMaxFpsDesc": {
       "description": "Quality (2.1 Stage 4) \u2014 rifeMaxFpsDesc",
-      "message": "仅 rife 模式生效：源帧率达到该值后不再插帧（60fps 源插成 120fps 无意义还白烧算力）；低于该值才插值"
+      "message": "仅 rife 模式生效：插帧输出帧率上限（输出 = min(源帧率×倍率, 该值)）；源帧率达到该值后不再插帧"
+   },
+   "rifeMultiplierLabel": {
+      "description": "Quality (2.2.8 Stage 4) \u2014 rifeMultiplierLabel",
+      "message": "RIFE 插帧倍率"
+   },
+   "rifeMultiplierDesc": {
+      "description": "Quality (2.2.8 Stage 4) \u2014 rifeMultiplierDesc",
+      "message": "仅 rife 模式生效：每对源帧按倍率生成中间帧（2× / 3× / 4×）；最终输出帧率还要受下面的最高帧率限制，取两者较小值"
    },
    "shaderInitFailed": {
       "description": "Localized UI text (Stage 4 / P3-5)",

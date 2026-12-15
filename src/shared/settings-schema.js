@@ -181,6 +181,8 @@
     frameInterpolation: { min: 0, max: FRAME_INTERPOLATION_MODES.length - 1, step: 1 },
     // ★ 2.1：RIFE 最高帧率（30–120，步长 5）。低于该值的源才插帧
     rifeMaxFps: { min: 30, max: 120, step: 5 },
+    // ★ 2.2.8：RIFE 整数插帧倍率（2×/3×/4×）；有效输出 = min(源×倍率, 最高帧率)
+    rifeMultiplier: { min: 2, max: 4, step: 1 },
   };
 
   // Windows SDR 亮度滑块 → nits（popup 读数与渲染端 headroom 必须同一口径）
@@ -1144,7 +1146,11 @@
     rifeDownscale: true,
     // ★ 2.1：RIFE 最高帧率。源帧率达到该值后不再插帧 —— 60fps 源插成
     //   120fps 无意义还白烧算力（插值只在源帧率低于上限时才有收益）。
+    // ★ 2.2.8：同时作为插帧输出帧率上限：输出 = min(源帧率×倍率, 该值)
     rifeMaxFps: 60,
+    // ★ 2.2.8：RIFE 插帧倍率（整数 2×/3×/4×）。每对源帧生成 (倍率-1) 张
+    //   中间帧；超过最高帧率的部分被上限钳掉（等效倍率可为小数）
+    rifeMultiplier: 2,
   };
 
   function deepClone(obj) {
@@ -1576,6 +1582,10 @@
       //   侧只保证落在 RANGES 内，避免导入快照的任意值穿透到渲染判定）
       if (raw.rifeMaxFps !== undefined) {
         merged.rifeMaxFps = Math.round(clampField('rifeMaxFps', raw.rifeMaxFps, merged.rifeMaxFps));
+      }
+      // ★ 2.2.8：RIFE 插帧倍率 —— 整数 2/3/4 夹紧
+      if (raw.rifeMultiplier !== undefined) {
+        merged.rifeMultiplier = Math.round(clampField('rifeMultiplier', raw.rifeMultiplier, merged.rifeMultiplier));
       }
       // ★ 子域折叠状态（字符串数组，白名单枚举）
       if (Array.isArray(raw.collapsedSubsections)) {

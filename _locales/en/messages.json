@@ -305,7 +305,15 @@
    },
    "rifeMaxFpsDesc": {
       "description": "Quality (2.1 Stage 4) — rifeMaxFpsDesc",
-      "message": "RIFE mode only: interpolation stops once the source reaches this FPS (interpolating a 60fps source to 120fps is pointless and just burns GPU); interpolation only kicks in below this value"
+      "message": "RIFE mode only: output frame-rate cap (output = min(source FPS × multiplier, this value)); interpolation stops once the source reaches this FPS"
+   },
+   "rifeMultiplierLabel": {
+      "description": "Quality (2.2.8 Stage 4) — rifeMultiplierLabel",
+      "message": "RIFE interpolation multiplier"
+   },
+   "rifeMultiplierDesc": {
+      "description": "Quality (2.2.8 Stage 4) — rifeMultiplierDesc",
+      "message": "RIFE mode only: generate mid frames per source pair by this multiplier (2× / 3× / 4×); the final output rate is also capped by the max FPS setting below (smaller of the two wins)"
    },
    "shaderInitFailed": {
       "description": "Localized UI text (Stage 4 / P3-5)",

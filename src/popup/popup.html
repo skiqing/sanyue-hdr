@@ -123,10 +123,16 @@
         </div>
         <p class="setting-desc" data-i18n="rifeDownscaleDesc">仅 rife 模式生效：1080p 及以上源先降到 720p 再喂 RIFE（算力约省一半以上），主管线仍按原分辨率渲染，代价是细节略软；≤720p 源不降</p>
         <div class="setting-header" style="margin-top:8px;">
+          <label for="rife-multiplier" data-i18n="rifeMultiplierLabel">RIFE 插帧倍率</label>
+          <span class="setting-value" id="rife-multiplier-value">2×</span>
+        </div>
+        <p class="setting-desc" data-i18n="rifeMultiplierDesc">仅 rife 模式生效：每对源帧按倍率生成中间帧（2× / 3× / 4×）；最终输出帧率还要受下面的最高帧率限制，取两者较小值</p>
+        <input type="range" id="rife-multiplier" value="2" data-range="rifeMultiplier" style="width:100%;">
+        <div class="setting-header" style="margin-top:8px;">
           <label for="rife-max-fps" data-i18n="rifeMaxFpsLabel">RIFE 最高帧率</label>
           <span class="setting-value" id="rife-max-fps-value">60 fps</span>
         </div>
-        <p class="setting-desc" data-i18n="rifeMaxFpsDesc">仅 rife 模式生效：源帧率达到该值后不再插帧（60fps 源插成 120fps 无意义还白烧算力）；低于该值才插值</p>
+        <p class="setting-desc" data-i18n="rifeMaxFpsDesc">仅 rife 模式生效：插帧输出帧率上限（输出 = min(源帧率×倍率, 该值)）；源帧率达到该值后不再插帧</p>
         <input type="range" id="rife-max-fps" value="60" data-range="rifeMaxFps" style="width:100%;">
         <p class="setting-desc hidden" id="frame-interp-status" data-i18n="frameInterpStatus" data-i18n-empty="true"></p>
       </div>

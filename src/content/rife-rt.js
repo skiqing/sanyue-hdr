@@ -2433,6 +2433,61 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     return { gpuMs };
   }
 
+  // ★ 2.2.8：多相位一次 trunk + 每相位一个 head（t-factored 图 trunk 与 t 无关）。
+  //   filmBuf 是共享 uniform，必须在每次 head 提交前写入该相位的 FiLM 参数 ——
+  //   逐个 runT 提交（队列顺序保证每次提交读到对应的 writeBuffer）。
+  function runPairMulti(a, b, ts, outTexs) {
+    if (!textureInput) throw new Error('runPairMulti: texture-input mode only');
+    if (!textureOutput) throw new Error('runPairMulti: texture-output mode only');
+    prepPair(a, b);
+    for (let i = 0; i < ts.length; i++) runT(ts[i], outTexs[i]);
+  }
+
+  function runPairMultiTimed(a, b, ts, outTexs) {
+    if (!tqSet) {
+      runPairMulti(a, b, ts, outTexs);
+      return { gpuMs: Promise.resolve(null) };
+    }
+    let slot = null;
+    for (const s of tqSlots) if (!s.busy) { slot = s; break; }
+    if (!slot) {
+      runPairMulti(a, b, ts, outTexs);
+      return { gpuMs: Promise.resolve(null) };
+    }
+    slot.busy = true;
+    try {
+      const encT = device.createCommandEncoder();
+      recordTrunk(a, b, encT, { querySet: tqSet, idx: 0 });
+      device.queue.submit([encT.finish()]);
+      for (let i = 0; i < ts.length; i++) {
+        const enc = device.createCommandEncoder();
+        if (i === ts.length - 1) recordHead(ts[i], outTexs[i], enc, { querySet: tqSet, idx: 1 });
+        else recordHead(ts[i], outTexs[i], enc);
+        device.queue.submit([enc.finish()]);
+      }
+      const encR = device.createCommandEncoder();
+      encR.resolveQuerySet(tqSet, 0, 2, tqResolve, 0);
+      encR.copyBufferToBuffer(tqResolve, 0, slot.buf, 0, 16);
+      device.queue.submit([encR.finish()]);
+    } catch (e) {
+      slot.busy = false;
+      throw e;
+    }
+    const gpuMs = slot.buf.mapAsync(GPUMapMode.READ).then(() => {
+      const ts = new BigUint64Array(slot.buf.getMappedRange().slice(0));
+      slot.buf.unmap();
+      const ms = Number(ts[1] - ts[0]) / 1e6;
+      return Number.isFinite(ms) && ms >= 0 ? ms : null;
+    }).catch(() => {
+      try { slot.buf.unmap(); } catch { /* 未进入 mapped：忽略 */ }
+      return null;
+    }).then((ms) => {
+      slot.busy = false;
+      return ms;
+    });
+    return { gpuMs };
+  }
+
   convFlush(); // all weight conversions leave in one submit
   // explicit release: a res/model rebuild otherwise doubles ~10-20MB of VRAM
   // until GC finds the old runtime (buffer destroy is safe while submitted
@@ -2489,7 +2544,8 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     } catch (e) { try { statStage.unmap(); } catch {} statMapped = false; return null; }
   }
 
-  return { run, runMulti, prepPair, runT, runPair, runPairTimed, profile, profileT, destroy, w, h,
+  return { run, runMulti, prepPair, runT, runPair, runPairTimed,
+    runPairMulti, runPairMultiTimed, profile, profileT, destroy, w, h,
     setStatic, pollStatic, pollStaticRaw };
 }
 

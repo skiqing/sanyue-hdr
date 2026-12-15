@@ -1705,7 +1705,7 @@ test('P2-5：滑杆范围只来自 RANGES，HTML 不再硬编码 min/max', () =>
   assert.ok(S.RANGES && typeof S.clampField === 'function');
   assert.ok(!/(^|\s)(min|max|step)=/.test(popupHtml), 'popup.html 不得再写死 min/max/step');
   const keys = [...popupHtml.matchAll(/data-range="([^"]+)"/g)].map((m) => m[1]);
-  assert.equal(keys.length, 29, '29 个数值控件都应带 data-range（含 2.0 观感强度/环境亮度 + 阶段 3 显存预算 + 2.1 RIFE 最高帧率）');
+  assert.equal(keys.length, 30, '30 个数值控件都应带 data-range（含 2.0 观感强度/环境亮度 + 阶段 3 显存预算 + 2.1 RIFE 最高帧率 + 2.2.8 RIFE 倍率）');
   for (const key of keys) assert.ok(S.RANGES[key], 'RANGES 缺少 ' + key);
   assert.ok(popup.includes('function applyRanges()'));
   // 必须在 render() 读 min/max 之前注入
@@ -4974,8 +4974,8 @@ test('1.2.56 契约：诊断报出 playbackRate/srcFps/renderMs，弹窗先报�
   // 1.3.16 / P3：两条循环共用 _drawOnce，计时只需一处；两个回调都必须走它
   assert.equal((renderers.match(/_recordRenderCost\(performance\.now\(\) - t0\)/g) || []).length, 1,
     '计时统一在 _drawOnce，rVFC 与 rAF 回退共用');
-  assert.equal((renderers.match(/this\._drawOnce\(true\)/g) || []).length, 2,
-    'rVFC 与 rAF 两条循环都必须通过 _drawOnce 记账');
+  assert.equal((renderers.match(/this\._drawOnce\(true\)/g) || []).length, 3,
+    'rVFC、rAF 回退与 2.2.7 的 mid 呈现拍都必须通过 _drawOnce 记账');
 });
 
 // ---------- 1.2.57：浏览器丢的帧不会进回调，只能问浏览器 ----------
@@ -7289,6 +7289,21 @@ test('2.1 P0-2：缩放/色域/帧插值默认值为下标 0，normalize 只接�
     rifeMaxFps: 10,
   }));
   assert.equal(n.rifeMaxFps, 30, 'rifeMaxFps 低于下界夹到 30');
+
+  // ★ 2.2.8：rifeMultiplier 默认 2×，整数 2..4 夹紧
+  assert.equal(S.DEFAULT_SETTINGS.rifeMultiplier, 2);
+  assert.equal(S.RANGES.rifeMultiplier.min, 2);
+  assert.equal(S.RANGES.rifeMultiplier.max, 4);
+  assert.equal(S.RANGES.rifeMultiplier.step, 1);
+  assert.equal(S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
+    rifeMultiplier: 9,
+  })).rifeMultiplier, 4, 'rifeMultiplier 超上界夹到 4');
+  assert.equal(S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
+    rifeMultiplier: 1,
+  })).rifeMultiplier, 2, 'rifeMultiplier 低于下界夹到 2');
+  assert.equal(S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
+    rifeMultiplier: '3x',
+  })).rifeMultiplier, 2, 'rifeMultiplier 非法值回落默认 2');
 
   // 旧 UI 口径的字符串 / 越界值一律回落默认 0，不允许脏值穿透
   n = S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
