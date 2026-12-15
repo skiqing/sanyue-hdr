@@ -20,11 +20,13 @@ const assert = require('node:assert/strict');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+// 阶段 1 拆分后按拼接口径读取（纯搬迁，锚点语义不变）
+const readRenderers = () => read('src/content/video.js') + '\n' + read('src/content/image.js');
 
 const shaders = read('src/content/shaders.js');
 const utilsSrc = read('src/content/utils.js');
 const schemaSrc = read('src/shared/settings-schema.js');
-const renderers = read('src/content/renderers.js');
+const renderers = readRenderers();
 const popup = read('src/popup/popup.js');
 const html = read('src/popup/popup.html');
 const localeEn = read('_locales/en/messages.json');
@@ -150,7 +152,7 @@ test('行为：RANGES 域 —— grainAmount 0~0.5 / grainScale 8~64', () => {
 
 test('行为：v19 迁移只补缺省，不动既有参数', () => {
   const s = S.migrateSettings({ _version: 17, deband: { threshold: 0.02 }, dither: { enabled: false } });
-  assert.equal(s._version, 19);
+  assert.equal(s._version, 20);
   assert.equal(s.dither.enabled, false, '显式存过的值原样保留');
   assert.equal(s.deband.threshold, 0.02, '既有参数不动');
   const s2 = S.migrateSettings({ _version: 17 });
@@ -160,7 +162,7 @@ test('行为：v19 迁移只补缺省，不动既有参数', () => {
   assert.equal(s2.grain.scale, 32);
   // v16 直接跳 v18 也补
   const s3 = S.migrateSettings({ _version: 16 });
-  assert.equal(s3._version, 19);
+  assert.equal(s3._version, 20);
   assert.equal(s3.dither.enabled, true);
 });
 

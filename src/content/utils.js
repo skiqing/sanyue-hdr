@@ -18,6 +18,22 @@ const ADAPTER_OPTIONS = (() => {
   }
 })();
 
+// 阶段 3：Firefox / Safari 兜底检测。
+// Chrome ≥ 113 / Edge 走 WebGPU 主路径；Firefox / Safari 无 WebGPU 时
+// 降级为 2D canvas + CSS filter（SDR 曲线），弹窗明示「SDR 模式」。
+function detectBrowserFallback() {
+  const ua = navigator.userAgent;
+  // Firefox： UA 含 "Firefox" 或 "Gecko"（排除 SeaMonkey 等古董）
+  if (/Firefox\/|Gecko\/|rv:/i.test(ua) && !/Seamonkey/i.test(ua)) {
+    return { browser: 'firefox', fallback: true };
+  }
+  // Safari：UA 含 "Safari" 但非 Chrome（Chrome 的 UA 也含 Safari）
+  if (/Safari/i.test(ua) && !/Chrome/i.test(ua) && !/Chromium/i.test(ua)) {
+    return { browser: 'safari', fallback: true };
+  }
+  return { browser: 'chrome', fallback: false };
+}
+
 function isSameOriginUrl(url) {
   try {
     const parsed = new URL(url, location.href);
@@ -340,6 +356,49 @@ function releaseRelativeContainer(container) {
   }
 }
 
+// ★ 2.1：视频盒子稳定化 —— 元数据到达前占位 16:9，到达后锁真实比例。
+//   根因：没写 width/height 属性、CSS 又没给固定高度的 <video>，元数据到达前
+//   按默认 300×150 渲染（height:auto 时高度 = 宽 × 150/300），loadedmetadata
+//   后按真实宽高比重排 → 下方内容整体下跳（CLS，表现为「页面向下跳动」）。
+//   扩展在接管前把比例锁进内联 aspect-ratio：16:9 占位（网络视频绝对多数），
+//   元数据到达后修正为真实比例；有 width/height 属性或站点已固定高度的元素
+//   原生已稳定，一律跳过 —— 内联样式零侵入，release 时原样移除。
+const aspectStabilized = new WeakMap();
+function stabilizeVideoAspect(video, ratio) {
+  if (!video || aspectStabilized.has(video)) return false;
+  // 有 width/height 属性：浏览器原生按属性比例占位，无需干预
+  if (video.hasAttribute('width') || video.hasAttribute('height')) return false;
+  if (video.style.aspectRatio) return false;   // 站点已有内联比例
+  let h = 'auto';
+  try { h = getComputedStyle(video).height; } catch {}
+  if (h !== 'auto') return false;              // 站点给了固定高度，aspect-ratio 不参与排版
+  const value = String(ratio);
+  video.style.aspectRatio = value;
+  aspectStabilized.set(video, value);   // 记住写入值，release 时只清「还是我们写的」那份
+  return true;
+}
+// 元数据到达：用真实比例覆盖占位（16:9 猜错也不留误差）
+function correctVideoAspect(video) {
+  if (!video || !aspectStabilized.has(video)) return false;
+  if (!video.videoWidth || !video.videoHeight) return false;
+  const value = (video.videoWidth / video.videoHeight).toFixed(6);
+  video.style.aspectRatio = value;
+  // ★ 2.2 修复：修正后的值也要记进 map —— 否则 release 时比对的是占位值，
+  //   「还是我们写的」判定失败，销毁后内联 aspect-ratio 残留在页面上。
+  aspectStabilized.set(video, value);
+  return true;
+}
+// 渲染器销毁：移除我们写入的内联比例，页面回到原生行为。
+//   站点若在我们之后又写过自己的比例（值已变），不删 —— 那是它的资产。
+function releaseVideoAspect(video) {
+  if (!video) return false;
+  const value = aspectStabilized.get(video);
+  if (!value) return false;
+  if (video.style.aspectRatio === value) video.style.aspectRatio = '';
+  aspectStabilized.delete(video);
+  return true;
+}
+
 // P2-5：合成 uniform 时的兜底范围来自 settings-schema 的 RANGES（与 popup、
 // normalizeSettings 同一张表）。这里的夹紧是最后一道防线 —— storage 可能被
 // 旧版本迁移、导入快照或手工编辑写入越界值，而 Math.pow(2, 1e9) = Infinity
@@ -350,7 +409,7 @@ function clampUnit(name, value, fallback) {
   const range = (typeof HDRSettings !== 'undefined' && HDRSettings && HDRSettings.RANGES)
     ? HDRSettings.RANGES[name]
     : null;
-  return range ? Math.min(Math.max(n, range.min), range.max) : n;
+  return range ? Math.min(Math.max(n, range.min), range.max) : fallback;
 }
 
 // ★ 输出长度由 UNIFORM_FIELDS 决定（见 shaders.js / UNIFORM_FLOATS），此处不写死数量
@@ -493,6 +552,13 @@ function computeUniformData(
   //   天然旁路（管线级改动的红线：B1 开启时基线必然红，不许动阈值迁就）。
   out[U.denoiseEnabled] = settings.denoise?.enabled ? 1.0 : 0.0;
   out[U.denoiseStrength] = clampUnit('denoiseStrength', settings.denoise?.strength ?? 0.6, 0.6);
+  // ★ 阶段 1：缩放算法（0=box, 1=lanczos-3, 2=bicubic）
+  out[U.scaleAlgorithm] = typeof settings.scaleAlgorithm === 'number' ? settings.scaleAlgorithm : 0;
+  // ★ 阶段 2：色域映射（0=off, 1=clip, 2=compress）
+  out[U.gamutMapping] = typeof settings.gamutMapping === 'number' ? settings.gamutMapping : 0;
+  // ★ 阶段 4：帧插值（0=off, 1=blend, 2=rife）+ 插值位置（0=原帧, 0.5=中间帧）
+  out[U.frameInterpolation] = typeof settings.frameInterpolation === 'number' ? settings.frameInterpolation : 0;
+  out[U.frameIndex] = extra?.frameIndex ?? 0.0;
 }
 // ============ 1D 色调 LUT（阶段 2）============
 // r16float 纹理，6 行：0/1 单层 SDR/HDR，2/3 8bit 双层，4/5 16float 双层。

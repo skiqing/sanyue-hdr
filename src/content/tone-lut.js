@@ -26,6 +26,9 @@ class ToneLutManager {
     this._lastBt = null;
     this._lastW = NaN;
     this._lastM = NaN;
+    // 观感增强（2.0）：平滑后的映射强度与上次烘焙值；strength≈0 时走默认 dual 曲线
+    this._smoothedStrength = 0;
+    this._curveId = 'dual';
   }
 
   update(bt) {
@@ -35,14 +38,29 @@ class ToneLutManager {
     // 每帧热路径：settings 对象与两个目标值都没变，直接命中（external 路径每帧调用）
     if (this.fingerprint !== null && bt === this._lastBt &&
         w === this._lastW && m === this._lastM) return true;
-    const fp = HdrToneMath.lutFingerprint(bt);
+    // 观感增强：时间平滑迟滞（升 2 帧 / 降 8 帧收敛），<1% 视为不变
+    const perception = (bt && bt.perception) || {};
+    const targetStrength = Math.min(Math.max(Number(perception.strength) || 0, 0), 1);
+    this._smoothedStrength = HdrToneMath.smoothStrength(this._smoothedStrength, targetStrength);
+    // 有效强度四舍五入到 1% 粒度参与指纹：变化小于阈值时指纹不变、LUT 缓存命中
+    const effectiveBt = (targetStrength > 0 || this._smoothedStrength > 0)
+      ? Object.assign({}, bt, {
+        perception: {
+          strength: this._smoothedStrength,
+          envBrightness: Math.min(Math.max(perception.envBrightness == null ? 50 : perception.envBrightness, 0), 100),
+        },
+      })
+      : bt;
+    // ★ 阶段 3：基础曲线选择（bt2446a→dual, bt2394→bt2394, aces→aces）
+    this._curveId = this._smoothedStrength >= 0.005 ? 'perception' : HdrToneMath.baseCurveKey(bt);
+    const fp = HdrToneMath.lutFingerprint(effectiveBt, this._curveId);
     if (fp === this.fingerprint) {
       this._lastBt = bt;
       this._lastW = w;
       this._lastM = m;
       return true;
     }
-    const data = HdrToneMath.buildDualLut(bt, this.size);
+    const data = HdrToneMath.buildDualLut(effectiveBt, this.size, this._curveId);
     try {
       this.device.queue.writeTexture(
         { texture: this.texture },
@@ -61,6 +79,8 @@ class ToneLutManager {
       this._lastBt = null;
       this._lastW = NaN;
       this._lastM = NaN;
+      this._smoothedStrength = 0;
+      this._curveId = 'dual';
       return false;
     }
   }
@@ -73,5 +93,7 @@ class ToneLutManager {
     this.sampler = null;
     this.fingerprint = null;
     this._lastBt = null;
+    this._smoothedStrength = 0;
+    this._curveId = 'dual';
   }
 }

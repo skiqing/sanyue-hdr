@@ -17,6 +17,8 @@ const vm = require('vm');
 
 const ROOT = path.resolve(__dirname, '../..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+// 阶段 1 拆分后按拼接口径读取（纯搬迁，锚点语义不变）
+const readRenderers = () => read('src/content/video.js') + '\n' + read('src/content/image.js');
 
 function loadShared() {
   const ctx = { console };
@@ -75,7 +77,7 @@ function loadUtilsFn(names, extraCtx) {
 const utilsSrc = read('src/content/utils.js');
 const core = read('src/content/core.js');
 const sw = read('src/background/service-worker.js');
-const renderers = read('src/content/renderers.js');
+const renderers = readRenderers();
 const popup = read('src/popup/popup.js');
 const html = read('src/popup/popup.html');
 const localeEn = read('_locales/en/messages.json');
@@ -466,7 +468,7 @@ test('行为：账本版本不匹配 → 全新账本（不继承旧所有权）
 // ---------- v17 迁移 ----------
 test('行为：v16 → v19 依次初始化账本 + 补输出端缺省，不动任何参数', () => {
   const s = S.migrateSettings({ _version: 16, deband: { threshold: 0.02 }, hdrPeakNits: 2000 });
-  assert.equal(s._version, 19);
+  assert.equal(s._version, 20);
   assert.equal(s.deband.threshold, 0.02); // 原样保留
   assert.equal(s.hdrPeakNits, 2000);
   assert.equal(s.autoTune.version, 2);   // v17 初始化账本，v2（D1 v2 + noise 迟滞状态）
@@ -476,7 +478,7 @@ test('行为：v16 → v19 依次初始化账本 + 补输出端缺省，不动�
   assert.deepEqual([...Object.keys(s.autoTune.applied)], []);
   // 幂等：再迁一次不炸不丢
   const s2 = S.migrateSettings(s);
-  assert.equal(s2._version, 19);
+  assert.equal(s2._version, 20);
   assert.equal(s2.autoTune.enabled, true);
 });
 

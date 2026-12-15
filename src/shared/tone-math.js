@@ -170,7 +170,136 @@
   //   γ=1.4 是实测最优点：暗部 0~0.1 从 26 格增到 49 格，插值误差 7.17e-5 → 7.69e-7；
   //   γ 更大时暗部收益不再增加，高光代价却持续上升（γ1.8 高光误差 3.3 倍）。
   const LUT_GAMMA = 1.4;
-  function buildDualLut(bt, size) {
+
+  // ============ 观感增强曲线族（2.0 主打功能）============
+  // 分段 PQ-delta 映射线：SDR 源在 PQ 增量空间做 3 段线性映射。
+  //   锚点：P0=(0,0) 纯黑；P1=(0.18, 0.22+A·0.18) 暗部提亮；
+  //         P2=(0.40, 0.40) 纯黑锚定（P1→P2 斜率<1）；P3=(1,1) 白点。
+  // A=0 时所有锚点落回恒等线 → 逐位零变化（默认档门禁）。
+  // 坐标即设计文档给定的 PQ-delta 锚点值，输入为编码亮度 x∈[0,1]。
+
+  // 环境亮度自适应：暗房 ×1.0 / 亮房 ×0.7（40..60 线性过渡）；
+  // 纯黑锚随环境抬升：暗房 (0,0) → 亮房 (0, A·0.02)。
+  function envFactor(envBrightness) {
+    const env = Math.min(Math.max(envBrightness == null ? 50 : envBrightness, 0), 100);
+    if (env <= 40) return 1.0;
+    if (env >= 60) return 0.7;
+    return 1.0 - (env - 40) / 100 * 0.3;
+  }
+
+  function blackLiftFor(Aeff, envBrightness) {
+    const env = Math.min(Math.max(envBrightness == null ? 50 : envBrightness, 0), 100);
+    // 40 以下纯黑锚不动，40→60 线性抬到 A·0.02
+    return Aeff * 0.02 * Math.min(Math.max((env - 40) / 20, 0), 1);
+  }
+
+  function piecewisePQDelta(x, strength, envBrightness) {
+    const A = Math.min(Math.max(Number(strength) || 0, 0), 1);
+    if (A <= 0) return x;   // 默认档恒等：零差异门禁
+    const Aeff = A * envFactor(envBrightness);
+    const p0y = blackLiftFor(Aeff, envBrightness);
+    const p1x = 0.18, p1y = 0.22 + Aeff * 0.18;
+    const p2x = 0.40, p2y = 0.40;
+    const p3x = 1.0, p3y = 1.0;
+    const xx = Math.min(Math.max(x, 0), 1);
+    // 3 段线性插值；锚点单调（P1y ≤ P2y 当 Aeff ≤ 0.22/0.18≈1.22 恒成立）
+    if (xx <= p1x) {
+      const t = xx / p1x;
+      return p0y + (p1y - p0y) * t;
+    }
+    if (xx <= p2x) {
+      const t = (xx - p1x) / (p2x - p1x);
+      return p1y + (p2y - p1y) * t;
+    }
+    const t = (xx - p2x) / (p3x - p2x);
+    return p2y + (p3y - p2y) * t;
+  }
+
+  // 时间平滑迟滞：升 2 帧收敛（rate 0.9）、降 8 帧收敛（rate 0.4）。
+  // 调用方逐帧调用；收敛后与目标差 <1% 直接吸附。
+  function smoothStrength(prev, target) {
+    const t = Math.min(Math.max(Number(target) || 0, 0), 1);
+    if (!isFinite(prev)) return t;
+    if (Math.abs(prev - t) < 0.01) return t;
+    const rate = t > prev ? 0.9 : 0.4;
+    const next = prev + (t - prev) * rate;
+    return Math.abs(next - t) < 0.01 ? t : next;
+  }
+
+  // 曲线族注册表：新增曲线族只加注册项，shader 与 LUT 缓存零改动。
+  // bake(row, x, bt, ctx) → 该格输出；row 为 LUT 行号（0..5）。
+  // 行 → 曲线源映射：0=sdr 1=hdr 2=darkSdr 3=brightSdr 4=darkHdr 5=brightHdr
+  const SRC_BY_ROW = [0, 1, 2, 3, 4, 5];
+  function srcForRow(row, ctx) {
+    return [ctx.sdr, ctx.hdr, ctx.darkSdr, ctx.brightSdr, ctx.darkHdr, ctx.brightHdr][SRC_BY_ROW[row]];
+  }
+  // 阶段 3：settings.toneMappingCurve → CURVES key 映射
+  const CURVE_KEY_MAP = { bt2446a: 'dual', bt2394: 'bt2394', aces: 'aces' };
+  function baseCurveKey(bt) {
+    return CURVE_KEY_MAP[(bt && bt.toneMappingCurve) || 'bt2446a'] || 'dual';
+  }
+  const CURVES = {
+    dual: {
+      bake: function (row, x, bt, ctx) {
+        const src = srcForRow(row, ctx);
+        return outputRaw(x, src.white, 1.0, src.lift);
+      },
+      fingerprintExtra: '',
+    },
+    // ★ 阶段 3：BT.2394 分段 SDR 映射
+    bt2394: {
+      bake: function (row, x, bt, ctx) {
+        const src = srcForRow(row, ctx);
+        const xx = Math.min(Math.max(x, 0), 1);
+        let mapped;
+        if (xx <= 0.18) {
+          mapped = xx * (0.22 / 0.18);
+        } else {
+          const t = (xx - 0.18) / (1.0 - 0.18);
+          mapped = 0.22 + t * (1.0 - 0.22) * (1.0 - 0.15 * t * t);
+        }
+        return outputRaw(mapped, src.white, 1.0, src.lift);
+      },
+      fingerprintExtra: '|bt2394',
+    },
+    // ★ 阶段 3：ACES tone mapping
+    aces: {
+      bake: function (row, x, bt, ctx) {
+        const src = srcForRow(row, ctx);
+        const xx = Math.min(Math.max(x, 0), 1);
+        const a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+        const denom = xx * (a - b * xx) + c * (1 - xx) * (d - e * (1 - xx));
+        const mapped = (xx * (a + b * xx)) / Math.max(denom, 1e-6);
+        return outputRaw(mapped, src.white, 1.0, src.lift);
+      },
+      fingerprintExtra: '|aces',
+    },
+    perception: {
+      bake: function (row, x, bt, ctx) {
+        const isSdrRow = row === 0 || row === 2 || row === 3;
+        const px = isSdrRow
+          ? piecewisePQDelta(x, ctx.perception.strength, ctx.perception.envBrightness)
+          : x;
+        const baseBake = CURVES[ctx.baseCurveId || 'dual'].bake;
+        return baseBake(row, px, bt, ctx);
+      },
+      fingerprintExtra: function (bt) {
+        const p = (bt && bt.perception) || {};
+        const env = Number(p.envBrightness);
+        return '|p' + (Number(p.strength) || 0).toFixed(2)
+          + '|' + (isFinite(env) ? env : 50)
+          + '|tc' + ((bt && bt.toneMappingCurve) || 'bt2446a');
+      },
+    },
+  };
+
+  function registerCurve(id, def) {
+    if (!id || typeof def !== 'object' || !def || typeof def.bake !== 'function') return false;
+    CURVES[id] = def;
+    return true;
+  }
+
+  function buildDualLut(bt, size, curveId) {
     const n = Math.max(2, Math.min(1024, Math.round(size || 256)));
     const sdr = resolveTargets(bt, false);
     const hdr = resolveTargets(bt, true);
@@ -180,29 +309,42 @@
     const darkHdr = resolveTargets(DUAL_DARK, true);
     const brightHdr = resolveTargets(DUAL_BRIGHT, true);
     const out = new Uint16Array(n * DUAL_ROWS);
+    const curve = CURVES[curveId || 'dual'];
+    const perception = (bt && bt.perception) || {};
+    const ctx = {
+      sdr: sdr, hdr: hdr, darkSdr: darkSdr, brightSdr: brightSdr,
+      darkHdr: darkHdr, brightHdr: brightHdr,
+      // ★ 阶段 3：基础曲线 ID（perception 包裹它时用）
+      baseCurveId: curveId === 'perception' ? baseCurveKey(bt) : (curveId || 'dual'),
+      perception: {
+        strength: Math.min(Math.max(Number(perception.strength) || 0, 0), 1),
+        envBrightness: Math.min(Math.max(perception.envBrightness == null ? 50 : perception.envBrightness, 0), 100),
+      },
+    };
     for (let i = 0; i < n; i++) {
       // 线性 x = i/(n-1) → 幂律 x = (i/(n-1))^GAMMA（暗部加密）
       const x = Math.pow(i / (n - 1), LUT_GAMMA);
-      out[i] = toHalf(outputRaw(x, sdr.white, 1.0, sdr.lift));
-      out[n + i] = toHalf(outputRaw(x, hdr.white, 1.0, hdr.lift));
-      out[2 * n + i] = toHalf(outputRaw(x, darkSdr.white, 1.0, darkSdr.lift));
-      out[3 * n + i] = toHalf(outputRaw(x, brightSdr.white, 1.0, brightSdr.lift));
-      out[4 * n + i] = toHalf(outputRaw(x, darkHdr.white, 1.0, darkHdr.lift));
-      out[5 * n + i] = toHalf(outputRaw(x, brightHdr.white, 1.0, brightHdr.lift));
+      for (let row = 0; row < DUAL_ROWS; row++) {
+        out[row * n + i] = toHalf(curve.bake(row, x, bt, ctx));
+      }
     }
     return out;
   }
 
   // LUT 指纹：P3-2 起把 DUAL_* 常量的实际值也纳入指纹，
   // 改双层曲线参数时不再需要手动升级 'L6|' 前缀。
-  function lutFingerprint(bt) {
+  function lutFingerprint(bt, curveId) {
     const sdr = resolveTargets(bt, false);
     const hdr = resolveTargets(bt, true);
+    const curve = CURVES[curveId || 'dual'];
+    const extra = typeof curve.fingerprintExtra === 'function'
+      ? curve.fingerprintExtra(bt) : (curve.fingerprintExtra || '');
     return 'L' + DUAL_ROWS + '|g' + LUT_GAMMA + '|'
       + DUAL_DARK.targetWhite + '|' + DUAL_DARK.targetMid + '|'
       + DUAL_BRIGHT.targetWhite + '|' + DUAL_BRIGHT.targetMid + '|'
       + sdr.white.toFixed(4) + '|' + sdr.lift.toFixed(4) + '|'
-      + hdr.white.toFixed(4) + '|' + hdr.lift.toFixed(4);
+      + hdr.white.toFixed(4) + '|' + hdr.lift.toFixed(4)
+      + extra;
   }
 
   global.HdrToneMath = {
@@ -218,5 +360,11 @@
     lutFingerprint: lutFingerprint,
     solveLift: solveLift,
     resolveTargets: resolveTargets,
+    // 观感增强曲线族（2.0）
+    piecewisePQDelta: piecewisePQDelta,
+    envFactor: envFactor,
+    smoothStrength: smoothStrength,
+    registerCurve: registerCurve,
+    baseCurveKey: baseCurveKey,
   };
 })(typeof globalThis !== 'undefined' ? globalThis : self);

@@ -20,7 +20,7 @@ async function gpuBoot() {
   return adapter.requestDevice();
 }
 
-// SDR copy shader 的绑定契约：0 纹理 / 1 采样器 / 2 uniform / 3 LUT / 4 LUT 采样器。
+// SDR copy shader 的绑定契约：0 纹理 / 1 采样器 / 2 uniform / 3 LUT / 4 LUT 采样器 / 5 prevFrame。
 function sdrLayoutEntries() {
   return [
     { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
@@ -28,6 +28,7 @@ function sdrLayoutEntries() {
     { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
     { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
     { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+    { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
   ];
 }
 

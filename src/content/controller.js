@@ -355,7 +355,26 @@ class HDRController {
         this._deviceLost = true;
         return null;
       }
-      const nextDevice = await adapter.requestDevice();
+      // ★ 2.1 阶段 4：RIFE 的 FP16 compute 需要 shader-f16 特性。
+      //   device.features 只反映「已启用」的特性，必须在请求时显式声明；
+      //   否则设备支持也用不上，帧插值会永久降级到帧混合。
+      const requiredFeatures = [];
+      try {
+        if (adapter.features.has('shader-f16')) requiredFeatures.push('shader-f16');
+      } catch { /* 旧实现没有 features 集合，按不支持处理 */ }
+      const desc = {};
+      if (requiredFeatures.length) desc.requiredFeatures = requiredFeatures;
+      const nextDevice = await adapter.requestDevice(desc);
+      // ★ 步骤 3e：捕获 adapter 信息（GPU 算力检测用）
+      try {
+        const info = adapter.info || {};
+        this._adapterInfo = {
+          vendorID: info.vendorID || 0,
+          deviceID: info.deviceID || 0,
+          deviceType: info.deviceType || 'cpu',
+          description: info.description || '',
+        };
+      } catch { this._adapterInfo = null; }
       // P0-1：替换引用前释放旧 device（lost 回调 reason='destroyed' 会被忽略）。
       // 放在 await 之后：申请失败时不会把还能用的旧 device 提前弄没。
       const previous = this.device;
@@ -382,7 +401,7 @@ class HDRController {
         || (this.imageManager && this.imageManager.device !== this.device);
       if (stale) this._dropManagers();
       if (!this.videoManager) {
-        this.videoManager = new VideoManager(this.device);
+        this.videoManager = new VideoManager(this.device, this._adapterInfo);
         this.videoManager.updateSettings(this.settings);
       }
       if (this.settings?.enhanceImages && !this.imageManager) {
@@ -415,7 +434,21 @@ class HDRController {
     }
     device.addEventListener?.('uncapturederror', (e) => {
       const msg = e.error?.message || String(e.error);
-      console.warn('[HDR Vision] GPU uncaptured error:', msg);
+      // ★ 2.1 诊断：uncaptured error 是异步校验，脱离触发命令 —— 附上当前
+      //   渲染状态（RIFE 是否生效 / canvasMode），真机定位用
+      let ctxInfo = '';
+      try {
+        const vm = this.videoManager;
+        if (vm && vm.renderers) {
+          const v = vm.renderers.values().next().value;
+          if (v) {
+            ctxInfo = ' rife=' + (v._rifeMidTex ? 'on' : 'off')
+              + ' canvasMode=' + (v.settings?.canvasMode || '?')
+              + ' src=' + (v.video?.videoWidth || 0) + 'x' + (v.video?.videoHeight || 0);
+          }
+        }
+      } catch {}
+      console.warn('[HDR Vision] GPU uncaptured error:', msg, ctxInfo);
       if (generation !== this._deviceGeneration || this._destroyed) return;
       const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
       if (now - this._gpuErrorWindowStart > GPU_ERROR_WINDOW_MS) {
@@ -715,6 +748,18 @@ class HDRController {
       // P4-2：依赖断言结果进入诊断，缺文件/改顺序时 popup 能直接看到名字，
       // 不必去翻控制台。正常时为 null，不改变既有消费方行为。
       depsMissing: CONTENT_DEPS_MISSING.length ? CONTENT_DEPS_MISSING.slice() : null,
+      // ★ GPU 就绪明细：此前「本页无有效视频」掩盖了 GPU 初始化失败 ——
+      //   两种情况在 popup 上完全同形，用户无从分辨。这里把 device 状态、
+      //   pipeline 错误与 adapter 描述带出来，popup 据此改文案。
+      gpu: {
+        initialized: !!this.device && !this._deviceLost,
+        lost: !!this._deviceLost,
+        pipelineError: this._pipelineError || '',
+        adapter: (this._adapterInfo && this._adapterInfo.description) || '',
+        // 页面上是否存在 <video> 元素：区分「本页没媒体（懒加载未申请 GPU，
+        // 正常）」与「有视频却没初始化 GPU（真故障）」—— 两者此前同显示「未初始化」。
+        hasVideoElement: !!document.querySelector('video'),
+      },
     };
   }
 
@@ -723,7 +768,7 @@ class HDRController {
     if (this.settings && this.settings.enabled === false) return STATUS.INACTIVE;
     // P0-1：device 已丢失且未恢复成功时，不再谎报 ACTIVE。
     // 无视频页面走 P4-2 按需启动，device 根本没申请过，这不是「不支持 WebGPU」。
-    if (!navigator.gpu) return STATUS.NO_WEBGPU;
+    if (!navigator.gpu) return detectBrowserFallback().fallback ? STATUS.FALLBACK_2D : STATUS.NO_WEBGPU;
     // P1-6：shader / pipeline 失败优先于「未激活」，让用户看到真实原因。
     // M-状态误报：也要优先于 _deviceLost —— rebuild 失败同时置了两者，
     // 真实原因是 pipeline 错误，不是「无 WebGPU」（真无 WebGPU 在上面已拦截）。

@@ -1,0 +1,221 @@
+{
+  "version": "2.0.0",
+  "tag": "curve-bt2394",
+  "shaderHash": "713109401315d89d",
+  "curve": "bt2394",
+  "createdAt": "2026-12-13T15:05:21.786Z",
+  "width": 48,
+  "height": 48,
+  "scenes": [
+    "gray-steps",
+    "shadow-ramp",
+    "micro-3px",
+    "mid-8px",
+    "hud-edge",
+    "sat-bands",
+    "band-20",
+    "hud-fine"
+  ],
+  "profiles": [
+    "sdr-2l",
+    "sdr-4l",
+    "hdrsrc-sdr",
+    "hdrsrc-hdr",
+    "hdrsrc-sdr-db",
+    "hdrsrc-hdr-cas"
+  ],
+  "files": {
+    "sdr-2l__gray-steps": {
+      "max": 0.967285,
+      "mean": 0.520459
+    },
+    "sdr-2l__shadow-ramp": {
+      "max": 0.250977,
+      "mean": 0.141393
+    },
+    "sdr-2l__micro-3px": {
+      "max": 0.57959,
+      "mean": 0.524607
+    },
+    "sdr-2l__mid-8px": {
+      "max": 0.710938,
+      "mean": 0.601359
+    },
+    "sdr-2l__hud-edge": {
+      "max": 0.907715,
+      "mean": 0.528178
+    },
+    "sdr-2l__sat-bands": {
+      "max": 1.493164,
+      "mean": 0.546987
+    },
+    "sdr-2l__band-20": {
+      "max": 0.128296,
+      "mean": 0.074701
+    },
+    "sdr-2l__hud-fine": {
+      "max": 0.84668,
+      "mean": 0.347245
+    },
+    "sdr-4l__gray-steps": {
+      "max": 0.958984,
+      "mean": 0.51245
+    },
+    "sdr-4l__shadow-ramp": {
+      "max": 0.251465,
+      "mean": 0.141405
+    },
+    "sdr-4l__micro-3px": {
+      "max": 0.570313,
+      "mean": 0.519206
+    },
+    "sdr-4l__mid-8px": {
+      "max": 0.69873,
+      "mean": 0.596349
+    },
+    "sdr-4l__hud-edge": {
+      "max": 0.841309,
+      "mean": 0.528687
+    },
+    "sdr-4l__sat-bands": {
+      "max": 1.620117,
+      "mean": 0.541241
+    },
+    "sdr-4l__band-20": {
+      "max": 0.125732,
+      "mean": 0.074728
+    },
+    "sdr-4l__hud-fine": {
+      "max": 0.773926,
+      "mean": 0.338751
+    },
+    "hdrsrc-sdr__gray-steps": {
+      "max": 0.999512,
+      "mean": 0.585279
+    },
+    "hdrsrc-sdr__shadow-ramp": {
+      "max": 0.093811,
+      "mean": 0.028291
+    },
+    "hdrsrc-sdr__micro-3px": {
+      "max": 0.814941,
+      "mean": 0.690755
+    },
+    "hdrsrc-sdr__mid-8px": {
+      "max": 0.990234,
+      "mean": 0.873718
+    },
+    "hdrsrc-sdr__hud-edge": {
+      "max": 0.998047,
+      "mean": 0.530457
+    },
+    "hdrsrc-sdr__sat-bands": {
+      "max": 1,
+      "mean": 0.477932
+    },
+    "hdrsrc-sdr__band-20": {
+      "max": 0.010246,
+      "mean": 0.003095
+    },
+    "hdrsrc-sdr__hud-fine": {
+      "max": 0.996582,
+      "mean": 0.240114
+    },
+    "hdrsrc-hdr__gray-steps": {
+      "max": 2.535156,
+      "mean": 1.014844
+    },
+    "hdrsrc-hdr__shadow-ramp": {
+      "max": 0.093811,
+      "mean": 0.028291
+    },
+    "hdrsrc-hdr__micro-3px": {
+      "max": 0.814941,
+      "mean": 0.690755
+    },
+    "hdrsrc-hdr__mid-8px": {
+      "max": 1.486328,
+      "mean": 1.032532
+    },
+    "hdrsrc-hdr__hud-edge": {
+      "max": 2.378906,
+      "mean": 1.220886
+    },
+    "hdrsrc-hdr__sat-bands": {
+      "max": 5.117188,
+      "mean": 1.749891
+    },
+    "hdrsrc-hdr__band-20": {
+      "max": 0.010246,
+      "mean": 0.003095
+    },
+    "hdrsrc-hdr__hud-fine": {
+      "max": 2.125,
+      "mean": 0.334812
+    },
+    "hdrsrc-sdr-db__gray-steps": {
+      "max": 0.999512,
+      "mean": 0.585279
+    },
+    "hdrsrc-sdr-db__shadow-ramp": {
+      "max": 0.093811,
+      "mean": 0.028291
+    },
+    "hdrsrc-sdr-db__micro-3px": {
+      "max": 0.814941,
+      "mean": 0.690725
+    },
+    "hdrsrc-sdr-db__mid-8px": {
+      "max": 0.990234,
+      "mean": 0.873718
+    },
+    "hdrsrc-sdr-db__hud-edge": {
+      "max": 0.998047,
+      "mean": 0.530457
+    },
+    "hdrsrc-sdr-db__sat-bands": {
+      "max": 1,
+      "mean": 0.477932
+    },
+    "hdrsrc-sdr-db__band-20": {
+      "max": 0.009689,
+      "mean": 0.003062
+    },
+    "hdrsrc-sdr-db__hud-fine": {
+      "max": 0.996582,
+      "mean": 0.240128
+    },
+    "hdrsrc-hdr-cas__gray-steps": {
+      "max": 2.535156,
+      "mean": 1.027934
+    },
+    "hdrsrc-hdr-cas__shadow-ramp": {
+      "max": 0.093811,
+      "mean": 0.028291
+    },
+    "hdrsrc-hdr-cas__micro-3px": {
+      "max": 0.886719,
+      "mean": 0.707204
+    },
+    "hdrsrc-hdr-cas__mid-8px": {
+      "max": 1.638672,
+      "mean": 1.062073
+    },
+    "hdrsrc-hdr-cas__hud-edge": {
+      "max": 2.535156,
+      "mean": 1.22302
+    },
+    "hdrsrc-hdr-cas__sat-bands": {
+      "max": 5.117188,
+      "mean": 1.753862
+    },
+    "hdrsrc-hdr-cas__band-20": {
+      "max": 0.010246,
+      "mean": 0.003095
+    },
+    "hdrsrc-hdr-cas__hud-fine": {
+      "max": 2.470703,
+      "mean": 0.373138
+    }
+  }
+}

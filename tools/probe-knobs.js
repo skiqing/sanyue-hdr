@@ -75,6 +75,7 @@ window.__run = async function () {
       { binding: 2, resource: { buffer: ub } },
       { binding: 3, resource: lutTex.createView() },
       { binding: 4, resource: sampler },
+      { binding: 5, resource: lutTex.createView() },
     ] });
 
     const outTex = device.createTexture({

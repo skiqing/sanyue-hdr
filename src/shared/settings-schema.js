@@ -16,7 +16,7 @@
 (function (global) {
   'use strict';
 
-  const CURRENT_SETTINGS_VERSION = 19;
+  const CURRENT_SETTINGS_VERSION = 20;
 
   // ==================== 预设 ====================
   const POWER_PRESETS = {
@@ -83,6 +83,15 @@
       hdrOnly: true,
       settings: { exposure: 0.0, saturation: 1.10, targetWhite: 1.4, targetMid: 0.50 },
     },
+    // 2.0 主打预设「会员级观感」：A=0.35 / 暗房 / detail 见 GLOBAL_RECOMMENDED 注释
+    memberLook: {
+      label: 'presetMemberLook',
+      labelDesc: 'presetMemberLookDesc',
+      settings: {
+        exposure: 0.0, saturation: 1.05, targetWhite: 1.25, targetMid: 0.50,
+        perception: { strength: 0.35, envBrightness: 20 },
+      },
+    },
     // v14：删除 twoLayer（早期「伪双层」曲线预设）。
     // 它只改 4 个曲线标量，不会打开 dualLayer 开关，名字与实现长期不符；
     // 其观感（1.45 / 0.48 / 1.12）由 v14 迁移原样保留为用户自定义值。
@@ -116,6 +125,13 @@
   //
   // 这里存的是「storage 里的值」的域。displayScale 表示该字段在 UI 上按百分比
   // 展示（0.75 ↔ 75%），popup 用 min/max × displayScale 设置控件。
+  // ★ 2.1：三个枚举型画质选项的唯一口径。存储/渲染端一律用下标数字，
+  //   popup 的 select 只负责在「下标 ↔ option value 字符串」之间换算。
+  //   顺序即下标，新增项只能追加到末尾（否则已存配置会错位）。
+  const SCALE_ALGORITHMS = ['box', 'lanczos', 'bicubic'];
+  const GAMUT_MAPPINGS = ['off', 'clip', 'compress'];
+  const FRAME_INTERPOLATION_MODES = ['off', 'blend', 'rife'];
+
   const RANGES = {
     // 输出 / 画面
     sdrSliderPercent: { min: 0, max: 100, step: 1 },
@@ -127,6 +143,8 @@
     highlightCeiling: { min: 1.0, max: 25, step: 0.01 },
     outputGain: { min: 0.4, max: 1.6, step: 0.01 },
     renderScale: { min: 0.25, max: 1.0, step: 0.05 },
+    // 阶段 3：8K 内存预算上浮（MB），默认 320，显式开启后可到 512
+    memoryBudgetMB: { min: 256, max: 512, step: 16 },
     cropTopPx: { min: 0, max: 64, step: 1 },
     // 色调曲线
     exposure: { min: -2.0, max: 2.0, step: 0.01 },
@@ -134,6 +152,9 @@
     peakBrightness: { min: 1.0, max: 30.0, step: 0.01 },
     targetWhite: { min: 1.0, max: 2.0, step: 0.01 },
     targetMid: { min: 0.30, max: 0.70, step: 0.01 },
+    // 2.0 观感增强：映射强度 A（0=默认档零差异）与环境亮度（0..100，50=中性）
+    perceptionStrength: { min: 0.0, max: 1.0, step: 0.01 },
+    perceptionEnv: { min: 0, max: 100, step: 1 },
     brightnessThreshold: { min: 0.30, max: 1.00, step: 0.01, displayScale: 100 },
     maxBoost: { min: 1.0, max: 3.0, step: 0.01 },
     shadowThreshold: { min: 0.05, max: 0.30, step: 0.01, displayScale: 100 },
@@ -152,6 +173,14 @@
     grainScale: { min: 8, max: 64, step: 1 },
     // 1.3.35：B1 前置去噪强度（0~1；σ/门控常量固定在 shader 的 DETAIL 区）
     denoiseStrength: { min: 0, max: 1, step: 0.01 },
+    // ★ 阶段 1：缩放算法（box/bilinear → lanczos-3 → bicubic）
+    scaleAlgorithm: { min: 0, max: SCALE_ALGORITHMS.length - 1, step: 1 },
+    // ★ 阶段 2：色域映射（off → clip → compress）
+    gamutMapping: { min: 0, max: GAMUT_MAPPINGS.length - 1, step: 1 },
+    // ★ 阶段 4：帧插值（off → blend → rife）
+    frameInterpolation: { min: 0, max: FRAME_INTERPOLATION_MODES.length - 1, step: 1 },
+    // ★ 2.1：RIFE 最高帧率（30–120，步长 5）。低于该值的源才插帧
+    rifeMaxFps: { min: 30, max: 120, step: 5 },
   };
 
   // Windows SDR 亮度滑块 → nits（popup 读数与渲染端 headroom 必须同一口径）
@@ -1096,7 +1125,26 @@
     autoTune: emptyAutoTune(),
     // ★ 阶段 2：弱机自适应降档。renderMs 连续超预算时逐级退让（renderScale →
     //   双层 → deband → CAS），不写存储、诊断可见、可关。
-    performance: { autoDegrade: true },
+    // ★ 阶段 3：8K 内存预算上浮（默认 320MB，显式开关后可到 512MB）+ 8K 降档开关。
+    performance: { autoDegrade: true, memoryBudgetMB: 320, force8kDownscale: false },
+    // ★ 阶段 1：缩放算法（box/bilinear → lanczos-3 → bicubic）
+    scaleAlgorithm: 0,
+    // ★ 阶段 2：色域映射（off → clip → compress）
+    gamutMapping: 0,
+    // ★ 阶段 3：色调映射曲线族（bt2446a → bt2394 → aces）
+    toneMappingCurve: 'bt2446a',
+    // ★ 阶段 4：帧插值（off → blend → rife）
+    frameInterpolation: 0,
+    // ★ 2.1：RIFE 输入降采样（1080p+ 源降到真 720p = 1280×720 喂 RIFE，
+    //   按短边算系数）。像素数约为 1080p 的 44%，但 GPU 耗时随像素超线性，
+    //   实际以真机降级链（半速/帧混合）实测为准 —— 预算击穿时自动降级，
+    //   不会白烧算力。默认开启，rife 模式才开箱即用。
+    //   只降 RIFE 输入纹理，主管线仍按源 UV 采样，代价是 RIFE 生效时
+    //   画面细节略软（720p 纹理上采样到画布）。
+    rifeDownscale: true,
+    // ★ 2.1：RIFE 最高帧率。源帧率达到该值后不再插帧 —— 60fps 源插成
+    //   120fps 无意义还白烧算力（插值只在源帧率低于上限时才有收益）。
+    rifeMaxFps: 60,
   };
 
   function deepClone(obj) {
@@ -1277,6 +1325,12 @@
 
     delete s.compareSplit;
     delete s.debugOutline;
+    if (from < 20) {
+      // ★ 2.1：rifeDownscale 默认翻转（false → true）。旧默认下 1080p RIFE
+      //   实测 22–29ms 超旧阈值，rife 模式真机必降级；显式存过 false 的
+      //   （仅可能来自本会话未发布构建）一并纠正。
+      s.rifeDownscale = true;
+    }
     s._version = CURRENT_SETTINGS_VERSION;
     return s;
   }
@@ -1395,6 +1449,19 @@
         delete merged.bt2446a.boost;
         delete merged.bt2446a.midToneLift;
       }
+      // 2.0 观感增强：perception 组缺省补默认（strength 默认 0 = 默认档零差异门禁），
+      // 已有值按 RANGES 夹紧 —— 导入快照里的 strength:1e9 不能让画面炸白。
+      if (raw.bt2446a && raw.bt2446a.perception && typeof raw.bt2446a.perception === 'object') {
+        merged.bt2446a.perception = { ...raw.bt2446a.perception };
+      }
+      if (!merged.bt2446a.perception || typeof merged.bt2446a.perception !== 'object') {
+        merged.bt2446a.perception = { strength: 0, envBrightness: 50 };
+      } else {
+        merged.bt2446a.perception.strength = clampField(
+          'perceptionStrength', merged.bt2446a.perception.strength, 0);
+        merged.bt2446a.perception.envBrightness = clampField(
+          'perceptionEnv', merged.bt2446a.perception.envBrightness, 50);
+      }
       if (raw.dualLayer && typeof raw.dualLayer === 'object') {
         // 老配置只有 enabled（开 = 2 层、关 = 1 层）；新配置以 layers 为准。
         // 顺序即优先级：enabled === false 表示「关」，要压过同一条里的 layers。
@@ -1468,6 +1535,53 @@
       if (raw.autoTune !== undefined) {
         merged.autoTune = normalizeAutoTune(raw.autoTune);
       }
+      // 阶段 3：performance 组（autoDegrade / memoryBudgetMB / force8kDownscale）
+      if (raw.performance && typeof raw.performance === 'object') {
+        if (typeof raw.performance.autoDegrade === 'boolean') {
+          merged.performance.autoDegrade = raw.performance.autoDegrade;
+        }
+        if (raw.performance.memoryBudgetMB !== undefined) {
+          merged.performance.memoryBudgetMB = Math.round(
+            clampField('memoryBudgetMB', raw.performance.memoryBudgetMB, merged.performance.memoryBudgetMB));
+        }
+        if (typeof raw.performance.force8kDownscale === 'boolean') {
+          merged.performance.force8kDownscale = raw.performance.force8kDownscale;
+        }
+      }
+      // ★ 阶段 1：缩放算法（0=box, 1=lanczos-3, 2=bicubic）—— 白名单枚举
+      if (typeof raw.scaleAlgorithm === 'number'
+        && Number.isInteger(raw.scaleAlgorithm)
+        && raw.scaleAlgorithm >= 0 && raw.scaleAlgorithm < SCALE_ALGORITHMS.length) {
+        merged.scaleAlgorithm = raw.scaleAlgorithm;
+      }
+      // ★ 阶段 2：色域映射（0=off, 1=clip, 2=compress）—— 白名单枚举
+      if (typeof raw.gamutMapping === 'number'
+        && Number.isInteger(raw.gamutMapping)
+        && raw.gamutMapping >= 0 && raw.gamutMapping < GAMUT_MAPPINGS.length) {
+        merged.gamutMapping = raw.gamutMapping;
+      }
+      // ★ 阶段 3：色调映射曲线族（bt2446a/bt2394/aces）—— 白名单枚举
+      if (typeof raw.toneMappingCurve === 'string' && ['bt2446a', 'bt2394', 'aces'].includes(raw.toneMappingCurve)) {
+        merged.toneMappingCurve = raw.toneMappingCurve;
+      }
+      // ★ 阶段 4：帧插值（0=off, 1=blend, 2=rife）—— 白名单枚举
+      if (typeof raw.frameInterpolation === 'number'
+        && Number.isInteger(raw.frameInterpolation)
+        && raw.frameInterpolation >= 0 && raw.frameInterpolation < FRAME_INTERPOLATION_MODES.length) {
+        merged.frameInterpolation = raw.frameInterpolation;
+      }
+      // ★ 2.1：RIFE 降采样开关 —— 布尔白名单（与 enhanceImages 同口径）
+      if (typeof raw.rifeDownscale === 'boolean') merged.rifeDownscale = raw.rifeDownscale;
+      // ★ 2.1：RIFE 最高帧率 —— 整数夹紧（步长 5 由 popup 滑杆保证，storage
+      //   侧只保证落在 RANGES 内，避免导入快照的任意值穿透到渲染判定）
+      if (raw.rifeMaxFps !== undefined) {
+        merged.rifeMaxFps = Math.round(clampField('rifeMaxFps', raw.rifeMaxFps, merged.rifeMaxFps));
+      }
+      // ★ 子域折叠状态（字符串数组，白名单枚举）
+      if (Array.isArray(raw.collapsedSubsections)) {
+        const validKeys = ['systemReference', 'hdrSource', 'output', 'basic', 'perception', 'toneCurve', 'quality', 'performance'];
+        merged.collapsedSubsections = raw.collapsedSubsections.filter(k => validKeys.includes(k));
+      }
       // P2-10：两者互斥是硬约束。旧配置/导入快照可能同时为 true，
       // 此时 popup 会把两个开关都 disabled，用户无法关闭任何一个。
       if (merged.deband.enabled && merged.sharpen.enabled) {
@@ -1485,6 +1599,9 @@
     GLOBAL_RECOMMENDED,
     GLOBAL_RECOMMENDED_SATURATION,
     RANGES,
+    SCALE_ALGORITHMS,
+    GAMUT_MAPPINGS,
+    FRAME_INTERPOLATION_MODES,
     clampField,
     parseIntInput,
     validatePeakNits,

@@ -2,8 +2,9 @@
 // HDR Vision — managers.js（从 content-script.js 拆出，Phase 3 / P3-4）
 
 class VideoManager {
-  constructor(device) {
+  constructor(device, adapterInfo) {
     this.device = device;
+    this._adapterInfo = adapterInfo || null;
     // P4-1：shared 延迟到知道取帧方式后再建 —— 只预编译真正会用到的那条管线
     this.shared = null;
     this.ready = null;
@@ -15,6 +16,9 @@ class VideoManager {
     this._textureBytes = 0;
     this._loggedBudget = false;
     this._budgetRetryTimer = null;
+    // iframe 接管（全局显存预算）：已获 SW 全局配额但尚未归还的渲染器 → 字节数。
+    // onDestroyed 时归还；clearAll/destroy 兜底清扫。
+    this._grantedBytes = new Map();
     this.settings = null;
     this.minArea = 15000;
     this.isEnabled = false;
@@ -44,6 +48,7 @@ class VideoManager {
     const capturePath = this.settings?.capturePath || 'auto';
     const preferred = (capturePath === 'snapshot' || capturePath === 'copy') ? 'copy' : 'external';
     this.shared = new SharedVideoResources(this.device, preferred);
+    this.shared.adapterInfo = this._adapterInfo;
     // P1-4：auto 的两条路径都可能用到（补齐帧 / import 失败降级都会走 copy）。
     // copy 管线提前异步编译，避免第一次遇到 AV1/HEVC 补齐帧时在主线程同步编译造成卡顿。
     const extra = (capturePath === 'auto' && preferred === 'external')
@@ -95,7 +100,7 @@ class VideoManager {
       ? renderer.estimateTextureBytes() : 0;
     if (bytes <= 0) return true;
     const used = this._recountTextureBytes();
-    if (used > 0 && used + bytes > VIDEO_TEXTURE_BUDGET_BYTES) return false;
+    if (used > 0 && used + bytes > getVideoBudgetBytes(this.settings)) return false;
     return true;
   }
 
@@ -105,6 +110,40 @@ class VideoManager {
       this._budgetRetryTimer = null;
       if (this.isEnabled) this.scheduleScan();
     }, VIDEO_BUDGET_RETRY_MS);
+  }
+
+  // iframe 接管（全局显存预算）：向 SW 申请跨 frame 配额。external 路径
+  // （estimateTextureBytes = 0）不占配额直接放行；SW 中继故障时回退本地预算
+  // 兜底，不因协调器不可用拒绝接管（本地 320MB 仍在起作用）。
+  async _requestGlobalBudget(renderer) {
+    const bytes = typeof renderer.estimateTextureBytes === 'function'
+      ? renderer.estimateTextureBytes() : 0;
+    if (bytes <= 0) return true;
+    if (!chrome?.runtime?.sendMessage) return true;
+    try {
+      const res = await chrome.runtime.sendMessage({
+        type: MESSAGE_TYPES.VIDEO_BUDGET_REQUEST,
+        data: { bytes },
+      });
+      return !!(res && res.ok);
+    } catch (e) {
+      console.warn('[HDR Vision] 全局预算中继不可用，回退本地预算:', e);
+      return true;
+    }
+  }
+
+  // 归还全局配额。幂等：Map 里没有该渲染器即空操作（拒绝路径未获配额、
+  // 已归还过都不会重复扣减）。
+  _releaseGlobalBudget(renderer) {
+    if (!this._grantedBytes) this._grantedBytes = new Map();
+    const bytes = this._grantedBytes.get(renderer);
+    if (bytes == null) return;
+    this._grantedBytes.delete(renderer);
+    if (!chrome?.runtime?.sendMessage) return;
+    chrome.runtime.sendMessage({
+      type: MESSAGE_TYPES.VIDEO_BUDGET_RELEASE,
+      data: { bytes },
+    }).catch(() => {});
   }
 
   // 预算拒绝：撤掉刚建的渲染器、退回观察队列并留退避时间，3s 后重扫。
@@ -205,6 +244,9 @@ class VideoManager {
     if (video.__hdrBudgetUntil && Date.now() < video.__hdrBudgetUntil) return;
 
     if (!video.videoWidth || !video.videoHeight || video.readyState < 2) {
+      // ★ 2.1：元数据未到就先锁占位比例（16:9），消除 loadedmetadata 到达时
+      //   下方内容整体下跳（详见 stabilizeVideoAspect 注释）。幂等：已锁过不重复。
+      stabilizeVideoAspect(video, 16 / 9);
       if (!video.__hdrRetryState) {
         video.__hdrRetryState = { attempts: 0 };
         const retry = () => {
@@ -224,6 +266,8 @@ class VideoManager {
           }
           if (video.videoWidth && video.videoHeight && video.readyState >= 2) {
             delete video.__hdrRetryState;
+            // ★ 2.1：元数据已到，用真实比例覆盖占位（16:9 猜错不留误差）
+            correctVideoAspect(video);
             this._maybeObserve(video);
           } else {
             setTimeout(retry, 300);
@@ -251,7 +295,9 @@ class VideoManager {
     }
   }
 
-  _activate(video) {
+  // iframe 接管后准入含异步全局配额申请 → 本方法整体异步；调用方（观察器回调）
+  // 无需 await，内部异常已被 catch 兜底，不会产生未处理拒绝。
+  async _activate(video) {
     if (!this.isEnabled) return;
     if (!this.shaderReady) return;
     if (this.renderers.has(video)) return;
@@ -266,7 +312,7 @@ class VideoManager {
       }
       this.observed.add(video);
       if (!this._loggedDRM) {
-        console.info('[HDR Vision] 该视频受 DRM 保护（EME），浏览器不允许读帧，已跳过增强');
+        console.info('[HDR Vision] 该视频受 DRM 保护（EME），浏览器不允许读帧，已跳过增强（含 RIFE 帧插值）');
         this._loggedDRM = true;
       }
       return;
@@ -281,7 +327,10 @@ class VideoManager {
       }
       this.observed.add(video);
       if (!this._loggedCrossOrigin) {
-        console.info('[HDR Vision] 该视频受跨域限制，浏览器禁止读取画面像素，已跳过增强');
+        // RIFE 与主管线共享同一条像素读取通道（external copy / 2D 快照 /
+        // WebCodecs 读回全部受同一跨域检查约束）—— 跨域视频上帧插值同样
+        // 无法生效，这是浏览器安全边界，没有绕过路径。
+        console.info('[HDR Vision] 该视频受跨域限制，浏览器禁止读取画面像素，已跳过增强（含 RIFE 帧插值）');
         this._loggedCrossOrigin = true;
       }
       return;
@@ -300,6 +349,10 @@ class VideoManager {
     const tier = this._getTier(pixelCount);
     if (this._countInTier(tier) >= tier.max) return;
 
+    // iframe 接管：全局配额申请是异步的（SW 中转），同一 video 在等待期间
+    // 可能被再次激活 —— 用标记挡住重复建渲染器，_admitAndStart 收尾时清掉。
+    if (video.__hdrAdmitting) return;
+    video.__hdrAdmitting = true;
     try {
       const renderer = new VideoRenderer(this.shared, video, this.settings);
       if (renderer.failed) {
@@ -327,6 +380,8 @@ class VideoManager {
         try { this.intersectionObserver?.unobserve(video); } catch {}
         // P2-11：归还后重新统计，等预算的视频可以在下一轮扫描进来
         this._recountTextureBytes();
+        // iframe 接管：归还 SW 全局配额（幂等，未获配额时为空操作）
+        this._releaseGlobalBudget(renderer);
       };
       // P2-11：纹理预算准入。超限时不接管这个视频（外部纹理路径不受影响），
       // 3s 后重扫；期间若其他视频滚出视口释放了纹理，就能补上。
@@ -334,11 +389,31 @@ class VideoManager {
         this._rejectForBudget(video, renderer);
         return;
       }
+      // 本地准入通过 → 异步申请全局配额，通过后才真正启用渲染器
+      await this._admitAndStart(video, renderer);
+    } catch (e) {
+      console.warn('[HDR Vision] Failed to activate video renderer:', e);
+      delete video.__hdrAdmitting;
+    }
+  }
+
+  // 全局配额申请通过后启用渲染器；拒绝走与本地预算相同的退避路径
+  // （3s 后重扫，期间其他视频滚出视口释放配额即可补上）。
+  async _admitAndStart(video, renderer) {
+    try {
+      if (!await this._requestGlobalBudget(renderer)) {
+        this._rejectForBudget(video, renderer);
+        return;
+      }
+      if (typeof renderer.estimateTextureBytes === 'function') {
+        const bytes = renderer.estimateTextureBytes();
+        if (bytes > 0) this._grantedBytes.set(renderer, bytes);
+      }
       this.renderers.set(video, renderer);
       this._recountTextureBytes();
       renderer.startRendering();
-    } catch (e) {
-      console.warn('[HDR Vision] Failed to activate video renderer:', e);
+    } finally {
+      delete video.__hdrAdmitting;
     }
   }
 
@@ -354,6 +429,13 @@ class VideoManager {
     this.renderers.clear();
     this.observed = new WeakSet();
     this._textureBytes = 0;
+    // iframe 接管：渲染器 destroy 会经 onDestroyed 归还配额；这里兜底清扫
+    // 任何未走销毁回调的残留（例如构造后、准入完成前被外部清空）。
+    if (this._grantedBytes && this._grantedBytes.size) {
+      for (const renderer of [...this._grantedBytes.keys()]) {
+        this._releaseGlobalBudget(renderer);
+      }
+    }
     if (this._budgetRetryTimer) {
       clearTimeout(this._budgetRetryTimer);
       this._budgetRetryTimer = null;
@@ -575,7 +657,7 @@ class ImageManager {
       // P2-3：总显存预算，避免 >4MP tier 允许多张 8K 图吃掉 1GB+
       const scale = Math.min(Math.max(this.settings?.renderScale ?? 1, 0.25), 1);
       const bytes = Math.round(pixelCount * scale * scale * 4);
-      if (this._textureBytes > 0 && this._textureBytes + bytes > IMAGE_TEXTURE_BUDGET_BYTES) {
+      if (this._textureBytes > 0 && this._textureBytes + bytes > getImageBudgetBytes(this.settings)) {
         continue;
       }
 

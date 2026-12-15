@@ -178,6 +178,48 @@ body::-webkit-scrollbar-thumb {
   margin-top: 0;
 }
 
+/* ===== 子域折叠 ===== */
+.ss-toggle {
+  cursor: pointer;
+  user-select: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  transition: color 0.15s;
+}
+
+.ss-toggle::after {
+  content: '';
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  border-right: 1.5px solid var(--text-muted);
+  border-bottom: 1.5px solid var(--text-muted);
+  transform: rotate(45deg);
+  transition: transform 0.2s ease;
+  margin-left: auto;
+}
+
+.ss-toggle.collapsed::after {
+  transform: rotate(-135deg);
+}
+
+.ss-toggle:hover {
+  color: var(--accent-light);
+}
+
+.ss-toggle.collapsed + .setting-item,
+.ss-toggle.collapsed + .mode-settings,
+.ss-toggle.collapsed + .setting-item {
+  display: none;
+}
+
+/* 折叠时标题下边框消失 */
+.ss-toggle.collapsed {
+  border-bottom: none;
+  margin-bottom: 0;
+}
+
 /* ===== 状态 ===== */
 .status-card {
   padding: var(--sp-2) var(--sp-3);
@@ -901,6 +943,21 @@ body.modal-open {
   font-size: var(--fs-md);
   font-weight: 600;
   color: var(--text-primary);
+}
+
+/* ★ 2.1+：推荐弹窗内复选项（label.check = 勾选框 + 文案行内排布） */
+.modal-field .check {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-1);
+  font-size: var(--fs-sm);
+  font-weight: 400;
+  cursor: pointer;
+}
+
+.modal-field .check input {
+  accent-color: var(--accent, #4da3ff);
 }
 
 .modal-input-row {

@@ -24,9 +24,66 @@ const MESSAGE_TYPES = {
   AUTO_TUNE_EVIDENCE: 'AUTO_TUNE_EVIDENCE',
   // D1 v2：content 上报的噪声探针读数（稳定 10s 后每 5s 一次）
   NOISE_SCORE: 'NOISE_SCORE',
+  // iframe 接管（全局显存预算）：content 申请 / 归还纹理配额
+  VIDEO_BUDGET_REQUEST: 'VIDEO_BUDGET_REQUEST',
+  VIDEO_BUDGET_RELEASE: 'VIDEO_BUDGET_RELEASE',
 };
 
 const STORAGE_KEY = 'hdr_vision_global';
+
+// iframe 接管（全局显存预算）：每个 frame 的 VideoManager 有自己的 320MB 本地
+// 预算，但跨 frame 没有协调 —— all_frames 开启后主 frame + N 个 iframe 各吃
+// 320MB，总量随 iframe 数线性增长。SW 作为跨 frame 中转：申请超全局上限即拒，
+// 渲染器销毁时归还。SW 冷启动后计数归零（偏保守：宁可少接管不多占）。
+const GLOBAL_VIDEO_TEXTURE_BUDGET_DEFAULT = 512 * 1024 * 1024;
+let _globalVideoTextureBytes = 0;
+
+// SW 随时可能被 Chrome 杀掉重启 —— 纯内存账本重启即清零，配额会被重复授予。
+// 账本每次变更后落 chrome.storage.session（浏览器会话级，不跨浏览器重启），
+// SW 启动时恢复。真机 A5 场景（20 iframe 4K = 660MB > 512MB）暴露过：
+// 重解码压力下 SW 被杀，账本归零后剩余 iframe 全部拿到配额，预算形同虚设。
+const BUDGET_LEDGER_KEY = 'hdr_vision_video_budget_bytes';
+
+async function restoreBudgetLedger() {
+  try {
+    const got = await chrome.storage.session.get(BUDGET_LEDGER_KEY);
+    const v = got && got[BUDGET_LEDGER_KEY];
+    if (typeof v === 'number' && v >= 0) _globalVideoTextureBytes = Math.floor(v);
+  } catch { /* session storage 不可用：保持 0 */ }
+}
+
+function persistBudgetLedger() {
+  try {
+    const p = chrome.storage.session.set({ [BUDGET_LEDGER_KEY]: _globalVideoTextureBytes });
+    if (p && typeof p.catch === 'function') p.catch(() => {});
+  } catch { /* ignore */ }
+}
+
+// 全局预算申请：bytes 非正 / 非数直接拒绝（external 路径 0 字节不会走到这里，
+// 0 也一并挡掉防脏消息）；超上限拒绝并回当前占用，供调用方诊断。
+function tryAcquireGlobalVideoBudget(bytes) {
+  if (typeof bytes !== 'number' || !(bytes > 0)) {
+    return { ok: false, error: 'bytes is required' };
+  }
+  if (_globalVideoTextureBytes + bytes > GLOBAL_VIDEO_TEXTURE_BUDGET_DEFAULT) {
+    return { ok: false, used: _globalVideoTextureBytes };
+  }
+  _globalVideoTextureBytes += bytes;
+  persistBudgetLedger();
+  return { ok: true, used: _globalVideoTextureBytes };
+}
+
+// 全局预算归还：只减不加（负值钳到 0），脏释放消息不能把账做负。
+function releaseGlobalVideoBudget(bytes) {
+  if (typeof bytes === 'number' && bytes > 0) {
+    _globalVideoTextureBytes = Math.max(0, _globalVideoTextureBytes - bytes);
+    persistBudgetLedger();
+  }
+  return { ok: true, used: _globalVideoTextureBytes };
+}
+
+// SW 启动即恢复账本（必须在消息处理开始之前）
+restoreBudgetLedger();
 
 // 迁移逻辑统一在 settings-schema.js；这里只负责读写 storage 与广播。
 // P2-3：内存缓存 —— getSettings() 每次都 chrome.storage.local.get 是纯浪费
@@ -221,6 +278,12 @@ async function handleMessage(message, sender) {
       _settingsChain = job.catch(() => {});
       return { success: true };
     }
+    case MESSAGE_TYPES.VIDEO_BUDGET_REQUEST:
+      // 全局显存预算申请（跨 frame 协调）
+      return tryAcquireGlobalVideoBudget(data && data.bytes);
+    case MESSAGE_TYPES.VIDEO_BUDGET_RELEASE:
+      // 归还配额（渲染器销毁时）
+      return releaseGlobalVideoBudget(data && data.bytes);
     default:
       return { error: 'Unknown message type' };
   }
@@ -236,14 +299,14 @@ async function notifyContentScripts(settings) {
       // P1-5：内容脚本只注入 http/https 页面，跳过 chrome:// / about: 等无接收方的标签
       if (tab.url && !/^https?:\/\//i.test(tab.url)) continue;
       // ★ fire-and-forget：不 await，不阻塞
-      // ★ frameId: 0 只发主 frame，避免 iframe 挂起
+      // iframe 接管：广播发给所有 frame（all_frames 开启后主 frame 与 iframe
+      // 的内容脚本都要收到设置；不带 frameId 即全 frame 广播）。
       chrome.tabs.sendMessage(
         tab.id,
         {
           type: MESSAGE_TYPES.SETTINGS_UPDATED,
           data: { settings },
-        },
-        { frameId: 0 }
+        }
       ).catch(() => {
         // "no receiver" 属正常（页面无内容脚本），仅限频记录以保留可观测性
         _notifyFailCount++;

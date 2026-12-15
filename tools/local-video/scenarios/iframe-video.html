@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>iframe 内视频</title>
+<style>
+  html, body { margin: 0; background: #000; }
+  video { width: 100vw; height: 100vh; object-fit: contain; display: block; }
+</style>
+</head>
+<body>
+<!-- 被嵌套的视频页（A4/A5 共用）。扩展内容脚本 all_frames 注入后，
+     应在本 frame 内接管视频 —— 探针结果通过 postMessage 上报给父页。
+     查询参数：name（上报名）、src（视频资产路径，缺省 sdr.mp4）。 -->
+<video autoplay muted loop playsinline></video>
+<script>
+  // 视频资产经查询参数传入（multi-iframe 用 qhd 资产触发全局预算），缺省 sdr.mp4
+  var srcMatch = /[?&]src=([^&]*)/.exec(location.search);
+  var videoSrc = srcMatch ? decodeURIComponent(srcMatch[1]) : '/assets/sdr.mp4';
+  document.querySelector('video').src = videoSrc;
+</script>
+<script>
+  function probe() {
+    const v = document.querySelector('video');
+    if (!v) return { ok: false, reason: '没有 video 元素' };
+    const overlay = v.parentElement ? v.parentElement.querySelector('canvas') : null;
+    return {
+      ok: true,
+      video: { size: [v.videoWidth, v.videoHeight], playing: !v.paused && !v.ended && v.readyState >= 3 },
+      overlay: !!overlay,
+      canvases: document.querySelectorAll('canvas').length,
+    };
+  }
+  // 父页问一次答一次（验收脚本 evaluate 时触发），也主动上报一次便于排查。
+  // 名字优先取查询参数（multi-iframe 用），缺省 'iframe'（A4 用）。
+  var nameMatch = /[?&]name=([^&]*)/.exec(location.search);
+  var myName = nameMatch ? decodeURIComponent(nameMatch[1]) : 'iframe';
+  window.addEventListener('message', function (e) {
+    if (e.data && e.data.type === 'acceptance:probe') {
+      e.source.postMessage({ type: 'acceptance:result', name: e.data.name, result: probe() }, '*');
+    }
+  });
+  try { window.parent.postMessage({ type: 'acceptance:announce', name: myName }, '*'); } catch {}
+</script>
+</body>
+</html>

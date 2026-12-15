@@ -267,6 +267,46 @@
       "description": "Quality (1.3.34) \u2014 grainScaleDesc",
       "message": "8–64 noise texels per output pixel; larger = coarser grain; recommended 32"
    },
+   "frameInterpolationLabel": {
+      "description": "Quality (2.1 Stage 4) — frameInterpolationLabel",
+      "message": "Frame interpolation"
+   },
+   "frameInterpolationDesc": {
+      "description": "Quality (2.1 Stage 4) — frameInterpolationDesc",
+      "message": "Off by default. **blend**: frame blending (free, no real motion); **rife**: RIFE neural interpolation (requires Chrome 121+, auto-degrades on integrated GPUs)"
+   },
+   "frameInterpOff": {
+      "description": "Quality (2.1 Stage 4) — frameInterpOff",
+      "message": "Off (default)"
+   },
+   "frameInterpBlend": {
+      "description": "Quality (2.1 Stage 4) — frameInterpBlend",
+      "message": "Frame blend"
+   },
+   "frameInterpRife": {
+      "description": "Quality (2.1 Stage 4) — frameInterpRife",
+      "message": "RIFE neural interpolation"
+   },
+   "frameInterpStatus": {
+      "description": "Quality (2.1 Stage 4) — frameInterpStatus",
+      "message": "Status"
+   },
+   "rifeDownscaleLabel": {
+      "description": "Quality (2.1 Stage 4) — rifeDownscaleLabel",
+      "message": "RIFE to 720p (saves GPU)"
+   },
+   "rifeDownscaleDesc": {
+      "description": "Quality (2.1 Stage 4) — rifeDownscaleDesc",
+      "message": "RIFE mode only: sources above 720p are downscaled to 720p before RIFE (roughly halves GPU cost); the main pipeline still renders at full resolution, at the cost of slightly softer detail; ≤720p sources are untouched"
+   },
+   "rifeMaxFpsLabel": {
+      "description": "Quality (2.1 Stage 4) — rifeMaxFpsLabel",
+      "message": "RIFE max FPS"
+   },
+   "rifeMaxFpsDesc": {
+      "description": "Quality (2.1 Stage 4) — rifeMaxFpsDesc",
+      "message": "RIFE mode only: interpolation stops once the source reaches this FPS (interpolating a 60fps source to 120fps is pointless and just burns GPU); interpolation only kicks in below this value"
+   },
    "shaderInitFailed": {
       "description": "Localized UI text (Stage 4 / P3-5)",
       "message": "Shader / pipeline init failed (see extension console)"
@@ -443,6 +483,26 @@
       "description": "Recommendation input dialog (1.2.32)",
       "message": "Confirm and apply"
    },
+   "recommendedRife": {
+      "description": "Recommendation dialog: enable RIFE (2.1+)",
+      "message": "Also enable RIFE frame interpolation"
+   },
+   "recommendedRifeHint": {
+      "description": "Recommendation dialog: RIFE option hint (2.1+)",
+      "message": "Switch frame interpolation to RIFE when applying (off = keep current setting unchanged)"
+   },
+   "recommendedRifeDownscale": {
+      "description": "Recommendation dialog: RIFE 720p downscale (2.1+)",
+      "message": "RIFE downscaled to 720p (saves GPU)"
+   },
+   "recommendedRifeDownscaleHint": {
+      "description": "Recommendation dialog: RIFE downscale hint (2.1+)",
+      "message": "RIFE input downscaled to 720p before interpolation — smooth even for 1080p sources (RIFE mode only)"
+   },
+   "applyRecommendedRifeOn": {
+      "description": "Recommendation done: RIFE enabled (2.1+)",
+      "message": "RIFE frame interpolation enabled"
+   },
    "recommendedApplying": {
       "description": "Recommendation input dialog (1.2.32)",
       "message": "Applying…"
@@ -558,6 +618,70 @@
    "diagAutoTuneUndo": {
       "description": "Diagnostics (1.3.34)",
       "message": "Undo"
+   },
+   "diagRife": {
+      "description": "Diagnostics (2.1)",
+      "message": "Frame interpolation"
+   },
+   "diagRifeOff": {
+      "description": "Diagnostics (2.1)",
+      "message": "Off"
+   },
+   "diagRifeBlend": {
+      "description": "Diagnostics (2.1)",
+      "message": "Blend"
+   },
+   "diagRifeActive": {
+      "description": "Diagnostics (2.1)",
+      "message": "Active · GPU {ms}ms (peak {max}ms)"
+   },
+   "diagRifeDegraded": {
+      "description": "Diagnostics (2.1)",
+      "message": "Degraded: {reason}"
+   },
+   "diagRifeWarming": {
+      "description": "Diagnostics (2.1)",
+      "message": "Warming up…"
+   },
+   "diagRifeCapped": {
+      "description": "Diagnostics (2.1)",
+      "message": "Skipped: source {fps}fps ≥ cap"
+   },
+   "diagGpu": {
+      "description": "Diagnostics (2.1)",
+      "message": "GPU"
+   },
+   "diagGpuValue": {
+      "description": "Diagnostics (2.1)",
+      "message": "{adapter} · {state}"
+   },
+   "diagGpuUnknown": {
+      "description": "Diagnostics (2.1)",
+      "message": "unknown adapter"
+   },
+   "diagGpuReady": {
+      "description": "Diagnostics (2.1)",
+      "message": "ready"
+   },
+   "diagGpuNotReady": {
+      "description": "Diagnostics (2.1)",
+      "message": "not initialized"
+   },
+   "diagGpuPipelineErr": {
+      "description": "Diagnostics (2.1)",
+      "message": "pipeline error"
+   },
+   "diagGpuIdle": {
+      "description": "Diagnostics (2.1)",
+      "message": "not requested (no media on page)"
+   },
+   "diagTab": {
+      "description": "Diagnostics (2.1)",
+      "message": "Diagnosed tab"
+   },
+   "diagSourceNoVideoGpu": {
+      "description": "Diagnostics (2.1)",
+      "message": "Script {v} · no valid video (GPU not ready: {why})"
    },
    "diagUnknown": {
       "description": "Diagnostics (1.2.38)",
@@ -1038,6 +1162,146 @@
    "sectionBasic": {
       "description": "Popup UI text (1.3.30 i18n)",
       "message": "Basic parameters"
+   },
+   "sectionPerception": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "Look enhancement"
+   },
+   "memoryBudget": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "VRAM budget"
+   },
+   "memoryBudgetDesc": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "Total VRAM cap for 8K video textures. Default 320MB; lower for weak GPUs, raise to 512MB for large 8K textures (requires 8K downscale toggle)"
+   },
+   "force8kDownscale": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "8K downscale"
+   },
+   "force8kDownscaleDesc": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "When on, 8K sources render at 4K (saves VRAM, loses resolution); off = native 8K (needs sufficient VRAM)"
+   },
+   "fallback2d": {
+      "description": "Status text (2.0 i18n)",
+      "message": "SDR mode (WebGPU not supported, downgraded to 2D canvas)"
+   },
+   "exportSettings": {
+      "description": "Button label (2.0 i18n)",
+      "message": "Export settings"
+   },
+   "importSettings": {
+      "description": "Button label (2.0 i18n)",
+      "message": "Import settings"
+   },
+   "exportDone": {
+      "description": "Status text (2.0 i18n)",
+      "message": "Exported current settings as JSON file"
+   },
+   "exportFail": {
+      "description": "Status text (2.0 i18n)",
+      "message": "Export failed: {error}"
+   },
+   "importDone": {
+      "description": "Status text (2.0 i18n)",
+      "message": "Import successful, settings applied"
+   },
+   "importFail": {
+      "description": "Status text (2.0 i18n)",
+      "message": "Import failed: {error}"
+   },
+   "sectionToneCurve": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "Tone curve"
+   },
+   "toneMappingCurveLabel": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "Tone mapping algorithm"
+   },
+   "toneMappingCurveDesc": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "Recommended **BT.2446a** (default, matches mpv+libplacebo). BT.2394 more conservative highlights; ACES filmic more natural colors"
+   },
+   "toneCurveBt2446a": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "BT.2446a (default ﾷ recommended)"
+   },
+   "toneCurveBt2394": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "BT.2394 (conservative highlights)"
+   },
+   "toneCurveAces": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "ACES Filmic (natural colors)"
+   },
+   "scaleAlgorithmLabel": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "Scale algorithm"
+   },
+   "scaleAlgorithmDesc": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "Recommended **box** (default, zero diff). **lanczos** better high-freq detail (4K→1080p significant); **bicubic** balanced"
+   },
+   "scaleBox": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "Box (default ﾷ recommended)"
+   },
+   "scaleLanczos": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "Lanczos (high detail)"
+   },
+   "scaleBicubic": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "Bicubic (balanced)"
+   },
+   "gamutMappingLabel": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "Gamut mapping"
+   },
+   "gamutMappingDesc": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "Off by default. **clip** scale keeps hue; **compress** soft-clamps boundary with continuous derivative, smoother than clip"
+   },
+   "gamutOff": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "Off (default)"
+   },
+   "gamutClip": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "Clip (scale)"
+   },
+   "gamutCompress": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "Compress (soft)"
+   },
+   "collapseSection": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "Click to collapse/expand"
+   },
+   "perceptionStrength": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "Look strength"
+   },
+   "perceptionStrengthDesc": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "Resculpts SDR streams for a premium look: lifted shadows, punchier contrast, richer color, preserved highlights. 0 = default (off, bit-identical); the Member Look preset = 0.35"
+   },
+   "perceptionEnv": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "Ambient brightness"
+   },
+   "perceptionEnvDesc": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "Viewing environment brightness (0 dark room ~ 100 bright room). Dark room ×1.0 full strength; bright room ×0.7 with a lifted black anchor; linear blend from 40 to 60. BT.2446a mode only."
+   },
+   "presetMemberLook": {
+      "description": "Preset name (2.0 i18n)",
+      "message": "Member Look"
+   },
+   "presetMemberLookDesc": {
+      "description": "Preset description (2.0 i18n)",
+      "message": "Look strength 0.35 + dark room: lifted shadows, punchier contrast, richer color, preserved highlights — a premium look for free SDR streams"
    },
    "exposureDesc": {
       "description": "Popup UI text (1.3.30 i18n)",

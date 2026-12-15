@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>验收 A2 · HDR PQ 视频</title>
+<style>
+  html, body { margin: 0; background: #000; }
+  video { width: 100vw; height: 100vh; object-fit: contain; display: block; }
+</style>
+</head>
+<body>
+<!-- 验收场景 A2：HDR PQ（smpte2084）视频 —— 扩展应走 HDR 专线并接管渲染 -->
+<video src="/assets/hdr-pq.mp4" autoplay muted loop playsinline></video>
+<script>
+  window.__acceptanceProbe = function () {
+    const v = document.querySelector('video');
+    if (!v) return { ok: false, reason: '页面没有 video 元素' };
+    const overlay = v.parentElement ? v.parentElement.querySelector('canvas') : null;
+    return {
+      ok: true,
+      video: {
+        size: [v.videoWidth, v.videoHeight],
+        playing: !v.paused && !v.ended && v.readyState >= 3,
+      },
+      overlay: !!overlay,
+      canvases: document.querySelectorAll('canvas').length,
+    };
+  };
+</script>
+</body>
+</html>

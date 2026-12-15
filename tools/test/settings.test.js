@@ -11,6 +11,9 @@ const vm = require('vm');
 
 const ROOT = path.resolve(__dirname, '../..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+// 阶段 1 拆分后 renderers.js → base/video/image 三文件；锚点测试按拼接口径读取，
+// 保持「单体时代」的文本断言语义不变（纯搬迁不变量）。
+const readRenderers = () => read('src/content/video.js') + '\n' + read('src/content/image.js');
 
 function loadShared() {
   const ctx = { console };
@@ -68,14 +71,14 @@ const popup = read('src/popup/popup.js');
 const popupHtml = read('src/popup/popup.html');
 const content = [
   'core.js', 'shaders.js', 'utils.js', 'tone-lut.js',
-  'shared-resources.js', 'renderers.js', 'managers.js', 'controller.js',
+  'shared-resources.js', 'base.js', 'video.js', 'image.js', 'managers.js', 'controller.js',
 ].map((name) => read('src/content/' + name)).join('\n');
 const manifest = JSON.parse(read('manifest.json'));
 
 // ---------- P0-2：单一来源 ----------
 test('schema 版本与默认值自洽', () => {
-  assert.equal(S.CURRENT_SETTINGS_VERSION, 19);
-  assert.equal(S.DEFAULT_SETTINGS._version, 19);
+  assert.equal(S.CURRENT_SETTINGS_VERSION, 20);
+  assert.equal(S.DEFAULT_SETTINGS._version, 20);
   assert.equal(S.DEFAULT_SETTINGS.presetByMode.bt2446a, 'highDynamic');
   assert.equal(S.DEFAULT_SETTINGS.bt2446a.targetWhite, 1.4);
   assert.equal(S.DEFAULT_SETTINGS.outputGain, 1.0);
@@ -122,7 +125,7 @@ test('v12 → v13：旧默认 sdr / 被夹过的 1.25 被修正', () => {
   assert.equal(s.canvasMode, 'auto');
   assert.equal(s.bt2446a.targetWhite, 1.4);
   assert.equal(s.bt2446a.targetMid, 0.50);
-  assert.equal(s._version, 19);
+  assert.equal(s._version, 20);
 });
 
 test('v12 → v13：手调过的白点不被覆盖', () => {
@@ -161,7 +164,7 @@ test('v5 老配置链式迁移到当前版本且幂等', () => {
     presetByMode: { bt2446a: 'faithful' },
     bt2446a: { peakBrightness: 1.7, boost: 1, midToneLift: 0.35 },
   });
-  assert.equal(once._version, 19);
+  assert.equal(once._version, 20);
   const twice = S.migrateSettings(once);
   assert.deepEqual(twice, once);
 });
@@ -173,7 +176,7 @@ test('v13 → v14：twoLayer 指针改指 highDynamic，观感值原样保留', 
     presetByMode: { power: 'standard', bt2446a: 'twoLayer' },
     bt2446a: { exposure: 0, saturation: 1.12, targetWhite: 1.45, targetMid: 0.48 },
   });
-  assert.equal(s._version, 19);
+  assert.equal(s._version, 20);
   assert.equal(s.presetByMode.bt2446a, 'highDynamic');
   assert.equal(s.presetByMode.power, 'standard', '另一个模式的指针不应被动');
   assert.equal(s.bt2446a.targetWhite, 1.45, '观感应保留，不回灌 1.40');
@@ -521,7 +524,7 @@ test('P2-1 / P2-3：图片队列退避与显存预算', () => {
   const fm = content.indexOf('_flushPending() {');
   const fn = content.indexOf('_deactivate(img) {', fm);
   const flush = content.slice(fm, fn);
-  assert.ok(flush.includes('IMAGE_TEXTURE_BUDGET_BYTES'));
+  assert.ok(flush.includes('getImageBudgetBytes'));
   assert.ok(flush.includes('this._textureBytes + bytes'));
   assert.ok(flush.includes('IMAGE_PENDING_BACKOFF_MS'));
   assert.ok(!/if \(this\.pending\.size > 0 && this\.isEnabled\) this\._scheduleFlush\(\);/.test(flush));
@@ -547,8 +550,11 @@ test('P3-1 / P3-2：fragment 与 uniform/LUT 单一来源', () => {
   // 1.3.34：加 A1/A2 输出端附加四个字段（ditherEnabled/grainEnabled/grainAmount/
   //   grainScale），44 → 48。写入点在 computeUniformData（utils.js 单源）。
   // 1.3.35：加 B1 前置去噪两个字段（denoiseEnabled/denoiseStrength），48 → 50。
+  // 阶段 1：加缩放算法一个字段（scaleAlgorithm），50 → 51。
+  // 阶段 2：加色域映射一个字段（gamutMapping），51 → 52。
+  // 阶段 4：加帧插值两个字段（frameInterpolation/frameIndex），52 → 54。
   // 这个数是有意冻结的：加减字段必须同时确认着色器结构体与所有写入点。
-  assert.equal((fields.match(/'/g) || []).length / 2, 50);
+  assert.equal((fields.match(/'/g) || []).length / 2, 54);
   assert.ok(!/out\[\d+\]/.test(content));
   assert.ok(content.includes('out[U.outputGain]'));
   assert.ok(content.includes('${LUT_SIZE}.0'));
@@ -561,20 +567,20 @@ test('P3-1 / P3-2：fragment 与 uniform/LUT 单一来源', () => {
 test('P3 清理后注释不得再声称 LUT 失败会退回 legacy 曲线', () => {
   // legacy 曲线已删；真实行为是 useLUT=0 跳过映射。注释说反会让下次维护按错口径改。
   for (const rel of [
-    'src/content/utils.js', 'src/content/renderers.js',
+    'src/content/utils.js', 'src/content/video.js', 'src/content/image.js',
     'src/content/tone-lut.js', 'tools/check-shader-parity.js',
   ]) {
     assert.doesNotMatch(read(rel), /退回 legacy 曲线|自动退回 legacy 曲线|回退 legacy 曲线|单层 legacy 曲线/,
       rel + ' 仍在描述已删除的回滚通路');
   }
   assert.match(read('src/content/utils.js'), /跳过 BT\.2446a 映射/);
-  assert.match(read('src/content/renderers.js'), /置 useLUT=0，跳过色调映射避免黑屏/);
+  assert.match(readRenderers(), /置 useLUT=0，跳过色调映射避免黑屏/);
 });
 
 test('P3-4：content script 已拆分且 manifest 按序加载', () => {
   const names = [
     'core.js', 'shaders.js', 'utils.js', 'tone-lut.js',
-    'shared-resources.js', 'renderers.js', 'managers.js', 'controller.js',
+    'shared-resources.js', 'rife-rt.js', 'rife.js', 'base.js', 'video.js', 'image.js', 'managers.js', 'controller.js',
   ];
   for (const name of names) {
     assert.ok(read('src/content/' + name).length > 100, name + ' 不应为空');
@@ -615,7 +621,7 @@ test('P2-3 行为：超过显存预算的图片留在 pending 并退避', async 
   const ctx = {
     console,
     IMAGE_BATCH_PER_FRAME: 16,
-    IMAGE_TEXTURE_BUDGET_BYTES: 256 * 1024 * 1024,
+    getImageBudgetBytes: () => 256 * 1024 * 1024,
     IMAGE_PENDING_BACKOFF_MS: 250,
     setTimeout,
     clearTimeout,
@@ -948,8 +954,8 @@ test('1.2.17：SDR 提示不再冒充高光上限，上限行给出花费/额度
 
   // 分组：高光上限属于「输出」，不再挂在「HDR 源」下
   const hdrStart = popupHtml.indexOf('HDR 源（AV1 / HEVC）');
-  const outStart = popupHtml.search(/<div class="subsection-title"[^>]*>输出</);
-  const baseStart = popupHtml.search(/<div class="subsection-title"[^>]*>基础参数</);
+  const outStart = popupHtml.search(/<div class="subsection-title[^"]*"[^>]*>输出</);
+  const baseStart = popupHtml.search(/<div class="subsection-title[^"]*"[^>]*>基础参数</);
   assert.ok(hdrStart > 0 && outStart > hdrStart && baseStart > outStart, '分组顺序应为 HDR 源 → 输出 → 基础参数');
   assert.ok(!/id="highlight-ceiling"/.test(popupHtml.slice(hdrStart, outStart)), 'HDR 源分组不应再包含高光上限');
   assert.ok(popupHtml.indexOf('id="highlight-ceiling-hint"') > outStart, '读数行应在输出分组内');
@@ -1197,7 +1203,7 @@ function loadRenderRuntime() {
   // 保证测试里跑的是与线上同一张范围表。
   const bundle = [
     '../shared/settings-schema.js', 'core.js', 'shaders.js', 'utils.js', 'tone-lut.js',
-    'shared-resources.js', 'renderers.js', 'managers.js',
+    'shared-resources.js', 'base.js', 'video.js', 'image.js', 'managers.js',
   ].map((name) => read('src/content/' + name)).join('\n');
   vm.runInContext(
     bundle + '\nthis.__R = { VideoRenderer, ImageRenderer, VideoManager, ImageManager, ' +
@@ -1699,7 +1705,7 @@ test('P2-5：滑杆范围只来自 RANGES，HTML 不再硬编码 min/max', () =>
   assert.ok(S.RANGES && typeof S.clampField === 'function');
   assert.ok(!/(^|\s)(min|max|step)=/.test(popupHtml), 'popup.html 不得再写死 min/max/step');
   const keys = [...popupHtml.matchAll(/data-range="([^"]+)"/g)].map((m) => m[1]);
-  assert.equal(keys.length, 25, '25 个数值控件都应带 data-range（含分层层数、推荐弹层、1.3.34 颗粒幅度/粗细与 1.3.36 去噪强度）');
+  assert.equal(keys.length, 29, '29 个数值控件都应带 data-range（含 2.0 观感强度/环境亮度 + 阶段 3 显存预算 + 2.1 RIFE 最高帧率）');
   for (const key of keys) assert.ok(S.RANGES[key], 'RANGES 缺少 ' + key);
   assert.ok(popup.includes('function applyRanges()'));
   // 必须在 render() 读 min/max 之前注入
@@ -2615,7 +2621,7 @@ test('P3-7 行为：v7 旧配置的取帧方式经完整迁移链抬到 auto 且
   assert.equal(s.cropTopPx, 3);
   const s2 = S.migrateSettings(s);
   assert.equal(s2.capturePath, 'auto');
-  assert.equal(s._version, 19);
+  assert.equal(s._version, 20);
 });
 
 test('P3-7 行为：非法枚举值退回默认，合法枚举值保留', () => {
@@ -3553,8 +3559,41 @@ test('全局推荐行为：应用后预设与曲线一致，saturation 不写入
   return p;
 });
 
-// ---------- 1.2.37：两条真机回归护栏 ----------
+test('全局推荐行为：勾选 RIFE 附加项时叠加帧插值与 720p 限制（2.1+）', () => {
+  const start = popup.indexOf('  // ★ 全局推荐设置：先让用户确认两个物理事实');
+  const end = popup.indexOf('  // ★ 刷新 SDR 滑块的读数');
+  assert.ok(start > 0 && end > start);
+  const block = popup.slice(start, end);
 
+  const ctx = {
+    HDRSettings: S,
+    settings: S.normalizeSettings({ frameInterpolation: 0, rifeDownscale: false }),
+    el: {
+      applyRecommendedStatus: { textContent: '' },
+      recommendedError: { textContent: '', hidden: true },
+    },
+    t: (k, f) => f,
+    tf: (k, f, vars) => String(f).replace(/\{(\w+)\}/g,
+      (m, key) => (vars && vars[key] !== undefined ? vars[key] : m)),
+    activeGroup() { return ctx.settings[ctx.settings.mappingMode === 'bt2446a' ? 'bt2446a' : 'powerCurve']; },
+    activePresets() { return ctx.settings.mappingMode === 'bt2446a' ? S.BT2446A_PRESETS : S.POWER_PRESETS; },
+    render() {},
+    save: async () => true,
+  };
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(block + '\nthis.fn = applyRecommended;', ctx);
+
+  return ctx.fn(1000, 35, { rife: true, rifeDownscale: true }).then((ok) => {
+    assert.equal(ok, true);
+    assert.equal(ctx.settings.frameInterpolation, S.FRAME_INTERPOLATION_MODES.indexOf('rife'), '直接切到 rife 枚举索引');
+    assert.equal(ctx.settings.rifeDownscale, true, '720p 限制开启');
+    assert.match(ctx.el.applyRecommendedStatus.textContent, /已开启 RIFE/);
+    assert.match(ctx.el.applyRecommendedStatus.textContent, /720p/);
+  });
+});
+
+// ---------- 1.2.37：两条真机回归护栏 ----------
 test('护栏①手工兼容字段白名单：真机逃生口不被全局推荐覆盖', () => {
   const guards = S.MANUAL_COMPAT_FIELDS;
   assert.equal(guards.length, 3);
@@ -3645,7 +3684,7 @@ test('护栏②写盘入口去重：同一语义只有一个入口，按钮不�
 
 test('护栏③状态诊断：字段齐全且 GET_STATUS 带回 diag', () => {
   const content = read('src/content/controller.js');
-  const renderers = read('src/content/renderers.js');
+  const renderers = readRenderers();
 
   // content 端：GET_STATUS 必须同时回 status / diag / v（1.2.39 加版本）
   const hm = content.indexOf('case MESSAGE_TYPES.GET_STATUS:');
@@ -3683,8 +3722,8 @@ test('护栏③状态诊断：字段齐全且 GET_STATUS 带回 diag', () => {
 });
 
 test('状态诊断行为：readDiagnostics 正确区分用户快照/补齐降级/绿边裁切', () => {
-  const start = read('src/content/renderers.js').indexOf('  readDiagnostics() {');
-  const contentSrc = read('src/content/renderers.js');
+  const start = readRenderers().indexOf('  readDiagnostics() {');
+  const contentSrc = readRenderers();
   const end = contentSrc.indexOf('  // ★ P2-11', start);
   // 类方法简写在 vm 顶层不是合法函数声明，补 function 关键字
   const block = contentSrc.slice(start, end).replace(
@@ -4303,7 +4342,7 @@ test('1.2.51 行为：_requestRepaint 一帧内合并，且不在渲染时不动
 });
 
 test('1.2.51 契约：改设置与画布尺寸变化都接上补帧，DPR 变化会重算尺寸', () => {
-  const src = read('src/content/renderers.js');
+  const src = readRenderers();
   const upd = src.slice(src.indexOf('  updateSettings(settings) {'), src.indexOf('  _uniformExtra() {'));
   assert.match(upd, /this\._requestRepaint\(\);/, '暂停时改设置必须补一帧，否则画面停在旧值');
   const size = src.slice(src.indexOf('  _updateCanvasSize() {'), src.indexOf('  updateSettings(settings) {'));
@@ -4341,7 +4380,7 @@ test('1.2.51 契约：缩小倍率分档采样，滤镜半径改用源 texel', (
   // 1.3.27 / O5：倍率由 sampleScaleRatio 单独算出后传入，探针中心才能复用它判断分档
   assert.match(shaders, /fn sampleScaleRatio\(\) -> f32/);
   assert.match(shaders, /fn sampleVideoBase\(uv: vec2<f32>, ratio: f32\) -> vec3<f32>/);
-  assert.match(shaders, /let rawColor = sampleVideoBase\(uv, sampleRatio\);/,
+  assert.match(shaders, /var rawColor = sampleVideoBase\(uv, sampleRatio\);/,
     '基础采样必须走缩采样，否则缩小后细纹理闪烁');
 
   const fn = shaders.slice(shaders.indexOf('fn sampleVideoBase'), shaders.indexOf('fn sampleRingWithStats'));
@@ -4415,7 +4454,7 @@ test('1.2.52 行为：DPR 让显示所需像素超过源尺寸时，收敛系数
 });
 
 test('1.2.52 契约：诊断把 DPR 与收敛系数一起报出来（不然看不出「没生效」还是「没空间」）', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = readRenderers();
   const d0 = renderers.indexOf('  readDiagnostics() {');
   const d1 = renderers.indexOf('  destroy() {', d0);
   const diagBlock = renderers.slice(d0, d1);
@@ -4535,7 +4574,7 @@ test('1.2.53 行为：rVFC metadata 记基线、增量与帧率窗口', () => {
 });
 
 test('1.2.53 契约：诊断报出降级倒计时与帧时序，弹窗有对应行', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = readRenderers();
   const d0 = renderers.indexOf('  readDiagnostics() {');
   const d1 = renderers.indexOf('  destroy() {', d0);
   const diagBlock = renderers.slice(d0, d1);
@@ -4657,7 +4696,7 @@ test('1.2.54 行为：暂停/seek 的长间隔作废样本；无 metadata 时不
 });
 
 test('1.2.54 契约：诊断分开报「漏画总量」与「掉队速率」，弹窗按速率报警', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = readRenderers();
   const d0 = renderers.indexOf('  readDiagnostics() {');
   const d1 = renderers.indexOf('  destroy() {', d0);
   const diagBlock = renderers.slice(d0, d1);
@@ -4720,7 +4759,7 @@ test('1.2.55 行为：六条提前返回各自计数，且 _skip 返回 false', 
   assert.equal(f._skips.dead + f._skips.backoff + f._skips.nodev + f._skips.nosize, 0);
 
   // catch 分支也要留痕（正则钉住，避免以后被改回裸 return false）
-  const src = read('src/content/renderers.js');
+  const src = readRenderers();
   assert.match(src, /if \(!this\._noteRenderFailure\(\)\) return this\._skip\('error'\);/);
   assert.doesNotMatch(src, /if \(this\.failed \|\| this\.destroyed\) return false;/,
     '失败/销毁路径必须计数');
@@ -4818,7 +4857,7 @@ test('1.2.55 行为：回调 30/s、实画 15/s 时，两个率与掉队速率�
 });
 
 test('1.2.55 契约：诊断报出 cbFps/skips/backoffInSec，弹窗有跳帧原因行', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = readRenderers();
   const d0 = renderers.indexOf('  readDiagnostics() {');
   const d1 = renderers.indexOf('  destroy() {', d0);
   const diagBlock = renderers.slice(d0, d1);
@@ -4896,7 +4935,7 @@ test('1.2.56 行为：单帧耗时只统计真的画出来的帧', () => {
 });
 
 test('1.2.56 契约：诊断报出 playbackRate/srcFps/renderMs，弹窗先报倍速', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = readRenderers();
   const d0 = renderers.indexOf('  readDiagnostics() {');
   const d1 = renderers.indexOf('  destroy() {', d0);
   const diagBlock = renderers.slice(d0, d1);
@@ -4967,7 +5006,7 @@ test('1.2.57 行为：丢帧率按 getVideoPlaybackQuality 累计值求差，换
 });
 
 test('1.2.57 契约：诊断报出 dropFps/decodedFps，弹窗区分「浏览器丢」与「解码不足」', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = readRenderers();
   const d0 = renderers.indexOf('  readDiagnostics() {');
   const d1 = renderers.indexOf('  destroy() {', d0);
   const diagBlock = renderers.slice(d0, d1);
@@ -5039,7 +5078,7 @@ test('1.2.58 行为：_readLiveQuality 只读累计值，缺 API/抛错时返回
 });
 
 test('1.2.58 契约：续订写在 catch 之后，诊断能回答「谁没出帧」', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = readRenderers();
   // 续订必须在 catch 之后：写在 try 里/之前，一次异常就再也不执行
   const fnStart = renderers.indexOf('_renderWithVideoFrameCallback() {');
   assert.ok(fnStart > 0);
@@ -5133,7 +5172,7 @@ test('1.2.59 行为：uploadMB 按路径算 —— external 0，snapshot 画布�
 });
 
 test('1.2.59 契约：取帧路径行必须报出 uploadMB，诊断字段不能漏', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = readRenderers();
   const d0 = renderers.indexOf('  readDiagnostics() {');
   const d1 = renderers.indexOf('  destroy() {', d0);
   assert.ok(renderers.slice(d0, d1).indexOf('uploadMB') >= 0, '诊断缺 uploadMB');
@@ -5211,7 +5250,7 @@ test('1.2.61 行为：procMs 只报 1s 窗口 —— 86s 的起播样本不会�
 });
 
 test('1.2.61 契约：峰值只在离群时出现，语言包与弹窗同步', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = readRenderers();
   assert.match(renderers, /_procWinSum \/ this\._procWinCount/);
   assert.ok(renderers.indexOf('procMsMax') > 0);
   assert.ok(renderers.indexOf('procSamples') > 0);
@@ -5372,7 +5411,7 @@ test('1.2.64 行为：_countGreenRows 只数「从边缘起连续、整行绿偏
 });
 
 test('1.2.64 契约：探针走共享离屏通路、有重试与不裁兜底，诊断与弹窗同步', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = readRenderers();
 
   // 常量必须已经消失 —— 它的存在本身就是「靠猜」的证据
   assert.ok(renderers.indexOf('EXT_PAD_TOP') < 0, '不许再留补齐行常量');
@@ -5510,12 +5549,12 @@ test('缺陷审查修复：枚举白名单、诊断不谎报实测、按需启�
   const controller = read('src/content/controller.js');
   // M-状态误报：有 WebGPU 时 pipelineError 必须优先于 _deviceLost，
   // 否则 rebuild 失败（两者同时置位）会被误报成「无 WebGPU」。
-  assert.match(controller, /if \(!navigator\.gpu\) return STATUS\.NO_WEBGPU;/);
+  assert.match(controller, /if \(!navigator\.gpu\) return detectBrowserFallback\(\)\.fallback \? STATUS\.FALLBACK_2D : STATUS\.NO_WEBGPU;/);
   assert.match(controller, /if \(this\._pipelineError\) return STATUS\.SHADER_ERROR;\s*\n\s*if \(this\._deviceLost\) return STATUS\.NO_WEBGPU;/);
   assert.match(controller, /this\._pipelineError = 'rebuild：'/,
     'rebuild 失败必须写入 _pipelineError，不能只置 _deviceLost');
 
-  const renderers = read('src/content/renderers.js');
+  const renderers = readRenderers();
   // 换源先作废旧测量；路径切换必须重算采样窗；读回异常必须 unmap
   assert.match(renderers, /_maybeProbePad\(srcW, srcH\);\s*\n\s*const pad = this\._externalPad\(\);/);
   assert.match(renderers, /try \{ buffer\.unmap\(\); \} catch \{\}/);
@@ -5584,14 +5623,15 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
   assert.match(shader, /computeLocalBaseFromCenter\(uv, \$\{wgslNum\(DETAIL\.probeRadiusPx\)\} \/ max\(uniforms\.dualLayerRadius, 1\.0\), \$\{wgslNum\(DETAIL\.probeSigma\)\}, centerRGB, false\)/);
   assert.match(shader, /bt2446aByBase\(c, toneBase\)/);
   assert.match(shader, /applyOutputStage\(color, imgBase, imgOrigLuma, imgCascade\)/);
-  // 保留位 5/6/7 仍在布局里，但任何 shader 都不再声明它们（图片 shader 一直如此）
-  assert.ok(!/@binding\(5\)/.test(shader), '不再有 shader 声明 binding 5');
+  // 保留位 5/6/7 曾在布局里但无 shader 声明。1.3.32 删除了金字塔占位。
+  // 阶段 4：binding 5 现在声明为 prevFrameTexture（帧混合用），不再是空占位。
+  assert.ok(/@binding\(5\)/.test(shader), 'binding 5 = prevFrameTexture（帧混合）');
   // 1.3.1：2/3/4 层共用同一个 base —— 层数不参与色调映射，只决定叠加几个带通频段
   // 1.3.24：base 改返回 BaseSample(luma, spread)，调用点取 .luma
   assert.match(shader, /let s = computeLocalBase\(uv, \$\{wgslNum\(DETAIL\.baseScale\)\}, \$\{wgslNum\(DETAIL\.mainSigma\)\}\);/);
   assert.match(shader, /dualBase = s\.luma;/);
   // 金字塔 pass 不再存在：渲染器不许再编码 / 准备金字塔，也不许把层数压回 2
-  const renderers = read('src/content/renderers.js');
+  const renderers = readRenderers();
   assert.ok(!/_encodePyramid|_ensurePyramidResources|_pyramidReady/.test(renderers));
   const sharedRes = read('src/content/shared-resources.js');
   assert.ok(!/getPyramidPipeline|getPyramidLayout/.test(sharedRes));
@@ -5840,7 +5880,7 @@ test('回归 1.3.15：0.5r 中频探针为 2/3/4 层共用，层数严格单调'
 
 test('回归 1.3.16 行为：单次绘制闸去重，四处热路径优化结构保持', () => {
   // 行为验证：同帧内第二次触发必须被闸挡住，且事件重绘不进诊断计数
-  const rs = read('src/content/renderers.js');
+  const rs = readRenderers();
   const a = rs.indexOf('  _drawOnce(record = false) {');
   const b = rs.indexOf('  _requestRepaint() {', a);
   assert.ok(a > 0 && b > a);
@@ -5873,7 +5913,7 @@ test('回归 1.3.16 行为：单次绘制闸去重，四处热路径优化结构
   assert.doesNotMatch(shared, /createBindGroup\(\{[\s\S]{0,200}?createView\(\)/,
     '热路径不得再新建 view');
 
-  const renderers = read('src/content/renderers.js');
+  const renderers = readRenderers();
   assert.match(renderers, /_drawOnce\(record = false\) \{/, 'P3: 必须有单次绘制闸');
   assert.match(renderers, /this\._onPlay = \(\) => this\._requestRepaint\(\);/);
   assert.doesNotMatch(renderers, /this\._on(Play|Pause|Seeked) = \(\) => this\._renderFrame\(\);/,
@@ -6252,14 +6292,13 @@ test('1.3.24 行为：base 保底权重按环样本极差门控，硬边不混�
 test('1.3.27 / O5：1:1 时探针中心复用 rawColor，多点缩采样时仍单独采', () => {
   const shaders = read('src/content/shaders.js');
 
-  // rawColor 必须是 let：const/let 保证它不会被 deband 或后续步骤改写，
-  // 「复用」才等价于「在同一个 uv 上重新采样一次」
-  assert.match(shaders, /let rawColor = sampleVideoBase\(uv, sampleRatio\);/);
-  assert.doesNotMatch(shaders, /var rawColor = sampleVideoBase/);
+  // rawColor 必须是 var：帧混合路径需要重新赋值（阶段 4）
+  assert.match(shaders, /var rawColor = sampleVideoBase\(uv, sampleRatio\);/);
+  assert.doesNotMatch(shaders, /let rawColor = sampleVideoBase/);
 
   // 倍率必须先算出来
   const atRatio = shaders.indexOf('let sampleRatio = sampleScaleRatio();');
-  const atColor = shaders.indexOf('let rawColor = sampleVideoBase(uv, sampleRatio);');
+  const atColor = shaders.indexOf('var rawColor = sampleVideoBase(uv, sampleRatio);');
   assert.ok(atRatio > 0 && atColor > atRatio, 'sampleRatio 必须在 rawColor 之前求值');
 
   // 复用的前提：ratio<1.5 分支与探针中心是同一次点采样
@@ -6281,7 +6320,7 @@ test('1.3.27 / O5：1:1 时探针中心复用 rawColor，多点缩采样时仍�
 });
 
 test('1.3.27：每帧临时对象复用，且 destroy 释放自建的全部 GPU 资源', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = readRenderers();
 
   // 渲染描述符必须复用：内联字面量会让每帧多建 3 个对象，
   // 而 beginRenderPass 不保留引用，共享同一个是安全的
@@ -6661,7 +6700,7 @@ function extractMethod(src, signature) {
 }
 
 test('M-1：ImageRenderer 的 fetch 竞态不得吞掉新渲染请求', () => {
-  const renderers = read('src/content/renderers.js');
+  const renderers = readRenderers();
   // 请求被 isFetching 挡住时必须记待渲染标记，而不是静默丢弃
   assert.match(renderers, /if \(this\.isFetching\) \{\s*\n\s*this\._pendingRender = true;\s*\n\s*return;\s*\n\s*\}/);
   // fetch 结束后补渲染；补渲染要在 failed/destroyed 时跳过，异步 rejection 要吞掉
@@ -6925,7 +6964,7 @@ test('L-5b：diagChainNoVideo 键在双语文案中成对存在', () => {
 
 // ============ 阶段 2：弱机自适应降档 ============
 test('行为：自动降档链路存在——_checkAutoDegrade 在窗口 tick 调用 + _applyDegradeLevel 分级退让', () => {
-  const renderersSrc = read('src/content/renderers.js');
+  const renderersSrc = readRenderers();
   // 1s 窗口 tick 末尾调用 _checkAutoDegrade
   assert.match(renderersSrc, /this\._checkAutoDegrade\(t\);/, '窗口 tick 必须调用 _checkAutoDegrade');
   // _checkAutoDegrade / _applyDegradeLevel / _resetAutoDegrade 存在
@@ -7055,7 +7094,7 @@ function makeRunner(r, methodSrc) {
 }
 
 test('行为：降档全流程——5 级退让 → 恢复原值 → 无设置污染', () => {
-  const renderersSrc = read('src/content/renderers.js');
+  const renderersSrc = readRenderers();
   const checkSrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_checkAutoDegrade');
   const resetSrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_resetAutoDegrade');
 
@@ -7112,7 +7151,7 @@ test('行为：降档全流程——5 级退让 → 恢复原值 → 无设置�
 });
 
 test('行为：降档不误触用户设置——原 settings 对象不被修改', () => {
-  const renderersSrc = read('src/content/renderers.js');
+  const renderersSrc = readRenderers();
   const applySrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_applyDegradeLevel');
   const r = makeMockRenderer();
   const apply = makeRunner(r, applySrc);
@@ -7129,7 +7168,7 @@ test('行为：降档不误触用户设置——原 settings 对象不被修改'
 });
 
 test('行为：冷却防抖——2s 内不重复动作', () => {
-  const renderersSrc = read('src/content/renderers.js');
+  const renderersSrc = readRenderers();
   const checkSrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_checkAutoDegrade');
   const r = makeMockRenderer();
   r._autoDegradeStartAt = 1000;
@@ -7152,7 +7191,7 @@ test('行为：冷却防抖——2s 内不重复动作', () => {
 });
 
 test('行为：5s 预热——起播初期不判死刑', () => {
-  const renderersSrc = read('src/content/renderers.js');
+  const renderersSrc = readRenderers();
   const checkSrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_checkAutoDegrade');
   const r = makeMockRenderer();
   r._autoDegradeStartAt = 1000;
@@ -7171,7 +7210,7 @@ test('行为：5s 预热——起播初期不判死刑', () => {
 });
 
 test('行为：开关关闭——autoDegrade=false 时不动作', () => {
-  const renderersSrc = read('src/content/renderers.js');
+  const renderersSrc = readRenderers();
   const checkSrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_checkAutoDegrade');
   const r = makeMockRenderer();
   r.settings.performance.autoDegrade = false;
@@ -7186,7 +7225,7 @@ test('行为：开关关闭——autoDegrade=false 时不动作', () => {
 });
 
 test('行为：预算边界——renderMs 在 35%~60% 区间不动作', () => {
-  const renderersSrc = read('src/content/renderers.js');
+  const renderersSrc = readRenderers();
   const checkSrc = extractClassMethod(renderersSrc, 'VideoRenderer', '_checkAutoDegrade');
   const r = makeMockRenderer();
   r._autoDegradeStartAt = 1000;
@@ -7199,3 +7238,84 @@ test('行为：预算边界——renderMs 在 35%~60% 区间不动作', () => {
   assert.equal(r._autoDegradeOverBudget, 0, '中间区间不累积超预算');
   assert.equal(r._autoDegradeUnderBudget, 0, '中间区间不累积低于预算');
 });
+
+// ---------- 2.1 P0-2：枚举型画质选项的存储口径（下标数字） ----------
+
+test('2.1 P0-2：缩放/色域/帧插值默认值为下标 0，normalize 只接受 0..N-1 整数', () => {
+  const S = loadShared().HDRSettings;
+  assert.equal(S.DEFAULT_SETTINGS.scaleAlgorithm, 0);
+  assert.equal(S.DEFAULT_SETTINGS.gamutMapping, 0);
+  assert.equal(S.DEFAULT_SETTINGS.frameInterpolation, 0);
+  assert.equal(S.DEFAULT_SETTINGS.rifeDownscale, true, '1080p RIFE 实测超阈值，默认降采样保证 rife 开箱即用');
+  assert.equal(S.DEFAULT_SETTINGS.rifeMaxFps, 60);
+  assert.deepEqual([...S.SCALE_ALGORITHMS], ['box', 'lanczos', 'bicubic']);
+  assert.deepEqual([...S.GAMUT_MAPPINGS], ['off', 'clip', 'compress']);
+  assert.deepEqual([...S.FRAME_INTERPOLATION_MODES], ['off', 'blend', 'rife']);
+  assert.equal(S.RANGES.scaleAlgorithm.max, S.SCALE_ALGORITHMS.length - 1);
+  assert.equal(S.RANGES.gamutMapping.max, S.GAMUT_MAPPINGS.length - 1);
+  assert.equal(S.RANGES.frameInterpolation.max, S.FRAME_INTERPOLATION_MODES.length - 1);
+  assert.equal(S.RANGES.rifeMaxFps.min, 30);
+  assert.equal(S.RANGES.rifeMaxFps.max, 120);
+  assert.equal(S.RANGES.rifeMaxFps.step, 5);
+
+  // 合法下标必须保留 —— 此前 popup 写入字符串，被 normalize 丢弃导致功能不可达
+  let n = S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
+    scaleAlgorithm: 2, gamutMapping: 1, frameInterpolation: 2, rifeDownscale: true,
+  }));
+  assert.equal(n.scaleAlgorithm, 2);
+  assert.equal(n.gamutMapping, 1);
+  assert.equal(n.frameInterpolation, 2);
+  assert.equal(n.rifeDownscale, true, 'rifeDownscale=true 应保留');
+
+  // ★ 2.1：rifeMaxFps 越界夹紧（导入快照可能是任意值）
+  n = S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
+    rifeMaxFps: 500,
+  }));
+  assert.equal(n.rifeMaxFps, 120, 'rifeMaxFps 超上界夹到 120');
+  n = S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
+    rifeMaxFps: 10,
+  }));
+  assert.equal(n.rifeMaxFps, 30, 'rifeMaxFps 低于下界夹到 30');
+
+  // 旧 UI 口径的字符串 / 越界值一律回落默认 0，不允许脏值穿透
+  n = S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
+    scaleAlgorithm: 'lanczos', gamutMapping: 'clip', frameInterpolation: 'rife',
+    rifeDownscale: 'yes',
+  }));
+  assert.equal(n.scaleAlgorithm, 0);
+  assert.equal(n.gamutMapping, 0);
+  assert.equal(n.frameInterpolation, 0);
+  assert.equal(n.rifeDownscale, true, 'rifeDownscale 非布尔回落默认（true）');
+
+  n = S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
+    scaleAlgorithm: 3, gamutMapping: -1, frameInterpolation: 1.5,
+  }));
+  assert.equal(n.scaleAlgorithm, 0);
+  assert.equal(n.gamutMapping, 0);
+  assert.equal(n.frameInterpolation, 0);
+});
+
+test('2.1 P0-2：popup 的枚举换算与 HTML option 顺序、schema 数组三者一致', () => {
+  const S = loadShared().HDRSettings;
+  const html = read('src/popup/popup.html');
+  const opts = (id) => {
+    const m = html.match(new RegExp('<select id="' + id + '"[\\s\\S]*?</select>'));
+    assert.ok(m, 'popup.html 缺少 #' + id + ' 选择器');
+    return [...m[0].matchAll(/<option value="([^"]+)"/g)].map((x) => x[1]);
+  };
+  assert.deepEqual(opts('scale-algorithm'), [...S.SCALE_ALGORITHMS],
+    '缩放算法 option 顺序与 SCALE_ALGORITHMS 不一致（存储下标会错位）');
+  assert.deepEqual(opts('gamut-mapping'), [...S.GAMUT_MAPPINGS],
+    '色域映射 option 顺序与 GAMUT_MAPPINGS 不一致');
+  assert.deepEqual(opts('frame-interpolation'), [...S.FRAME_INTERPOLATION_MODES],
+    '帧插值 option 顺序与 FRAME_INTERPOLATION_MODES 不一致');
+
+  const popupSrc = read('src/popup/popup.js');
+  const enumIndex = loadPopupFn(popupSrc, 'enumIndex');
+  const enumValue = loadPopupFn(popupSrc, 'enumValue');
+  assert.equal(enumIndex(S.FRAME_INTERPOLATION_MODES, 'rife'), 2);
+  assert.equal(enumIndex(S.FRAME_INTERPOLATION_MODES, '不存在'), 0, '未知值回落 0');
+  assert.equal(enumValue(S.FRAME_INTERPOLATION_MODES, 2), 'rife');
+  assert.equal(enumValue(S.FRAME_INTERPOLATION_MODES, 99), 'off', '越界回落首项');
+});
+

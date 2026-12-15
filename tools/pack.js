@@ -26,13 +26,17 @@ const ROOT = path.resolve(__dirname, '..');
 // 新增文件后必须同步这里，tools/test/pack.test.js 会校验漏项。
 const RUNTIME_FILES = [
   'manifest.json',
+  'THIRD_PARTY_NOTICES.md',
   'icons/icon16.png', 'icons/icon32.png', 'icons/icon48.png', 'icons/icon128.png',
   '_locales/zh_CN/messages.json', '_locales/en/messages.json',
   'src/background/service-worker.js',
   'src/shared/settings-schema.js', 'src/shared/tone-math.js',
   'src/content/core.js', 'src/content/shaders.js', 'src/content/utils.js',
   'src/content/tone-lut.js', 'src/content/shared-resources.js',
-  'src/content/renderers.js', 'src/content/managers.js', 'src/content/controller.js',
+  'src/content/rife-rt.js', 'src/content/rife.js',
+  'src/content/base.js', 'src/content/video.js', 'src/content/image.js',
+  'src/content/managers.js', 'src/content/controller.js',
+  'src/content/weights/rt_v7s.bin', 'src/content/weights/rt_v7s.json',
   'src/popup/popup.html', 'src/popup/popup.css', 'src/popup/popup.js',
 ];
 
@@ -158,4 +162,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { RUNTIME_FILES };
+module.exports = { RUNTIME_FILES, crc32, buildZip, checkPopupRefs, main };

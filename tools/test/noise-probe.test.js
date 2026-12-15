@@ -18,10 +18,12 @@ const vm = require('vm');
 
 const ROOT = path.resolve(__dirname, '../..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+// 阶段 1 拆分后按拼接口径读取（纯搬迁，锚点语义不变）
+const readRenderers = () => read('src/content/video.js') + '\n' + read('src/content/image.js');
 
 const shadersSrc = read('src/content/shaders.js');
 const sharedSrc = read('src/content/shared-resources.js');
-const renderersSrc = read('src/content/renderers.js');
+const renderersSrc = readRenderers();
 const utilsSrc = read('src/content/utils.js');
 const coreSrc = read('src/content/core.js');
 const swSrc = read('src/background/service-worker.js');

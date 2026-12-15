@@ -19,10 +19,12 @@ const path = require('node:path');
 
 const ROOT = path.join(__dirname, '..', '..');
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+// 阶段 1 拆分后按拼接口径读取（纯搬迁，锚点语义不变）
+const readRenderers = () => read('src/content/video.js') + '\n' + read('src/content/image.js');
 
 const popup = read('src/popup/popup.js');
 const html = read('src/popup/popup.html');
-const renderers = read('src/content/renderers.js');
+const renderers = readRenderers();
 const controller = read('src/content/controller.js');
 const localeEn = read('_locales/en/messages.json');
 const localeZh = read('_locales/zh_CN/messages.json');

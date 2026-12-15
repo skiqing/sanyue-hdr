@@ -23,7 +23,11 @@
             "src/content/utils.js",
             "src/content/tone-lut.js",
             "src/content/shared-resources.js",
-            "src/content/renderers.js",
+            "src/content/rife-rt.js",
+            "src/content/rife.js",
+            "src/content/base.js",
+            "src/content/video.js",
+            "src/content/image.js",
             "src/content/managers.js",
             "src/content/controller.js"
          ],
@@ -31,7 +35,7 @@
             "<all_urls>"
          ],
          "run_at": "document_idle",
-         "all_frames": false
+         "all_frames": true
       }
    ],
    "default_locale": "zh_CN",
@@ -52,5 +56,15 @@
       "storage",
       "tabs"
    ],
-   "version": "1.6.0"
+   "version": "2.2.0",
+   "web_accessible_resources": [
+      {
+         "resources": [
+            "src/content/weights/*"
+         ],
+         "matches": [
+            "<all_urls>"
+         ]
+      }
+   ]
 }

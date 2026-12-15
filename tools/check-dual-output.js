@@ -137,6 +137,7 @@ window.__run = async function () {
       { binding: 2, resource: { buffer: ub } },
       { binding: 3, resource: lutTex.createView() },
       { binding: 4, resource: sampler },
+      { binding: 5, resource: lutTex.createView() },
     ] });
 
     const bgReal = device.createBindGroup({ layout: bgl, entries: [
@@ -145,6 +146,7 @@ window.__run = async function () {
       { binding: 2, resource: { buffer: ub } },
       { binding: 3, resource: lutTex.createView() },
       { binding: 4, resource: sampler },
+      { binding: 5, resource: lutTex.createView() },
     ] });
     async function buildPyramid(values) {
       for (let i = 0; i < W * H; i++) {
@@ -345,6 +347,7 @@ window.__run = async function () {
       { binding: 2, resource: { buffer: ub } },
       { binding: 3, resource: lutTex.createView() },
       { binding: 4, resource: sampler },
+      { binding: 5, resource: lutTex.createView() },
     ] });
 
     async function buildBigPyramid(values) {

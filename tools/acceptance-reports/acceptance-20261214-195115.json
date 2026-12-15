@@ -1,0 +1,265 @@
+{
+  "generatedAt": "2026-12-14T11:51:15.910Z",
+  "results": [
+    {
+      "id": "A1-sdr",
+      "title": "SDR 视频接管",
+      "status": "pass",
+      "checks": [
+        {
+          "name": "扩展注入并接管（canvas 覆盖层出现）",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "视频正常播放",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "skipReason": null,
+      "consoleErrors": [],
+      "screenshot": "tools/acceptance-reports/A1-sdr-20261214-195011.png"
+    },
+    {
+      "id": "A2-hdr-pq",
+      "title": "HDR PQ（smpte2084）视频接管",
+      "status": "pass",
+      "checks": [
+        {
+          "name": "扩展注入并接管",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "视频正常播放",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "skipReason": null,
+      "consoleErrors": [],
+      "screenshot": "tools/acceptance-reports/A2-hdr-pq-20261214-195015.png"
+    },
+    {
+      "id": "A3-hdr-hlg",
+      "title": "HDR HLG（arib-std-b67）视频接管",
+      "status": "pass",
+      "checks": [
+        {
+          "name": "扩展注入并接管",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "视频正常播放",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "skipReason": null,
+      "consoleErrors": [],
+      "screenshot": "tools/acceptance-reports/A3-hdr-hlg-20261214-195017.png"
+    },
+    {
+      "id": "A4-iframe",
+      "title": "iframe 内视频接管（all_frames 能力）",
+      "status": "pass",
+      "checks": [
+        {
+          "name": "iframe 内视频被接管（至少一个 overlay）",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "skipReason": null,
+      "consoleErrors": [],
+      "screenshot": "tools/acceptance-reports/A4-iframe-20261214-195020.png"
+    },
+    {
+      "id": "A5-budget",
+      "title": "多 iframe 全局显存预算（20 iframe 4K8 补齐源 > 512MB）",
+      "status": "pass",
+      "checks": [
+        {
+          "name": "预算真在拦：部分接管（1 ≤ admitted < 40）",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "skipReason": null,
+      "consoleErrors": [],
+      "screenshot": "tools/acceptance-reports/A5-budget-20261214-195046.png"
+    },
+    {
+      "id": "V1-lanczos",
+      "title": "lanczos-3 缩放（SDR 4K → 1080p，scaleAlgorithm=1）",
+      "status": "pass",
+      "checks": [
+        {
+          "name": "扩展注入并接管（lanczos 模式）",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "视频正常播放",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "渲染无 console 错误",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "skipReason": null,
+      "consoleErrors": [],
+      "screenshot": "tools/acceptance-reports/V1-lanczos-20261214-195050.png"
+    },
+    {
+      "id": "V2-bicubic",
+      "title": "bicubic 缩放（SDR 4K → 1080p，scaleAlgorithm=2）",
+      "status": "pass",
+      "checks": [
+        {
+          "name": "扩展注入并接管（bicubic 模式）",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "视频正常播放",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "渲染无 console 错误",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "skipReason": null,
+      "consoleErrors": [],
+      "screenshot": "tools/acceptance-reports/V2-bicubic-20261214-195054.png"
+    },
+    {
+      "id": "V3-gamut-clip",
+      "title": "色域映射 clip（gamutMapping=1）",
+      "status": "pass",
+      "checks": [
+        {
+          "name": "扩展注入并接管",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "视频正常播放",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "输出像素在目标色域内（max channel ≤ 1.0）",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "skipReason": null,
+      "consoleErrors": [],
+      "screenshot": "tools/acceptance-reports/V3-gamut-clip-20261214-195058.png"
+    },
+    {
+      "id": "V4-gamut-compress",
+      "title": "色域映射 compress（gamutMapping=2）",
+      "status": "pass",
+      "checks": [
+        {
+          "name": "扩展注入并接管",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "视频正常播放",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "compress 后仍在目标色域内（max channel ≤ 1.0）",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "skipReason": null,
+      "consoleErrors": [],
+      "screenshot": "tools/acceptance-reports/V4-gamut-compress-20261214-195102.png"
+    },
+    {
+      "id": "V5-bt2394",
+      "title": "BT.2394 曲线切换（toneMappingCurve=bt2394）",
+      "status": "pass",
+      "checks": [
+        {
+          "name": "扩展注入并接管（BT.2394 曲线）",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "视频正常播放",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "skipReason": null,
+      "consoleErrors": [],
+      "screenshot": "tools/acceptance-reports/V5-bt2394-20261214-195107.png"
+    },
+    {
+      "id": "V6-aces",
+      "title": "ACES 曲线切换（toneMappingCurve=aces）",
+      "status": "pass",
+      "checks": [
+        {
+          "name": "扩展注入并接管（ACES 曲线）",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "视频正常播放",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "skipReason": null,
+      "consoleErrors": [],
+      "screenshot": "tools/acceptance-reports/V6-aces-20261214-195111.png"
+    },
+    {
+      "id": "V10-rife",
+      "title": "RIFE 帧插值（1080p 非 16 对齐补齐 + 生效日志）",
+      "status": "pass",
+      "checks": [
+        {
+          "name": "扩展注入并接管（rife 模式）",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "视频正常播放",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "RIFE 生效日志出现（\"RIFE 帧插值已生效\"）",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "name": "无 GPU uncaptured error / console 错误",
+          "ok": true,
+          "detail": ""
+        }
+      ],
+      "skipReason": null,
+      "consoleErrors": [],
+      "screenshot": "tools/acceptance-reports/V10-rife-20261214-195115.png"
+    }
+  ]
+}

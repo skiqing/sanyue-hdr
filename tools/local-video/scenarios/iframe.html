@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>验收 A4 · iframe 视频接管</title>
+<style>
+  html, body { margin: 0; background: #000; }
+  iframe { width: 100vw; height: 100vh; border: 0; display: block; }
+</style>
+</head>
+<body>
+<!-- 验收场景 A4：iframe 接管 —— all_frames 开启后，扩展内容脚本应注入
+     iframe 内并接管视频（探针：iframe 内出现 canvas 覆盖层）。 -->
+<iframe src="/scenarios/iframe-video.html"></iframe>
+<script>
+  var results = {};   // name → probe 结果
+  window.addEventListener('message', function (e) {
+    var d = e.data;
+    if (!d) return;
+    if (d.type === 'acceptance:announce') results[d.name] = null;      // iframe 就绪
+    if (d.type === 'acceptance:result') results[d.name] = d.result;
+  });
+  // 父页探针：向 iframe 逐个发起探测（iframe-video.html 会应答）
+  window.__acceptanceProbe = function () {
+    var frames = document.querySelectorAll('iframe');
+    var pending = [].map.call(frames, function (f, i) {
+      return new Promise(function (res) {
+        var name = 'frame-' + i;
+        function onMsg(ev) {
+          if (ev.data && ev.data.type === 'acceptance:result' && ev.data.name === name) {
+            window.removeEventListener('message', onMsg);
+            res(ev.data.result);
+          }
+        }
+        window.addEventListener('message', onMsg);
+        try { frames[i].contentWindow.postMessage({ type: 'acceptance:probe', name: name }, '*'); }
+        catch (e) { res({ ok: false, reason: '跨域或未就绪: ' + e.message }); }
+        setTimeout(function () { res(null); }, 3000);   // iframe 没答就当没接管
+      });
+    });
+    return Promise.all(pending).then(function (rs) {
+      var admitted = rs.filter(function (r) { return r && r.overlay; }).length;
+      return {
+        ok: admitted > 0,
+        frames: rs.length,
+        admitted: admitted,
+        detail: rs,
+      };
+    });
+  };
+</script>
+</body>
+</html>

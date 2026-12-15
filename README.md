@@ -10,7 +10,10 @@
 
 ## 功能
 
-- **实时 HDR 增强**：用 WebGPU 在 GPU 上逐帧做色调映射，支持 BT.2446a 与自定义幂函数两种曲线
+- **实时 HDR 增强**：用 WebGPU 在 GPU 上逐帧做色调映射，支持 BT.2446a、BT.2394、ACES 与自定义幂函数曲线
+- **高精度缩放**（`scaleAlgorithm`）：缩放倍率 ≥2.5 时可选 lanczos-3（Mitchell-Netravali）或 bicubic（Catmull-Rom），默认 box 保持零差异
+- **色域映射**（`gamutMapping`）：广色域源输出前收敛到目标色域，clip 等比缩放保色相、compress 软压缩更平滑；默认关闭
+- **帧插值**（`frameInterpolation`）：帧混合（blend）或 RIFE v7-small 神经插帧（rife，需 Chrome 121+ 的 `shader-f16`；核显/低功耗/超时自动降级）；默认关闭
 - **双层合成**：把画面拆成低频 base 与高频 detail，压高光时不压平局部对比
 - **HDR 源智能处理**：PQ / HLG HDR 视频可接管增强，也可原样跳过交给系统播放
 - **去色带 / 锐化**：多尺度自适应 deband 与 CAS 锐化，两个独立开关，可同时开启
@@ -25,7 +28,9 @@
 ```
 视频帧 → WebGPU external texture / 2D snapshot
        → 前置去噪（可选：8 环彩色双边 + 幅度门控）
-       → 色调映射（BT.2446a 逆曲线 / 幂函数）
+       → 高精度缩放（可选：lanczos-3 / bicubic）
+       → 色调映射（BT.2446a / BT.2394 / ACES / 幂函数）
+       → 色域映射（可选：clip / compress）
        → 双层合成（可选）
        → 高光上限 / 整体强度
        → 16float HDR 画布或 8bit 画布输出
@@ -35,8 +40,9 @@
 
 - `src/content/shaders.js` — WGSL 着色器：`commonFunctions` 一份共用逻辑，拼装出 video / copy / image 三个入口模板
 - `src/content/tone-lut.js` — 色调映射 LUT 生成
-- `src/shared/tone-math.js` — 与 shader 一致的目标白点/中调反解
-- `src/content/renderers.js` — 渲染器与取帧路径求解
+- `src/shared/tone-math.js` — 与 shader 一致的目标白点/中调反解 + 曲线注册表（含 bt2394/aces）
+- `src/content/video.js` / `image.js` / `base.js` — 视频/图片渲染器与公共骨架（1.6.0 的 `renderers.js` 已拆分）
+- `src/content/rife-rt.js` / `rife.js` — RIFE v7-small WebGPU 推理运行时与集成层（权重在 `src/content/weights/`）
 - `src/content/utils.js` — 采集与判据（`videoSrcKey` / `isVideoPlaying` / `NOISE_PROBE_TILE` 等公共口径）
 - `src/shared/settings-schema.js` — 设置校验、范围与自动调参账本（`AUTO_TUNE_WRITABLE` 白名单）
 
@@ -63,6 +69,16 @@
 - 「自动调参」开启后，高噪声片源会按噪声探针读数自动收紧去噪强度（只收紧、
   不会越调越糊）；诊断面板显示每次写入的读数与去向，可一键撤销
 
+## 已知限制
+
+- 不能解锁会员 HDR 流（服务端不下发，任何客户端渲染方案都无解）；
+- 不能恢复 8bit 母带中不存在的真高光 —— 提升的是观感，不是真实亮度；
+- 帧插值需要 Chrome 121+ 的 `shader-f16`；核显/低功耗 GPU、分辨率不满足
+  16 对齐、GPU 耗时连续超阈值时会自动降级到帧混合或原帧输出；
+- Firefox / Safari 无 WebGPU 时走 2D canvas + CSS filter 兜底（SDR 效果）；
+- 移动端不做实时增强（功耗/热限制）；
+- 本地文件不是目标场景（mpv + libplacebo 是更优解）。
+
 ## 开发
 
 ```bash
@@ -80,9 +96,12 @@ npm run noise      # 压缩退化测量
 npm run perf       # 在 Chrome 里实测单帧 CPU 耗时
 npm run perf:samples # 同上，出一组重复采样
 npm run perf:frames # 每帧 GPU 耗时采集（4K×画质矩阵，定标余量用）
+npm run test:acceptance # 真机验收矩阵（有头 Chrome + 扩展加载 + 截图取证）
+npm run coverage       # 覆盖率门禁（tools 单测口径，对 §6.1 门槛设防）
+npm run rife:contract  # RIFE 帧插值数值契约（无头 Chrome 真跑 runtime）
 ```
 
-`check` 与 `check:node` 的关系是**一条链加一个子集**：`check:node` 只装纯 Node 能跑的环节，CI（`.github/workflows/check.yml`）也只调它，两边共用同一份定义。往 `check` 里加环节时**必须同时加进 `check:node`**，否则本地绿、远端不查，两边就开始漂移。`check-wgsl` / `check-shader-parity` / `check-dual-output` / `probe-knobs` / `baseline` 需要真实 Chrome + WebGPU，刻意留在 `check` 里 —— 托管 runner 没有 GPU，放进去只会变成假红灯。
+`check` 与 `check:node` 的关系是**一条链加一个子集**：`check:node` 只装纯 Node 能跑的环节，CI（`.github/workflows/check.yml`）也只调它，两边共用同一份定义。往 `check` 里加环节时**必须同时加进 `check:node`**，否则本地绿、远端不查，两边就开始漂移。`check-wgsl` / `check-shader-parity` / `check-dual-output` / `probe-knobs` / `check-rife-contract` / `baseline` 需要真实 Chrome + WebGPU，刻意留在 `check` 里 —— 托管 runner 没有 GPU，放进去只会变成假红灯（`check-rife-contract` 无 f16 时记 SKIP 而非失败）。`check-coverage` 是纯 Node，同时进 `check` 与 `check:node`。
 
 工具脚本都在 `tools/`：
 
@@ -97,6 +116,11 @@ npm run perf:frames # 每帧 GPU 耗时采集（4K×画质矩阵，定标余量�
 | `pack.js` | 打商店 zip；清单缺文件、`popup.html` 引用的资源不在包内都直接失败 |
 | `perf.js` | 在 Chrome 里测单帧 CPU 耗时（`--samples` 出一组采样） |
 | `perf-frames.js` | 每帧 GPU 耗时采集：4K×画质配置矩阵，submit→done 墙钟，产出定标数据 |
+| `acceptance.js` | 真机验收矩阵：有头 Chrome 加载扩展跑场景页（SDR/HDR/iframe/预算/2.1 画质项），探针取数 + 截图取证，缺资产记 SKIP |
+| `check-coverage.js` | 覆盖率门禁：tools 单测口径（编排类工具靠运行验证，排除），对设计门槛 50/52/24 设防 |
+| `check-rife-contract.js` | RIFE 帧插值数值契约：无头 Chrome 真跑 framegen runtime，纯色对凸包 + 渐变对均值断言；无 f16 记 SKIP |
+| `check-rife-parity.js` | RIFE texture 路径质量门禁：staticSkip/refine A/B 数值、时序对称性、静态 PSNR、慢运动闪烁检测、显存往返零增长、720p 全链/静态墙钟 CI 阈值；无 f16 记 SKIP |
+| `profile-rife.js` | RIFE 帧时分解：timestamp-query 可用时逐 pass 计时，否则用 640p/720p/1088p 墙钟缩放法估算 dispatch 占比；`--check` 启用 CI 阈值（默认 7.0ms，`RIFE_PERF_MAX_MS` 可覆盖） |
 
 `tools/local-video/` 是本地调试用的静态服务器与测试页（Windows 下双击 `start.cmd`）。
 

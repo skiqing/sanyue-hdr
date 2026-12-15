@@ -38,6 +38,7 @@ class SharedVideoResources {
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       ],
     });
     this.pipelineLayoutExternal = device.createPipelineLayout({
@@ -52,6 +53,7 @@ class SharedVideoResources {
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
         { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
+        { binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       ],
     });
     this.pipelineLayoutCopy = device.createPipelineLayout({
@@ -180,6 +182,8 @@ class SharedVideoResources {
   async _buildProbePipeline(key, useExternal, moduleKey, entryPoint, label) {
     if (this._disposed) return null;
     if (!this._probeBuilds) this._probeBuilds = {};
+    if (!this._probeBroken) this._probeBroken = {};
+    if (!this._probeRetries) this._probeRetries = {};
     if (this._probeBroken[key]) return null;
     if (this._probeBuilds[key]) return this._probeBuilds[key];
     const attempt = (this._probeRetries[key] = (this._probeRetries[key] || 0) + 1);
@@ -226,7 +230,7 @@ class SharedVideoResources {
     const key = useExternal ? '_probePipelineExt' : '_probePipelineCopy';
     if (this[key] && !invalidPipelines.has(this[key])) return this[key];
     return this._buildProbePipeline(key, useExternal,
-      useExternal ? 'shaderModuleExt' : 'shaderModuleCopy', 'fragmentMain',
+      useExternal ? 'shaderModuleExternal' : 'shaderModuleCopy', 'fragmentMain',
       useExternal ? 'probe/external' : 'probe/copy');
   }
 

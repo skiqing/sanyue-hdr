@@ -45,8 +45,9 @@ function findChrome() {
  *   - lut:    256×6 的半精度 LUT（Uint16Array）
  * LUT 参数固定为 targetWhite 1.4 / targetMid 0.5 / saturation 1.1，
  * 与 probe-knobs 历史上的口径一致，保证两个工具的输出可以互相印证。
+ * curveId 可选（'dual' | 'bt2394' | 'aces'），默认 'dual'（BT.2446a）。
  */
-function extractShader() {
+function extractShader(curveId) {
   const src = fs.readFileSync(path.join(ROOT, 'src', 'content', 'shaders.js'), 'utf8');
   const start = src.indexOf('const UNIFORM_FIELDS = [');
   const imgIdx = src.indexOf('const imageShaderCode = `');
@@ -56,10 +57,11 @@ function extractShader() {
   ctx.globalThis = ctx;
   vm.createContext(ctx);
   vm.runInContext(fs.readFileSync(path.join(ROOT, 'src', 'shared', 'tone-math.js'), 'utf8'), ctx);
+  const cid = curveId || 'dual';
   vm.runInContext(
     src.slice(start, end) +
     '\nthis.out = { shader: videoShaderCodeCopy, fields: UNIFORM_FIELDS, ' +
-    'lut: HdrToneMath.buildDualLut({ targetWhite: 1.4, targetMid: 0.5, saturation: 1.1 }, 256) };',
+    'lut: HdrToneMath.buildDualLut({ targetWhite: 1.4, targetMid: 0.5, saturation: 1.1 }, 256, ' + JSON.stringify(cid) + ') };',
     ctx
   );
   return ctx.out;

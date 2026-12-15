@@ -114,11 +114,9 @@ window.__run = async function () {
         entries.push({ binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } });
         entries.push({ binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } });
         entries.push({ binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } });
-        // 1.3.1：金字塔 L1/L2 + sampler
+        // 阶段 4：binding 5 = prevFrameTexture（帧混合用）
         if (name !== 'image') {
           entries.push({ binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } });
-          entries.push({ binding: 6, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } });
-          entries.push({ binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } });
         }
         const bgl = device.createBindGroupLayout({ entries });
         device.createRenderPipeline({
@@ -156,6 +154,7 @@ window.__run = async function () {
       entries.push({ binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } });
       entries.push({ binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } });
       entries.push({ binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } });
+      entries.push({ binding: 5, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } });
       const bgl = device.createBindGroupLayout({ entries });
       device.createRenderPipeline({
         layout: device.createPipelineLayout({ bindGroupLayouts: [bgl] }),
@@ -190,7 +189,13 @@ async function main() {
   //   grainScale），44 → 48。写入点：computeUniformData（utils.js）。
   // 1.3.35：B1 前置去噪 2 字段（denoiseEnabled / denoiseStrength），48 → 50。
   //   写入点：computeUniformData（utils.js）。
-  const EXPECTED_FIELDS = 50;
+  // 阶段 1：缩放算法 1 字段（scaleAlgorithm），50 → 51。
+  //   写入点：computeUniformData（utils.js）。
+  // 阶段 2：色域映射 1 字段（gamutMapping），51 → 52。
+  //   写入点：computeUniformData（utils.js）。
+  // 阶段 4：帧插值 2 字段（frameInterpolation/frameIndex），52 → 54。
+  //   写入点：computeUniformData（utils.js）。
+  const EXPECTED_FIELDS = 54;
   console.log('uniform 字段数:', fieldCount, '(期望 ' + EXPECTED_FIELDS + ')');
   if (fieldCount !== EXPECTED_FIELDS) {
     console.error('uniform 字段数异常，跳过 GPU 编译');

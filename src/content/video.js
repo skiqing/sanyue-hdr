@@ -1,13 +1,3 @@
-'use strict';
-// HDR Vision — renderers.js（从 content-script.js 拆出，Phase 3 / P3-4）
-
-// P3-2：视频 / 图片共用的尺寸缩放。renderScale 走 RANGES，7680 是单边硬上限。
-function scaleForSize(settings, w, h) {
-  const userScale = clampUnit('renderScale', settings?.renderScale ?? 1.0, 1.0);
-  const maxSide = Math.max(w, h);
-  const globalCap = maxSide > 7680 ? 7680 / maxSide : 1.0;
-  return userScale * globalCap;
-}
 
 // ★ 1.2.53：external 降级后的回切节奏。
 //   一次瞬时异常（换源瞬间、驱动重建、跨进程解码抖动）不应该让整个会话永久走 copy ——
@@ -49,10 +39,48 @@ const PACE_WINDOW_MS = 2000;
 // 否则「暂停 10 分钟」会被算成一次巨大的追赶。
 const PACE_WINDOW_MAX_GAP_MS = 6000;
 
+// ★ P1-2：GPU 未捕获错误收口。RIFE 路径一旦出现持续的 validation error
+//   （几何错配、悬垂视图等），渲染侧会每帧失败并刷屏 —— 与 P1-8「布局不匹配
+//   废掉整个 command buffer」同类事故。10s 窗口内 >8 次即判定风暴，暂停 RIFE
+//   生成（回退帧混合），错误恢复后由用户重新切模式或 5s 降级探测自愈。
+//   按 device 隔离：换 device（驱动恢复）自然清零。
+//   注意：状态挂在函数属性上（而不是顶层 const）—— 测试 harness 会在同一 vm
+//   上下文里重复 eval 本文件，顶层 const 会触发重复声明 SyntaxError。
+function _gpuErrorState(device) {
+  const states = _gpuErrorState._states || (_gpuErrorState._states = new WeakMap());
+  let st = states.get(device);
+  if (!st) { st = { count: 0, t0: 0, storm: false }; states.set(device, st); }
+  return st;
+}
+function _watchGpuErrors(device) {
+  if (!device) return;
+  const st = _gpuErrorState(device);
+  if (st.watched) return;
+  st.watched = true;
+  try {
+    device.addEventListener('uncapturederror', () => {
+      const now = performance.now();
+      if (!st.t0 || now - st.t0 > 10000) { st.t0 = now; st.count = 0; }
+      st.count++;
+      if (st.count > 8 && !st.storm) {
+        st.storm = true;
+        console.warn('[HDR Vision] GPU 未捕获错误连续出现（10s >8 次），暂停 RIFE 帧插值并回退帧混合');
+      }
+    });
+  } catch { /* 旧实现不支持 addEventListener 时忽略 */ }
+}
+function _gpuErrorStorm(device) {
+  if (!device) return false;
+  const states = _gpuErrorState._states;
+  const st = states && states.get(device);
+  return !!(st && st.storm);
+}
+
 class VideoRenderer {
   constructor(shared, video, settings) {
     this.shared = shared;
     this.device = shared.device;
+    _watchGpuErrors(this.device);
     this.video = video;
     this.settings = settings;
     this.canvas = null;
@@ -123,6 +151,42 @@ class VideoRenderer {
     this._copyBindGroupTexture = null;
     this._copyFormatLocked = null;
     this._texUsesTarget = false;   // 纹理是否已是目标尺寸（快照/画布回退路径）
+    // ★ 阶段 4：RIFE 中间帧纹理（frameInterpolation=2 时用）
+    this._rifeMidTex = null;
+    this._rifeMidW = 0;
+    this._rifeMidH = 0;
+    this._rifeBindGroup = null;
+    this._rifeBindGroupTex = null; // 绑定组所属的 mid 纹理（身份变化即失效）
+    this._rifeBindGroupTexW = 0;
+    this._rifeBindGroupTexH = 0;
+    // ★ 步骤 3e：帧时探针 —— RIFE GPU 时间超标时自动降级到帧混合
+    this._rifeGpuTimes = [];      // 最近 N 次 RIFE GPU 耗时（ms）
+    this._rifeDegraded = false;   // 已降级到 blend（不再尝试 RIFE）
+    this._rifeDegradeReason = ''; // 降级原因（诊断面板用）
+    this._rifeGpuChecked = false; // GPU 算力检测只跑一次
+    this._rifeDegradeAt = 0;      // 降级时刻（恢复探测的冷却基准）
+    this._rifeCorsBlocked = false; // 跨域污染：RIFE 输入拷贝永久失败（本视频元素生命周期内）
+    this._rifeHdrLogged = false;   // HDR 源不支持 RIFE 的日志只打一次
+    this._rifeHalfRate = false;    // 半速 RIFE：隔帧生成（dispatch 开销减半）
+    this._rifeFrameIdx = 0;        // 半速门控的帧计数
+    // ★ P1-6：RIFE 的 prev/curr 双纹理乒乓。与取帧方式解耦（external 路径没有
+    //   videoTexture，也从 <video> 直接拷），并保证 prev 真的是上一帧而不是刚拷的当前帧。
+    this._rifePrevTex = null;
+    this._rifeCurrTex = null;
+    this._rifeTexW = 0;
+    this._rifeTexH = 0;
+    this._rifeHasPrev = false;
+    this._rifeBusy = false;   // GPU 生成在途时跳过新一轮，避免纹理读写竞争
+    this._rifeFullStaticTick = 0; // 静态全图挂起模式的周期生成计数（每 6 帧刷新统计）
+    this._rifeActiveLogged = false;   // 正向日志只打一次（降级后复位可再打）
+    // ★ 2.1：源帧率达到 rifeMaxFps 后跳过插帧（60fps 无需插成 120fps）
+    this._rifeFpsCapped = false;      // 当前是否因帧率上限跳过
+    this._rifeFpsCappedLogged = false;// 跳过原因日志只打一次
+    // ★ 2.1：RIFE 输入降采样（rifeDownscale 开启时长边降到 720p）
+    this._rifeDownscaleFactor = 1;   // 内容宽高 × factor = RIFE 纹理内容区
+    this._rifeTierIdx = 0;           // 慢 GPU 自适应阶梯（0=720p/原尺寸 1=480p 2=360p）
+    this._rifeContentW = 0;         // 内容在纹理中的实际宽度（UV 修正用）
+    this._rifeContentH = 0;         // 内容在纹理中的实际高度（UV 修正用）
     this._snapshotCanvas = null;
     this._snapshotCtx = null;
     this._loggedCanvasFallback = false;
@@ -281,6 +345,9 @@ class VideoRenderer {
     try { video.addEventListener('encrypted', this._onEncrypted); } catch {}
     this.probe = probeSource(video);
     this.sourceIsHDR = this.probe.isHDR;
+    // ★ 2.1：渲染器建好时元数据必然已到（准入要求 readyState ≥ 2），
+    //   兜底把真实比例锁上 —— 覆盖 managers 扫描与激活之间的漏网情况
+    correctVideoAspect(video);
     // ★ HDR 源不再一律跳过：auto 模式按探测到的传输函数走 PQ/HLG 解码专线
     this.hdrMode = resolveHDRMode(this.settings, this.probe);
     if (this.sourceIsHDR && this.hdrMode === 0 && shouldSkipHDRSource(this.settings)) {
@@ -655,6 +722,7 @@ class VideoRenderer {
           { binding: 2, resource: { buffer: this._probeUniform } },
           { binding: 3, resource: shared.toneLut.view },
           { binding: 4, resource: shared.toneLut.sampler },
+          { binding: 5, resource: this._prevFrameView() || shared.toneLut.view },
         ],
       });
     } else {
@@ -667,6 +735,7 @@ class VideoRenderer {
           { binding: 2, resource: { buffer: this._probeUniform } },
           { binding: 3, resource: shared.toneLut.view },
           { binding: 4, resource: shared.toneLut.sampler },
+          { binding: 5, resource: this._prevFrameView() || shared.toneLut.view },
         ],
       });
     }
@@ -811,6 +880,10 @@ class VideoRenderer {
 
     const prevUV = this._uvParams;
     this._uvParams = { scaleX: uvScaleX, scaleY: uvScaleY, offsetX: uvOffsetX, offsetY: uvOffsetY };
+    // ★ 2.2.0：RIFE mid 的 UV 修正（内容区/纹理双轴）不在这里乘 —— 布局函数
+    //   只在画布尺寸变化时重跑，tier 升降不触发，UV 会停在旧档系数（升回 720p
+    //   后仍按 480p 的 kx 采样 = 横向压缩 + 偏移）。修正移到 _updateUniformBuffer
+    //   每帧应用，tier 一变立即生效。
 
     this.canvas.style.left = `${left.toFixed(2)}px`;
     this.canvas.style.top = `${top.toFixed(2)}px`;
@@ -859,6 +932,9 @@ class VideoRenderer {
 
     this.settings = settings;
     this.probe = probeSource(this.video);
+    // ★ 2.1：RIFE 降采样开关变化 → 作废在途的 RIFE 状态（降级标志 / GPU 探针 /
+    //   中间帧），否则用户打开开关后仍会看到旧的「已降级」，新路径永远不会被尝试。
+    if (prev.rifeDownscale !== settings.rifeDownscale) this._resetRifeState();
     this.sourceIsHDR = this.probe.isHDR;
     // 阶段 2：设置更新重置降档（用户改设置 = 新的手动基线）
     this._resetAutoDegrade();
@@ -931,6 +1007,8 @@ class VideoRenderer {
     x.inputBT2020 = this.probe?.bt2020 === true;
     x.sourceTexelWidth = srcW > 0 ? 1 / srcW : 0;
     x.sourceTexelHeight = srcH > 0 ? 1 / srcH : 0;
+    // ★ 阶段 4：帧混合位置（0=原帧, 0.5=中间帧）
+    x.frameIndex = this.settings?.frameInterpolation > 0 ? 0.5 : 0.0;
     // 指纹不变时 update 是空操作；上传失败时置 useLUT=0，跳过色调映射避免黑屏
     x.lutReady = this.shared?.toneLut
       ? this.shared.toneLut.update(this.settings.bt2446a) : false;
@@ -943,6 +1021,21 @@ class VideoRenderer {
     const texelW = 1.0 / this.canvas.width;
     const texelH = 1.0 / this.canvas.height;
     const data = this.lastUniformDataArray;
+    // ★ 2.2.0：RIFE mid 的 UV 修正在这里每帧应用（不在布局函数 —— tier 升降
+    //   不触发布局重算，UV 会停在旧档系数：升回 720p 后仍按 480p 的 kx 采样，
+    //   画面横向压缩 + 偏移。内容区拷贝（853×480）+ 双轴修正保证严格源比例。
+    let uv = this._uvParams || null;
+    if (uv && this.settings?.frameInterpolation >= 2 && !this._rifeDegraded
+        && this._rifeMidTex && this._rifeTexW && this._rifeContentW) {
+      const kx = this._rifeContentW / this._rifeTexW;
+      const ky = (this._rifeContentH || this.video.videoHeight) / this._rifeTexH;
+      if (kx !== 1 || ky !== 1) {
+        uv = {
+          scaleX: uv.scaleX * kx, scaleY: uv.scaleY * ky,
+          offsetX: uv.offsetX * kx, offsetY: uv.offsetY * ky,
+        };
+      }
+    }
     computeUniformData(
       this.settings,
       this.canvas.width,
@@ -950,7 +1043,7 @@ class VideoRenderer {
       texelW,
       texelH,
       this._frameSeed,
-      this._uvParams || null,
+      uv,
       data,
       this._uniformExtra()
     );
@@ -1074,6 +1167,7 @@ class VideoRenderer {
             { binding: 2, resource: { buffer: this._probeUniform } },
             { binding: 3, resource: shared.toneLut.view },
             { binding: 4, resource: shared.toneLut.sampler },
+            { binding: 5, resource: this._prevFrameView() || shared.toneLut.view },
           ],
         });
       } else {
@@ -1086,6 +1180,7 @@ class VideoRenderer {
             { binding: 2, resource: { buffer: this._probeUniform } },
             { binding: 3, resource: shared.toneLut.view },
             { binding: 4, resource: shared.toneLut.sampler },
+            { binding: 5, resource: this._prevFrameView() || shared.toneLut.view },
           ],
         });
       }
@@ -1354,6 +1449,426 @@ class VideoRenderer {
     this._videoTextureFormat = format;
   }
 
+  // ★ 阶段 4：上一帧纹理（帧混合 / RIFE 的 prev 输入）
+  _ensurePrevFrameTexture(w, h) {
+    if (this._prevFrameTexture && this._prevFrameW === w && this._prevFrameH === h) return;
+    if (this._prevFrameTexture) {
+      try { this._prevFrameTexture.destroy(); } catch {}
+      this._prevFrameTexture = null;
+    }
+    this._prevFrameTexture = this.device.createTexture({
+      size: [w, h, 1],
+      format: 'rgba16float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    this._prevFrameW = w;
+    this._prevFrameH = h;
+  }
+
+  _prevFrameView() {
+    if (!this._prevFrameTexture) return null;
+    return this._prevFrameTexture.createView();
+  }
+
+  // ★ 阶段 4：把当前视频帧拷进 prevFrameTexture（帧混合用）
+  _copyCurrentToPrevFrame() {
+    if (!this._prevFrameTexture || !this.video || !this.video.videoWidth) return;
+    const w = this.video.videoWidth;
+    const h = this.video.videoHeight;
+    this._ensurePrevFrameTexture(w, h);
+    try {
+      this.device.queue.copyExternalImageToTexture(
+        { source: this.video, flipY: false, premultipliedAlpha: false },
+        { texture: this._prevFrameTexture, premultipliedAlpha: false },
+        [w, h]
+      );
+    } catch (e) { /* 跨域等失败时静默降级 */ }
+  }
+
+  // ★ P1-6：RIFE 输入的 prev/curr 双纹理（乒乓），与取帧路径解耦。
+  //   external 路径没有 videoTexture，这里统一从 <video> 直接拷当前帧。
+  //   尺寸补齐到 16 的倍数（1080 → 1088）：RIFE 的 1/8 网络网格要求宽高
+  //   都能被 16 整除，1080 % 16 = 8 —— 不补齐的话 1080p 视频永远静默不生成。
+  _ensureRifeTextures(w, h) {
+    // ★ 2.1：rifeDownscale 开启且长边 > 720 时把 RIFE 输入降到真 720p
+    //   （1280×720，按短边算系数：16:9 源两轴同乘 2/3，其他比例 fit 进
+    //   720p 框）。算力随像素数近似线性：1080p 实测均值 28ms（> 8ms 降级
+    //   阈值），720p 像素数约为其 (720/1080)² ≈ 44%；GPU 耗时随像素超线性，
+    //   实际耗时以真机降级链实测为准。主管线不受影响 —— mid 纹理上采样到
+    //   画布时由主管线 shader 的 UV 完成（见 _uvParams 修正）。
+    // ★ Phase 2（P2-4）：源长边 > 1440（2K/4K）一律降到 720p 输入 —— 4K 关闭
+    //   降采样时每帧 33MB 外部拷贝（≈2GB/s 带宽）必然击穿预算并连锁降级。
+    //   开关只影响 1080p 档（≤1440）：1080p 拷贝 8.3MB/帧尚可，开关交给用户。
+    // ★ 2.2.0：慢 GPU 自适应阶梯 —— 实测生成耗时超帧预算时逐级降输入分辨率
+    //   （720p → 480p → 360p，像素数 44% / 20%），最后一级仍装不进才降级到
+    //   帧混合。真机 30fps 源 720p 生成 53.8ms（>33.3ms 帧间隔）的场景由此
+    //   得到可用的 480p 插帧，而不是整段放弃。
+    const TIER_MULT = [1, 2 / 3, 1 / 2];
+    const longEdge = Math.max(w, h);
+    let factor = 1;
+    if (longEdge > 1440) {
+      factor = Math.min(1280 / w, 720 / h);
+    } else if (this.settings?.rifeDownscale === true && longEdge > 720) {
+      factor = Math.min(1280 / w, 720 / h);
+    }
+    factor *= TIER_MULT[this._rifeTierIdx || 0];
+    this._rifeDownscaleFactor = factor;
+    const texW = Math.ceil(w * factor / 16) * 16;
+    const texH = Math.ceil(h * factor / 16) * 16;
+    // ★ 2.2.0：内容实际尺寸（拷贝落点 + UV 修正用）。降采样时 external 拷贝
+    //   写 [contentW, contentH] 内容区而不是整幅纹理 —— 16 对齐留出的边距
+    //   不进画面；非降采样时内容 = 源尺寸（高补齐行由两段式拷贝填充）。
+    this._rifeContentW = factor < 1 ? Math.floor(w * factor) : w;
+    this._rifeContentH = factor < 1 ? Math.floor(h * factor) : h;
+    if (this._rifePrevTex && this._rifeCurrTex && this._rifeTexW === texW && this._rifeTexH === texH) return;
+    for (const key of ['_rifePrevTex', '_rifeCurrTex']) {
+      if (this[key]) { try { this[key].destroy(); } catch {} }
+      this[key] = this.device.createTexture({
+        size: [texW, texH, 1],
+        format: 'rgba8unorm',
+        // ★ 2.1 修复：同 mid 纹理 —— 补 RENDER_ATTACHMENT，兼容把 copy 目标
+        //   与 attachment 引用合并校验的 Chrome/Dawn 版本
+        // ★ 2.2.0：补 COPY_SRC —— 诊断转储（_dumpTex）要从输入纹理读回，
+        //   缺它 copyTextureToBuffer 直接报 uncaptured error（蓝框转储静默失败）
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
+          GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      });
+    }
+    this._rifeTexW = texW;
+    this._rifeTexH = texH;
+    this._rifeHasPrev = false;   // 尺寸变化后上一帧失效
+  }
+
+  // 把 <video> 当前帧拷进 RIFE 输入纹理。跨域等失败返回 false（本帧不生成）。
+  //   源高不是 16 倍数时（1080 → 1088）：external copy 只写可见行，底部
+  //   padH 行用「最后一行拉伸」补齐 —— 直接用 external copy 的 sourceRect，
+  //   不用 copyTextureToTexture（自拷贝/纹理 copy 在不同 Chrome/Dawn 版本
+  //   上校验不一致，曾报 uncaptured error）。
+  _copyVideoToRifeTex(tex, w, h) {
+    try {
+      const texH = this._rifeTexH || h;
+      // ★ 2.2.0（真机取证结论）：绿框（2D drawImage）完整、蓝框（WebGPU
+      //   video 直拷）裁剪 —— WebGPU 的 video→texture 拷贝会应用视频的
+      //   裁剪元数据（cleanAperture/cropRect），2D drawImage 不应用。
+      //   改走 canvas 中转（video → 2D canvas → texture），与用户所见一致。
+      const down = this._rifeDownscaleFactor < 1;
+      const cw = down ? (this._rifeContentW || w) : w;
+      const ch = down ? (this._rifeContentH || h) : h;
+      if (this._rifeInputCanvasFor(cw, ch)) {
+        this._rifeInputCanvas.getContext('2d').drawImage(this.video, 0, 0, cw, ch);
+        this.device.queue.copyExternalImageToTexture(
+          { source: this._rifeInputCanvas, flipY: false, premultipliedAlpha: false },
+          { texture: tex, premultipliedAlpha: false },
+          [cw, ch]
+        );
+        if (!down && texH > h) {
+          const padH = texH - h;
+          this.device.queue.copyExternalImageToTexture(
+            {
+              source: this._rifeInputCanvas,
+              sourceOriginX: 0, sourceOriginY: h - 1, sourceWidth: w, sourceHeight: 1,
+              flipY: false, premultipliedAlpha: false,
+            },
+            { texture: tex, origin: [0, h, 0], premultipliedAlpha: false },
+            [w, padH]
+          );
+        }
+        return true;
+      }
+      // ★ 2.1：降采样路径 —— external copy 按目标尺寸整体缩放（WebGPU 规范
+      //   允许 external 拷贝缩放），16 补齐行随之缩放填充，不再需要单独
+      //   拉伸最后一行；非降采样路径保持原两段式（可见行 + 底行拉伸）。
+      if (down) {
+        this.device.queue.copyExternalImageToTexture(
+          { source: this.video, flipY: false, premultipliedAlpha: false },
+          { texture: tex, premultipliedAlpha: false },
+          [cw, ch]
+        );
+        return true;
+      }
+      const padH = texH - h;
+      this.device.queue.copyExternalImageToTexture(
+        { source: this.video, flipY: false, premultipliedAlpha: false },
+        { texture: tex, premultipliedAlpha: false },
+        [w, h]
+      );
+      if (padH > 0) {
+        this.device.queue.copyExternalImageToTexture(
+          {
+            source: this.video,
+            sourceOriginX: 0, sourceOriginY: h - 1, sourceWidth: w, sourceHeight: 1,
+            flipY: false, premultipliedAlpha: false,
+          },
+          { texture: tex, origin: [0, h, 0], premultipliedAlpha: false },
+          [w, padH]
+        );
+      }
+      return true;
+    } catch (e) {
+      // ★ 跨域污染（SecurityError）：准入阶段已被 managers 拦下，这里只在
+      //   「准入后污染」的罕见路径触发 —— 标记永久跳过，不再逐帧静默尝试。
+      if (e && (e.name === 'SecurityError' || /tainted|cross-origin|Security/i.test(String(e.message || e)))) {
+        if (!this._rifeCorsLogged) {
+          this._rifeCorsLogged = true;
+          console.info('[HDR Vision] RIFE 输入拷贝被跨域限制，该视频无法插帧');
+        }
+        this._rifeCorsBlocked = true;
+      }
+      return false;
+    }
+  }
+
+  // RIFE 输入中转 canvas（按内容尺寸复用；尺寸变化重建）。
+  _rifeInputCanvasFor(w, h) {
+    if (this._rifeInputCanvas && this._rifeInputCanvasW === w && this._rifeInputCanvasH === h) return true;
+    try {
+      const cvs = document.createElement('canvas');
+      cvs.width = w; cvs.height = h;
+      this._rifeInputCanvas = cvs;
+      this._rifeInputCanvasW = w;
+      this._rifeInputCanvasH = h;
+      return true;
+    } catch { return false; }
+  }
+
+  _swapRifeTextures() {
+    const t = this._rifePrevTex;
+    this._rifePrevTex = this._rifeCurrTex;
+    this._rifeCurrTex = t;
+    this._rifeHasPrev = true;
+  }
+
+  // ★ P1-6：与取帧方式无关的中间帧生成。
+  //   每轮：<video> → curr，与上一帧 prev 生成 mid；成功后 prev↔curr 乒乓。
+  //   首帧只建立 prev（否则 prev 与 curr 是同一帧，插值等于不动）。
+  _maybeGenerateRifeMid() {
+    // 一次性探测日志：真机/验收无从确认 RIFE 链路是否被触达（静默 return 多）
+    if (!this._rifeProbeLogged) {
+      this._rifeProbeLogged = true;
+      console.info('[HDR Vision] RIFE 探测: frameInterpolation=' + this.settings?.frameInterpolation
+        + ' hasRife=' + !!globalThis.HdrRife
+        + ' busy=' + this._rifeBusy
+        + ' size=' + this.video.videoWidth + 'x' + this.video.videoHeight
+        + ' srcFps=' + this._srcFps);
+    }
+    // 上一轮的 GPU 生成未完成时跳过本轮，避免覆盖它正在读的 curr
+    if (this._rifeBusy) return;
+    // ★ 降级恢复探测：降级后不再永久放弃 —— 冷却 5s 后清标志试一轮，
+    //   GPU 回到阈值内即恢复（散热/负载波动导致的假降级可自愈）。
+    if (this._rifeDegraded) {
+      if (performance.now() - this._rifeDegradeAt < 5000) return;
+      this._rifeDegraded = false;
+      this._rifeDegradeReason = '';
+      this._rifeGpuTimes = [];
+      this._rifeActiveLogged = false;
+    }
+    if (this._rifeCorsBlocked) return; // 跨域污染：准入后污染的罕见路径，永久跳过
+    if (!globalThis.HdrRife) return;   // 脚本未就绪（理论上 manifest 顺序已保证）
+    // ★ P0：HDR 源（PQ/HLG）不做 RIFE。mid 是 8bit rgba8unorm（浏览器已色调映射的
+    //   SDR 内容），而拷贝管线按 uniforms.hdrSourceMode 把它当 PQ/HLG 解码 ——
+    //   插值帧亮度/饱和度错乱，且与原生帧交替出现造成闪烁。blend 在主管线内
+    //   直接混合 prevFrameView，不经过 mid 纹理，没有传输函数问题。
+    if (this.hdrMode > 0) {
+      this._rifeMidTex = null;   // 防止残留 mid 被当 HDR 采样
+      if (!this._rifeHdrLogged) {
+        this._rifeHdrLogged = true;
+        console.info('[HDR Vision] HDR 源不支持 RIFE 帧插值（mid 为 8bit SDR 域），已用帧混合');
+      }
+      return;
+    }
+    // ★ P1-2：GPU 错误风暴（10s >8 次未捕获错误）→ 暂停 RIFE，回退帧混合
+    if (_gpuErrorStorm(this.device)) {
+      this._rifeMidTex = null;
+      return;
+    }
+    // ★ Phase 2 可选：静态全图挂起（dataset.rifeStaticSkip='full'，默认关）。
+    //   静止内容整链跳过生成、沿用上一 mid；每 6 帧仍生成一次刷新运动统计 ——
+    //   探针只随生成跑，完全挂起会让运动检测永久失明（内容动起来卡在旧 mid）。
+    //   进入判据（连续 10 次静态判定）在 rife.js 侧维护，退出立即。
+    if (globalThis.HdrRife.isFullStatic && globalThis.HdrRife.isFullStatic()) {
+      this._rifeFullStaticTick = (this._rifeFullStaticTick || 0) + 1;
+      if (this._rifeFullStaticTick % 6 !== 0) return;
+    }
+    // ★ 2.1：源帧率达到 rifeMaxFps 后不再插帧 —— 60fps 源插成 120fps 无
+    //   意义还白烧算力（插值只在低于上限时有收益）。_srcFps 按 1s 窗口实测，
+    //   起播第一秒为 0，此时不判（避免误杀刚起步的低帧率片头）。
+    const maxFps = this.settings?.rifeMaxFps;
+    if (maxFps && this._srcFps > 0 && this._srcFps >= maxFps) {
+      if (!this._rifeFpsCappedLogged) {
+        this._rifeFpsCappedLogged = true;
+        console.info('[HDR Vision] RIFE 跳过：源帧率 ' + this._srcFps
+          + 'fps ≥ 上限 ' + maxFps + 'fps（无需插帧）');
+      }
+      this._rifeFpsCapped = true;
+      return;
+    }
+    this._rifeFpsCapped = false;
+    this._rifeFpsCappedLogged = false;
+    // ★ 2.1 半速门控：奇数帧不生成新 mid（沿用上一偶数帧的 mid 显示），
+    //   RIFE dispatch 数量减半 —— AMD 驱动提交开销主导的场景（720x416 输入
+    //   仍 20ms+）由此回到预算内，而不是直接放弃插值。
+    this._rifeFrameIdx = (this._rifeFrameIdx + 1) & 0x7fff;
+    if (this._rifeHalfRate && (this._rifeFrameIdx & 1)) {
+      // 奇数帧不生成新 mid，也【不】清空 _rifeMidTex：渲染侧会沿用上一偶数帧
+      // 的 mid（内容每 2 帧推进一次 = 平滑的半速输出）。清空会让渲染回退到
+      // 外部原始帧 —— 插值帧与原始帧交替跳变，真机表现为画面闪耀。
+      return;
+    }
+    const w = this.video.videoWidth;
+    const h = this.video.videoHeight;
+    if (!w || !h) return;
+    // 16 对齐由 _ensureRifeTextures 补齐（1080 → 1088），不再因源高非
+    // 16 倍数而静默放弃 —— 1080p 是最常见的分辨率，不该被无声吞掉。
+    this._ensureRifeTextures(w, h);
+    if (!this._copyVideoToRifeTex(this._rifeCurrTex, w, h)) return;
+    if (!this._rifeHasPrev) {
+      this._swapRifeTextures();
+      return;
+    }
+    const prevTex = this._rifePrevTex;
+    const currTex = this._rifeCurrTex;
+    this._rifeBusy = true;
+    globalThis.HdrRife.generateMid(this.device, prevTex, currTex, this._rifeTexW, this._rifeTexH)
+      .then((result) => {
+        if (!result || !result.mid) return;
+        this._rifeMidTex = result.mid;
+        // ★ 2.1：mid 纹理是降采样后的尺寸（_rifeTexW/H），绑定组复用判据
+        //   必须按它比对，否则切换开关后复用旧绑定组会尺寸不匹配。
+        this._rifeMidW = this._rifeTexW;
+        this._rifeMidH = this._rifeTexH;
+        this._swapRifeTextures();   // 当前帧成为下一轮的 prev
+        // ★ 正向日志：RIFE 生效此前是静默的（只有降级才打 warn），真机无法确认
+        //   「到底跑没跑」。首次生效打一条 info，恢复后（降级→再生效）再打一次。
+        if (!this._rifeActiveLogged) {
+          this._rifeActiveLogged = true;
+          // ★ 真机诊断：RIFE 模式画面偏小/偏移时核对显示数学（画布/mid/UV）。
+          console.info('[HDR Vision] RIFE 几何诊断: 画布 ' + this.canvas.width + 'x' + this.canvas.height
+            + ' · 源 ' + this.video.videoWidth + 'x' + this.video.videoHeight
+            + ' · mid ' + this._rifeMidW + 'x' + this._rifeMidH
+            + ' · uv ' + JSON.stringify(this._uvParams || {})
+            + ' · 降采样系数 ' + this._rifeDownscaleFactor.toFixed(4)
+            + ' · tier ' + (this._rifeTierIdx || 0));
+          console.info('[HDR Vision] RIFE 帧插值已生效（输入 ' + this._rifeTexW + 'x' + this._rifeTexH
+            + (this._rifeDownscaleFactor < 1 ? ' · 720p 降采样' : ' · 原分辨率')
+            + (this._rifeHalfRate ? ' · 半速' : '')
+            + ' · srcFps ' + this._srcFps + '）');
+        }
+        // ★ P2-5：GPU 耗时探针挂在完成回调上（后台计时，不阻塞 busy 释放）；
+        //   旧字段 result.gpuMs 仅作无 done 时的兜底。
+        if (result.done) result.done.then((gpuMs) => this._noteRifeGpuMs(gpuMs)).catch(() => {});
+        else this._noteRifeGpuMs(result.gpuMs || 0);
+      })
+      .catch((e) => {
+        // 静默吞错会让真机无从排查（纹理创建失败 / shader 编译错等都走这里）
+        console.warn('[HDR Vision] RIFE 生成失败，降级到帧混合:',
+          e && e.message ? e.message : String(e));
+      })
+      .finally(() => { this._rifeBusy = false; });
+  }
+
+  // ★ P2-5：帧时探针窗口（由 generateMid 的完成回调喂入）。中位数抗毛刺 →
+  //   半速（仅高帧率源）→ 降级，带恢复探测。
+  _noteRifeGpuMs(gpuMs) {
+    if (!Number.isFinite(gpuMs) || gpuMs <= 0) return;   // 设备丢失等 → 丢弃本次读数
+    this._rifeGpuTimes.push(gpuMs);
+    if (this._rifeGpuTimes.length > 6) this._rifeGpuTimes.shift();
+    if (this._rifeGpuTimes.length >= 4) {
+      // ★ 中位数而非均值：AMD 驱动偶发单帧提交毛刺（13ms 里夹一帧 16ms）
+      //   会把均值推过线造成假降级；中位数对单点抖动免疫。
+      const sorted = [...this._rifeGpuTimes].sort((a, b) => a - b);
+      const mid = sorted.length % 2
+        ? sorted[(sorted.length - 1) >> 1]
+        : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2;
+      // ★ 2.2.0 修复（真机假降级）：_srcFps 每个 1s 窗口才刷新，RIFE 刚生效的
+      //   首个窗口内恒为 0 —— 旧代码把它当 1fps（预算 1000ms）且「0 < 45 不适用
+      //   半速」直接降级：21.1ms 的正常生成被误判（真机日志 srcFps 0 假降级）。
+      //   帧率先用实测 media 差值，未出时用回调率兜底；两者都还没有时不决策。
+      const fps = Math.max(1, this._srcFps || this._cbFps || 0);
+      if (fps > 0) {
+        const budget = 1000 / fps;      // 帧间隔（60fps ≈ 16.7ms）
+        const limit = Math.min(16, budget * 0.8);   // 留 20% 给主管线渲染
+        if (mid > limit) {
+          // ★ 半速档的预算是 2×limit：RIFE 仍每偶数帧生成一次（单次耗时不变，
+          //   甚至因与主管线交错略涨），但奇数帧近乎免费 —— 摊到每帧的预算
+          //   翻倍。全速超标的第一响应永远是「切半速」，只有连 2×limit 都超
+          //   （半速也摊不平）才真降级。
+          // ★ P1-1：半速只对高帧率源成立 —— 24/30fps 源隔帧生成会把有效更新率
+          //   降到 12/15fps（比 blend 的 24/30fps 更卡）。dataset.rifeHalfRate='0'
+          //   是运行时逃逸阀（对齐 data-rife-no-fuse）。
+          let halfOff = false;
+          try { halfOff = (document?.documentElement?.dataset?.rifeHalfRate || '') === '0'; } catch {}
+          const canHalfRate = fps >= 45 && !halfOff;
+          if (canHalfRate) {
+            if (mid > limit * 2) {
+              this._stepRifeTier(fps, budget, mid, '半速摊销 ' + (limit * 2).toFixed(1) + 'ms');
+              return;
+            }
+            if (!this._rifeHalfRate) { // 全速超标但在半速摊销预算内 → 切半速
+              this._rifeHalfRate = true;
+              this._rifeGpuTimes = [];
+              this._rifeActiveLogged = false;
+              console.info('[HDR Vision] RIFE 接近预算上限，切换半速（隔帧生成，奇数帧沿用上一 mid）');
+              return;
+            }
+          } else if (mid > budget) {
+            // 低帧率源没有半速档：只有生成真的装不进帧间隔才动作。
+            //   limit（16ms 上限的紧预算）是 60fps 口径，低帧率源按真实帧间隔判 ——
+            //   30fps 源 21ms 生成完全装得进 33ms 帧间隔，保持全速。
+            this._stepRifeTier(fps, budget, mid, '帧间隔 ' + budget.toFixed(1) + 'ms（源帧率 ' + fps + 'fps 不适用半速）');
+            return;
+          }
+          // 低帧率源 mid 在 limit 与 budget 之间：装得进帧间隔，保持全速
+        }
+        // 余量充足：半速回全速 + 输入阶梯逐级升回（共用同一阈值）
+        if (mid < limit * 0.5) {
+          if (this._rifeHalfRate) {
+            this._rifeHalfRate = false;
+            this._rifeActiveLogged = false;
+            console.info('[HDR Vision] RIFE 余量充足，恢复全速');
+          }
+          if ((this._rifeTierIdx || 0) > 0) {
+            this._rifeTierIdx--;
+            this._rifeGpuTimes = [];
+            this._rifeMidTex = null;
+            this._rifeActiveLogged = false;
+            console.info('[HDR Vision] RIFE 余量充足，输入升回 ' + ['720p', '480p', '360p'][this._rifeTierIdx]);
+          }
+        }
+      }
+      // fps===0：测量未就绪，攒着不决策（首个 1s 窗口后自动生效）
+    }
+  }
+
+  // ★ 2.2.0：慢 GPU 自适应输入阶梯。超预算时降一级（720p→480p→360p，
+  //   像素数 44%/20%），最后一级仍装不进才真降级到帧混合 —— 慢机器得到
+  //   可用插帧而不是整段放弃。
+  _stepRifeTier(fps, budget, mid, why) {
+    if ((this._rifeTierIdx || 0) >= 2) {
+      this._rifeDegrade(fps, budget, mid, why);
+      return;
+    }
+    this._rifeTierIdx = (this._rifeTierIdx || 0) + 1;
+    this._rifeGpuTimes = [];
+    this._rifeMidTex = null;      // 旧 mid 按旧尺寸采样，必须作废
+    this._rifeActiveLogged = false;
+    console.info('[HDR Vision] RIFE 生成超预算（中位 ' + mid.toFixed(1) + 'ms > ' + why
+      + '），输入降至 ' + ['720p', '480p', '360p'][this._rifeTierIdx]);
+  }
+
+  // 降级公共路径（reason 已含数值明细，只补输入/降采样/半速上下文）
+  _rifeDegrade(fps, budget, mid, reason) {
+    this._rifeDegraded = true;
+    this._rifeDegradeAt = performance.now();   // 恢复探测冷却基准
+    this._rifeDegradeReason = reason;          // 诊断面板展示
+    this._rifeMidTex = null;
+    this._rifeActiveLogged = false;   // 恢复后可再打一次正向日志
+    console.warn('[HDR Vision] RIFE GPU 耗时超标（中位 ' + mid.toFixed(1)
+      + 'ms · ' + reason + ' · 输入 ' + this._rifeTexW + 'x' + this._rifeTexH
+      + (this._rifeDownscaleFactor < 1 ? ' · 720p 降采样' : ' · 原分辨率')
+      + (this._rifeHalfRate ? ' · 半速' : '')
+      + ' · srcFps ' + fps + '），降级到帧混合');
+  }
+
   _createExternalBindGroup() {
     const externalTexture = this.device.importExternalTexture({
       source: this.video,
@@ -1366,6 +1881,7 @@ class VideoRenderer {
         { binding: 2, resource: { buffer: this.uniformBuffer } },
         { binding: 3, resource: this.shared.toneLut.view },
         { binding: 4, resource: this.shared.toneLut.sampler },
+        { binding: 5, resource: this._prevFrameView() || this.shared.toneLut.view },
       ],
     });
   }
@@ -1572,6 +2088,27 @@ class VideoRenderer {
       autoDegrade: this._autoDegradeLevel > 0
         ? { level: this._autoDegradeLevel, renderScale: this.settings?.renderScale, dualLayer: this.settings?.dualLayer?.enabled, deband: this.settings?.deband?.enabled, sharpen: this.settings?.sharpen?.enabled }
         : null,
+      // ★ 阶段 4：RIFE 帧插值生效状态（诊断面板直接看「生效/降级+原因/GPU耗时」）
+      rife: (() => {
+        const mode = Number(this.settings?.frameInterpolation) || 0;
+        if (mode === 0) return { mode: 'off' };
+        if (mode === 1) return { mode: 'blend' };
+        if (this._rifeDegraded) {
+          return { mode: 'rife', status: 'degraded', reason: this._rifeDegradeReason || '未知' };
+        }
+        const times = this._rifeGpuTimes || [];
+        return {
+          mode: 'rife',
+          status: times.length ? 'active' : 'warming',
+          // ★ 2.1：帧率上限生效时诊断面板显示实测源帧率，便于确认跳过原因
+          capped: this._rifeFpsCapped ? this._srcFps : null,
+          // ★ 2.1：降采样生效时诊断面板标注输入分辨率，便于确认开关真的作用了
+          downscale: this._rifeDownscaleFactor < 1 ? '720p' : null,
+          gpuMs: times.length ? Math.round((times.reduce((a, b) => a + b, 0) / times.length) * 10) / 10 : null,
+          gpuMsMax: times.length ? Math.round(Math.max(...times) * 10) / 10 : null,
+          samples: times.length,
+        };
+      })(),
     };
   }
 
@@ -1608,6 +2145,71 @@ class VideoRenderer {
     if (!(srcW > 0 && srcH > 0)) return 0;
     const bytesPerPixel = this.hdrMode > 0 ? 8 : 4;
     return Math.round((srcW * srcH * bytesPerPixel / 1048576) * 10) / 10;
+  }
+
+  // ★ 阶段 4：RIFE 中间帧绑定组（binding 0 = rifeMidTex）
+  _createRifeBindGroup() {
+    if (!this._rifeMidTex) return null;
+    const w = this._rifeMidW;
+    const h = this._rifeMidH;
+    if (!w || !h) return null;
+    // 复用绑定组：尺寸与**纹理身份**都必须一致 —— 设备重建/尺寸变化后
+    //   mid 是同尺寸的新纹理时，旧的 view 已悬垂（尺寸键单独判断不出来）。
+    if (!this._rifeBindGroup || this._rifeBindGroupTex !== this._rifeMidTex ||
+        this._rifeBindGroupTexW !== w || this._rifeBindGroupTexH !== h) {
+      this._rifeBindGroup = this.device.createBindGroup({
+        layout: this.shared.getCopyLayout(),
+        entries: [
+          { binding: 0, resource: this._rifeMidTex.createView() },
+          { binding: 1, resource: this.shared.sampler },
+          { binding: 2, resource: { buffer: this.uniformBuffer } },
+          { binding: 3, resource: this.shared.toneLut.view },
+          { binding: 4, resource: this.shared.toneLut.sampler },
+          { binding: 5, resource: this._prevFrameView() || this.shared.toneLut.view },
+        ],
+      });
+      this._rifeBindGroupTex = this._rifeMidTex;
+      this._rifeBindGroupTexW = w;
+      this._rifeBindGroupTexH = h;
+    }
+    return this._rifeBindGroup;
+  }
+
+  // ★ 真机诊断：把任意纹理读回并贴成页面右下角 img（bpr 按 256 对齐，
+  //   按行切片）。label 决定边框颜色：red = mid，blue = RIFE 输入。
+  _dumpTex(tex, w, h, border) {
+    if (!tex || !w || !h) return;
+    const dw = w, dh = h;
+    const bpr = Math.ceil(dw * 4 / 256) * 256;
+    const staging = this.device.createBuffer({
+      size: bpr * dh,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    const enc = this.device.createCommandEncoder();
+    enc.copyTextureToBuffer(
+      { texture: tex },
+      { buffer: staging, bytesPerRow: bpr },
+      [dw, dh]
+    );
+    this.device.queue.submit([enc.finish()]);
+    staging.mapAsync(GPUMapMode.READ).then(() => {
+      const src = new Uint8Array(staging.getMappedRange().slice(0));
+      staging.unmap(); staging.destroy();
+      const rgba = new Uint8ClampedArray(dw * dh * 4);
+      for (let y = 0; y < dh; y++) {
+        rgba.set(src.subarray(y * bpr, y * bpr + dw * 4), y * dw * 4);
+      }
+      const cv = document.createElement('canvas');
+      cv.width = dw; cv.height = dh;
+      cv.getContext('2d').putImageData(new ImageData(rgba, dw, dh), 0, 0);
+      const img = document.createElement('img');
+      img.src = cv.toDataURL('image/png');
+      // 红框（mid）靠右、蓝框（输入）在其左侧 —— 并排不重叠
+      const side = border === 'red' ? 0 : 340;
+      img.style.cssText = 'position:fixed;right:' + side + 'px;bottom:0;width:320px;border:2px solid ' + border + ';z-index:2147483647';
+      document.body.appendChild(img);
+      console.info('[HDR Vision] 纹理已转储（' + border + '框，尺寸 ' + dw + 'x' + dh + '）');
+    }).catch(() => { try { staging.destroy(); } catch {} });
   }
 
   _createCopyBindGroup(kind) {
@@ -1660,6 +2262,7 @@ class VideoRenderer {
               { binding: 2, resource: { buffer: this.uniformBuffer } },
               { binding: 3, resource: this.shared.toneLut.view },
               { binding: 4, resource: this.shared.toneLut.sampler },
+              { binding: 5, resource: this._prevFrameView() || this.shared.toneLut.view },
             ],
           });
           this._copyBindGroupTexture = this.videoTexture;
@@ -1959,6 +2562,33 @@ class VideoRenderer {
     this._updateUniformBuffer(true);
   }
 
+  // ★ 2.1：RIFE 状态作废（降采样开关切换时）。与 _resetAutoDegrade 同口径：
+  //   用户改设置 = 新的手动基线，降级结论不能跨设置沿用。
+  _resetRifeState() {
+    this._rifeDegraded = false;
+    this._rifeDegradeReason = '';
+    this._rifeGpuTimes = [];
+    this._rifeActiveLogged = false;
+    this._rifeFpsCapped = false;
+    this._rifeFpsCappedLogged = false;
+    this._rifeHalfRate = false;
+    this._rifeTierIdx = 0;   // 慢 GPU 自适应输入阶梯（720p/480p/360p）
+    this._rifeFrameIdx = 0;
+    this._rifeFullStaticTick = 0;
+    this._rifeMidTex = null;
+    // 绑定组引用的是 mid 的 view —— mid 作废时必须一起作废，否则悬垂
+    this._rifeBindGroup = null;
+    this._rifeBindGroupTex = null;
+    this._rifeBindGroupTexW = 0;
+    this._rifeBindGroupTexH = 0;
+    this._rifeHasPrev = false;
+    // 中转 canvas 按内容尺寸复用，尺寸变了必须重建（否则画布尺寸与
+    // 拷贝目标不匹配 —— drawImage 会静默缩放错内容）
+    this._rifeInputCanvas = null;
+    this._rifeInputCanvasW = 0;
+    this._rifeInputCanvasH = 0;
+  }
+
   // ★ 阶段 2：重置降档（换源 / 设置更新时调用）。恢复原值 + 清零计数。
   _resetAutoDegrade() {
     if (this._autoDegradeLevel > 0) {
@@ -2123,6 +2753,7 @@ class VideoRenderer {
             // 不是「缺省绑定可省略」。缺了这两项，探针从第一次起就永远不工作。
             { binding: 3, resource: shared.toneLut.view },
             { binding: 4, resource: shared.toneLut.sampler },
+            { binding: 5, resource: this._prevFrameView() || shared.toneLut.view },
           ],
         });
       } else {
@@ -2135,6 +2766,7 @@ class VideoRenderer {
             { binding: 2, resource: { buffer: this._noiseUniform } },
             { binding: 3, resource: shared.toneLut.view },
             { binding: 4, resource: shared.toneLut.sampler },
+            { binding: 5, resource: this._prevFrameView() || shared.toneLut.view },
           ],
         });
       }
@@ -2465,7 +3097,16 @@ class VideoRenderer {
       this._updateUniformBuffer();
 
       let bindGroup;
-      if (this.useExternalTexture) {
+      // ★ 阶段 4：RIFE 中间帧优先（frameInterpolation=2 且已生成）
+      if (this.settings?.frameInterpolation >= 2 && this._rifeMidTex) {
+        bindGroup = this._createRifeBindGroup();
+        if (bindGroup) {
+          // RIFE 路径成功，跳过外部纹理 / copy 路径
+        } else {
+          this._rifeMidTex = null; // 绑定失败，下次重试
+        }
+      }
+      if (!bindGroup && this.useExternalTexture) {
         // ★ 路径 1：importExternalTexture（零拷贝，AVC 基本都走这条）
         try {
           bindGroup = this._createExternalBindGroup();
@@ -2498,6 +3139,41 @@ class VideoRenderer {
 
       const commandEncoder = this.device.createCommandEncoder();
       const textureView = this.context.getCurrentTexture().createView();
+      // ★ 真机诊断：页面控制台设 document.documentElement.dataset.rifeDump='1'，
+      //   下一帧把 mid + RIFE 输入纹理各贴一张图（右下红框 = mid，蓝框 = 输入）。
+      //   输入完整 + mid 裁 → 模型/sparse 路径；输入也裁 → 拷贝源头。
+      if (this._rifeMidTex && document?.documentElement?.dataset?.rifeDump === '1') {
+        document.documentElement.dataset.rifeDump = '';
+        try {
+          this._dumpTex(this._rifeMidTex, this._rifeMidW, this._rifeMidH, 'red');
+          if (this._rifeCurrTex) {
+            this._dumpTex(this._rifeCurrTex, this._rifeTexW, this._rifeTexH, 'blue');
+          }
+          // ★ 绿框：2D canvas 直绘 video（绕开 WebGPU 拷贝路径）。
+          //   绿框完整 → GPU 拷贝路径在裁（查 copyExternalImageToTexture）；
+          //   绿框也裁 → video 帧源头就是裁的（编码器/站点层），与渲染代码无关。
+          const vw = this.video.videoWidth, vh = this.video.videoHeight;
+          if (vw && vh) {
+            const gcv = document.createElement('canvas');
+            gcv.width = vw; gcv.height = vh;
+            gcv.getContext('2d').drawImage(this.video, 0, 0, vw, vh);
+            const gim = document.createElement('img');
+            gim.src = gcv.toDataURL('image/png');
+            gim.style.cssText = 'position:fixed;right:680px;bottom:0;width:320px;border:2px solid green;z-index:2147483647';
+            document.body.appendChild(gim);
+            console.info('[HDR Vision] video 帧已转储（green框，原始 ' + vw + 'x' + vh + '）');
+          }
+        } catch (e) {
+          console.warn('[HDR Vision] 转储失败:', e && e.message);
+        }
+      }
+      // RIFE 生效时绑定组是 copy 布局（binding 0 = mid 纹理），管线必须同布局 ——
+      // external 布局管线的 binding 0 是 texture_external，绑 mid 视图会报
+      // 「Bind group layout does not match」并废掉整个 command buffer。
+      const rifeActive = this.settings?.frameInterpolation >= 2 && !!this._rifeMidTex && !this._rifeDegraded;
+      const pipeline = rifeActive
+        ? this.shared.getCopyPipeline(this.canvasFormat)
+        : this.pipeline;
       // 1.3.27：渲染描述符每帧复用，只换 view。beginRenderPass 读完立即取值，
       //   规范不保留引用（与 createBindGroup 同理），因此共享同一个对象是安全的。
       //   省掉每帧 3 个临时对象（colorAttachments 数组 + 附件 + clearValue）。
@@ -2514,11 +3190,29 @@ class VideoRenderer {
       }
       passDesc.colorAttachments[0].view = textureView;
       const renderPass = commandEncoder.beginRenderPass(passDesc);
-      renderPass.setPipeline(this.pipeline);
+      renderPass.setPipeline(pipeline);
       renderPass.setBindGroup(0, bindGroup);
       renderPass.draw(3);
       renderPass.end();
       this.device.queue.submit([commandEncoder.finish()]);
+
+      // ★ 阶段 4：帧混合 / RIFE —— 画完之后更新上一帧
+      if (this.settings?.frameInterpolation > 0) {
+        if (this.settings?.frameInterpolation >= 2) {
+          // ★ RIFE 模式：与取帧路径解耦，直接从 <video> 取 prev/curr（P1-6）
+          if (!this._rifeDegraded) {
+            // ★ 步骤 3e：不再用 deviceType 预判算力。
+            //   Windows D3D12 后端上 adapter.info.deviceType 不可靠（可能为空
+            //   被 || 'cpu' 兜底成 cpu，或误报 low-power），RX6800XT 等独显
+            //   会被误杀。真实算力交给下面的帧时探针（8ms 阈值）判定；
+            //   shader-f16 缺失时 createRT 会失败，由 .catch() 降级。
+            this._maybeGenerateRifeMid();
+          }
+        } else {
+          // 帧混合：prevFrameTexture 在「画完之后」更新为当前帧
+          this._copyCurrentToPrevFrame();
+        }
+      }
 
       if (!this._hasRenderedOnce) {
         // P2-12：只记录一次，且必须在我们第一次改写之前
@@ -2627,6 +3321,9 @@ class VideoRenderer {
       this.video.removeEventListener('resize', this._videoResizeHandler);
       this._videoResizeHandler = null;
     }
+    // ★ 2.1：移除我们写入的内联 aspect-ratio，页面回到原生排版行为
+    //   （只删自己写的，站点原有的内联比例不受影响）
+    releaseVideoAspect(this.video);
     // P1-5：迟到的 encrypted 事件不再回调（renderer 已销毁）
     if (this.video && this._onEncrypted) {
       try { this.video.removeEventListener('encrypted', this._onEncrypted); } catch {}
@@ -2635,6 +3332,18 @@ class VideoRenderer {
     if (this.videoTexture) {
       try { this.videoTexture.destroy(); } catch {}
       this.videoTexture = null;
+    }
+    if (this._prevFrameTexture) {
+      try { this._prevFrameTexture.destroy(); } catch {}
+      this._prevFrameTexture = null;
+    }
+    // ★ 阶段 4：RIFE 中间帧纹理清理
+    if (this._rifeMidTex) {
+      try { this._rifeMidTex.destroy(); } catch {}
+      this._rifeMidTex = null;
+    }
+    for (const key of ['_rifePrevTex', '_rifeCurrTex']) {
+      if (this[key]) { try { this[key].destroy(); } catch {} this[key] = null; }
     }
     if (this.canvas && this.canvas.parentElement) {
       this.canvas.parentElement.removeChild(this.canvas);
@@ -2677,584 +3386,3 @@ class VideoRenderer {
     }
   }
 }
-// ============ 视频管理器 ============
-
-class ImageRenderer {
-  constructor(shared, image, settings) {
-    this.shared = shared;
-    this.device = shared.device;
-    this.image = image;
-    this.settings = settings;
-    this.canvas = null;
-    this.context = null;
-    this.uniformBuffer = null;
-    this.texture = null;
-    this.canvasFormat = null;
-    this.pipeline = null;
-    this.container = null;
-    this.resizeObserver = null;
-    this.failed = false;
-    this.destroyed = false;
-    this.isFetching = false;
-    // M-图片竞态：isFetching 期间到来的渲染请求（换 src / resize）会被挡掉，
-    // 记一个待渲染标记，fetch 结束后补一次渲染，否则新图会一直停在隐藏态。
-    this._pendingRender = false;
-    this.tier = null;
-    this.lastRenderedSrc = null;
-    this._drawUniformData = null;
-    this._drawBindGroup = null;
-    this._drawBindGroupTexture = null;
-    // P1-7：画布被站点移除时恢复原图片
-    this._canvasWatchTimer = null;
-    this._canvasMissingCount = 0;
-    // P2-12：同视频端 —— 恢复时写回站点原本的 opacity，而不是硬编码 '1'
-    this._originalOpacity = null;
-    this._opacitySaved = false;
-    this._positionAcquired = false;
-
-    this._onImageLoad = () => {
-      if (this.destroyed || this.failed) return;
-      const newSrc = this.image.currentSrc || this.image.src;
-      if (newSrc === this.lastRenderedSrc) return;
-      this._updateCanvasSize();
-      this._render();
-    };
-
-    this._setup();
-  }
-
-  _setup() {
-    const image = this.image;
-    const container = image.parentElement || document.body;
-    this.container = container;
-
-    this.canvas = document.createElement('canvas');
-    this.canvas.className = '__extension_hdrimagecanvas';
-    Object.assign(this.canvas.style, {
-      position: 'absolute',
-      pointerEvents: 'none',
-      // ★ 必须与同级弹幕/字幕层处于同一层级（0），靠 DOM 顺序压在原视频之上；
-      //   若设成 1 会盖住播放器后插入的弹幕层（斗鱼/B站都会中招）
-      zIndex: '0',
-    });
-
-    this._positionAcquired = acquireRelativeContainer(container);
-
-    image.insertAdjacentElement('afterend', this.canvas);
-    this.context = this.canvas.getContext('webgpu');
-    if (!this.context) {
-      this.failed = true;
-      this._cleanupCanvas();
-      return;
-    }
-
-    this._configureCanvas();
-    if (!this.pipeline) {
-      this.failed = true;
-      this._cleanupCanvas();
-      return;
-    }
-
-    this._createUniformBuffer();
-    this._updateCanvasSize();
-
-    this.resizeObserver = new ResizeObserver(() => {
-      this._updateCanvasSize();
-      this._render();
-    });
-    this.resizeObserver.observe(image);
-
-    image.addEventListener('load', this._onImageLoad);
-    this._startCanvasWatch();
-  }
-
-  // ★ P1-7 + 1.2.26：与视频端同构。元素被站点替换时直接 _fail 让 manager 清理，
-  //   画布单独被删时先恢复原图可见，插回后再隐藏，避免中间的空窗黑图。
-  _startCanvasWatch() {
-    if (this._canvasWatchTimer) return;
-    this._canvasWatchTimer = setInterval(() => {
-      if (this.destroyed || this.failed || !this.canvas || !this.image) return;
-
-      if (!this.image.isConnected) {
-        console.info('[HDR Vision] 图片元素已被站点替换，等待重新扫描');
-        this._fail();
-        return;
-      }
-
-      if (this.canvas.isConnected) {
-        this._canvasMissingCount = 0;
-        if (this._canvasWasMissing && this._opacitySaved) this.image.style.opacity = '0';
-        this._canvasWasMissing = false;
-        return;
-      }
-
-      if (!this._canvasWasMissing && this._opacitySaved) {
-        this.image.style.opacity = this._originalOpacity;
-      }
-      this._canvasWasMissing = true;
-      this._canvasMissingCount++;
-      if (this._canvasMissingCount <= 2) {
-        this.image.insertAdjacentElement('afterend', this.canvas);
-        this._updateCanvasSize();
-        this._draw();
-        if (this.canvas.isConnected) {
-          this._canvasMissingCount = 0;
-          if (this._opacitySaved) this.image.style.opacity = '0';
-          this._canvasWasMissing = false;
-        }
-      } else {
-        console.warn('[HDR Vision] 图片增强画布被反复移除，恢复原图片');
-        this._fail();
-      }
-    }, 1000);
-  }
-
-  _stopCanvasWatch() {
-    if (this._canvasWatchTimer) {
-      clearInterval(this._canvasWatchTimer);
-      this._canvasWatchTimer = null;
-    }
-  }
-
-  _cleanupCanvas() {
-    if (this.canvas && this.canvas.parentElement) {
-      this.canvas.parentElement.removeChild(this.canvas);
-    }
-    this.canvas = null;
-    if (this._positionAcquired) {
-      releaseRelativeContainer(this.container);
-      this._positionAcquired = false;
-    }
-  }
-
-  _configureCanvas() {
-    // P1-1：与视频一致尊重「输出画布」设置，不能只看显示器能力
-    const wantHDR = HDR_DISPLAY_AVAILABLE && this.settings?.canvasMode !== 'sdr';
-    if (wantHDR) {
-      try {
-        this.context.configure({
-          device: this.device,
-          format: 'rgba16float',
-          toneMapping: { mode: 'extended' },
-          alphaMode: 'premultiplied',
-        });
-        this.canvasFormat = 'rgba16float';
-        this.pipeline = this.shared.getPipeline(this.canvasFormat);
-        if (this.pipeline) return;
-      } catch (e) {
-        console.warn('[HDR Vision] Image HDR configure failed:', e);
-      }
-    }
-
-    try {
-      const format = navigator.gpu.getPreferredCanvasFormat();
-      this.context.configure({
-        device: this.device,
-        format: format,
-        alphaMode: 'premultiplied',
-      });
-      this.canvasFormat = format;
-      this.pipeline = this.shared.getPipeline(this.canvasFormat);
-    } catch (e) {
-      console.error('[HDR Vision] Image canvas configure failed:', e);
-      this.canvasFormat = null;
-      this.pipeline = null;
-    }
-  }
-
-  _createUniformBuffer() {
-    this.uniformBuffer = this.device.createBuffer({
-      size: UNIFORM_BYTES,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-  }
-
-  _computeUV() {
-    const img = this.image;
-    const rect = img.getBoundingClientRect();
-    const lw = rect.width;
-    const lh = rect.height;
-    const nw = img.naturalWidth;
-    const nh = img.naturalHeight;
-    if (!lw || !lh || !nw || !nh) {
-      return { scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0 };
-    }
-    let objectFit = 'fill';
-    try {
-      objectFit = window.getComputedStyle(img).objectFit || 'fill';
-    } catch {}
-
-    if (objectFit === 'cover') {
-      const s = Math.max(lw / nw, lh / nh);
-      const scaledW = nw * s;
-      const scaledH = nh * s;
-      const offX = Math.max(0, (scaledW - lw) / 2);
-      const offY = Math.max(0, (scaledH - lh) / 2);
-      return {
-        scaleX: lw / scaledW,
-        scaleY: lh / scaledH,
-        offsetX: offX / scaledW,
-        offsetY: offY / scaledH,
-      };
-    }
-    if (objectFit === 'none') {
-      const offX = Math.max(0, (nw - lw) / 2);
-      const offY = Math.max(0, (nh - lh) / 2);
-      return {
-        scaleX: Math.min(nw, lw) / nw,
-        scaleY: Math.min(nh, lh) / nh,
-        offsetX: offX / nw,
-        offsetY: offY / nh,
-      };
-    }
-    if (objectFit === 'contain') {
-      // P2-4：contain 的留白区必须透明，UV 范围为负偏移 + 放大
-      const s = Math.min(lw / nw, lh / nh);
-      const scaledW = nw * s;
-      const scaledH = nh * s;
-      const offX = Math.max(0, (lw - scaledW) / 2);
-      const offY = Math.max(0, (lh - scaledH) / 2);
-      return {
-        scaleX: lw / scaledW,
-        scaleY: lh / scaledH,
-        offsetX: -offX / scaledW,
-        offsetY: -offY / scaledH,
-      };
-    }
-    return { scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0 };
-  }
-
-  _getTextureSize() {
-    const image = this.image;
-    const nw = image.naturalWidth;
-    const nh = image.naturalHeight;
-    if (!nw || !nh) return { width: 0, height: 0 };
-    const scale = scaleForSize(this.settings, nw, nh);
-
-    if (scale >= 1.0) return { width: nw, height: nh };
-    return {
-      width: Math.max(1, Math.round(nw * scale)),
-      height: Math.max(1, Math.round(nh * scale)),
-    };
-  }
-
-  _getCanvasBackingSize() {
-    const image = this.image;
-    const nw = image.naturalWidth;
-    const nh = image.naturalHeight;
-    if (!nw || !nh) return { width: 0, height: 0 };
-    // P2-4：canvas 覆盖的是元素盒，backing size 应按元素尺寸计算，
-    // 否则 contain 时会出现「用小纹理拉伸到元素盒」的模糊。
-    const rect = image.getBoundingClientRect();
-    const visW = rect.width || nw;
-    const visH = rect.height || nh;
-    const scale = scaleForSize(this.settings, visW, visH);
-
-    if (scale >= 1.0) {
-      return {
-        width: Math.max(1, Math.round(visW)),
-        height: Math.max(1, Math.round(visH)),
-      };
-    }
-    return {
-      width: Math.max(1, Math.round(visW * scale)),
-      height: Math.max(1, Math.round(visH * scale)),
-    };
-  }
-
-  _updateCanvasSize() {
-    const image = this.image;
-    if (!image.naturalWidth || !image.naturalHeight) return;
-    if (!this.canvas || !this.container) return;
-
-    const imgRect = image.getBoundingClientRect();
-    const containerRect = this.container.getBoundingClientRect();
-
-    const displayWidth = imgRect.width;
-    const displayHeight = imgRect.height;
-    const left = imgRect.left - containerRect.left;
-    const top = imgRect.top - containerRect.top;
-
-    this.canvas.style.left = `${Math.round(left)}px`;
-    this.canvas.style.top = `${Math.round(top)}px`;
-    this.canvas.style.width = `${Math.round(displayWidth)}px`;
-    this.canvas.style.height = `${Math.round(displayHeight)}px`;
-
-    const { width, height } = this._getCanvasBackingSize();
-    if (width > 0 && height > 0 &&
-        (this.canvas.width !== width || this.canvas.height !== height)) {
-      this.canvas.width = width;
-      this.canvas.height = height;
-      this._configureCanvas();
-    }
-  }
-
-  updateSettings(settings) {
-    // P0-3 / P1-1：canvasMode 变化必须重新 configure；renderScale 变化已在
-    // _updateCanvasSize() 中按新值重算画布尺寸。
-    const prevCanvasMode = this.settings?.canvasMode;
-    this.settings = settings;
-    if (prevCanvasMode !== settings.canvasMode) this._configureCanvas();
-    this._updateCanvasSize();
-    this._render();
-  }
-
-  _createTexture(width, height) {
-    if (this.texture && this.texture.width === width && this.texture.height === height) return;
-    if (this.texture) {
-      try { this.texture.destroy(); } catch {}
-    }
-    this.texture = this.device.createTexture({
-      size: [width, height, 1],
-      format: 'rgba8unorm',
-      usage:
-        GPUTextureUsage.TEXTURE_BINDING |
-        GPUTextureUsage.COPY_DST |
-        GPUTextureUsage.RENDER_ATTACHMENT,
-    });
-  }
-
-  async _render() {
-    if (this.failed || this.destroyed) return;
-    if (!this.device || !this.pipeline || !this.canvas || !this.context) return;
-    if (this.isFetching) {
-      this._pendingRender = true;
-      return;
-    }
-
-    const image = this.image;
-    if (!image.naturalWidth || !image.naturalHeight) return;
-
-    const src = image.currentSrc || image.src;
-    if (!src) return;
-
-    const naturalW = image.naturalWidth;
-    const naturalH = image.naturalHeight;
-    const { width, height } = this._getTextureSize();
-    if (!width || !height) return;
-    const needsResize = width !== naturalW || height !== naturalH;
-
-    const isSameOrigin = isSameOriginUrl(src);
-    const hasCrossOrigin =
-      image.crossOrigin === 'anonymous' || image.crossOrigin === 'use-credentials';
-    const canUploadDirectly = isSameOrigin || hasCrossOrigin;
-
-    if (canUploadDirectly && !needsResize) {
-      this._createTexture(width, height);
-      try {
-        this.device.queue.copyExternalImageToTexture(
-          { source: image, flipY: false, premultipliedAlpha: false },
-          { texture: this.texture, premultipliedAlpha: false },
-          [width, height]
-        );
-        this._draw();
-        this.lastRenderedSrc = src;
-        return;
-      } catch (e) { /* fallthrough */ }
-    }
-
-    this._renderViaBitmap(width, height, canUploadDirectly);
-  }
-
-  async _renderViaBitmap(targetW, targetH, canUploadDirectly) {
-    if (this.isFetching || this.failed || this.destroyed) return;
-    this.isFetching = true;
-
-    const image = this.image;
-    const src = image.currentSrc || image.src;
-    const naturalW = image.naturalWidth;
-    const naturalH = image.naturalHeight;
-    const needsResize = targetW !== naturalW || targetH !== naturalH;
-
-    try {
-      let bitmap = null;
-      if (canUploadDirectly) {
-        try {
-          const opts = { premultiplyAlpha: 'none', colorSpaceConversion: 'none' };
-          if (needsResize) {
-            opts.resizeWidth = targetW;
-            opts.resizeHeight = targetH;
-            opts.resizeQuality = 'high';
-          }
-          bitmap = await createImageBitmap(image, opts);
-        } catch { bitmap = null; }
-      }
-
-      if (!bitmap) {
-        const response = await fetch(src, { mode: 'cors', credentials: 'omit' });
-        if (!response.ok) throw new Error('fetch ' + response.status);
-        const blob = await response.blob();
-        const opts = { premultiplyAlpha: 'none', colorSpaceConversion: 'none' };
-        if (needsResize) {
-          opts.resizeWidth = targetW;
-          opts.resizeHeight = targetH;
-          opts.resizeQuality = 'high';
-        }
-        bitmap = await createImageBitmap(blob, opts);
-      }
-
-      if (this.failed || this.destroyed || this.image !== image) {
-        bitmap.close();
-        return;
-      }
-      const currentSrc = image.currentSrc || image.src;
-      if (currentSrc !== src) {
-        bitmap.close();
-        return;
-      }
-      // P1-4：await 期间窗口 resize 会改变目标尺寸，而新渲染被 isFetching 挡住，
-      // 旧任务醒来后若仍用旧尺寸写纹理会导致拉伸/错位。尺寸不一致则丢弃本次结果。
-      const nowSize = this._getTextureSize();
-      if (nowSize.width !== targetW || nowSize.height !== targetH) {
-        bitmap.close();
-        return;
-      }
-
-      this._createTexture(targetW, targetH);
-      this.device.queue.copyExternalImageToTexture(
-        { source: bitmap, flipY: false, premultipliedAlpha: false },
-        { texture: this.texture, premultipliedAlpha: false },
-        [targetW, targetH]
-      );
-      bitmap.close();
-      this._draw();
-      this.lastRenderedSrc = src;
-    } catch (e) {
-      this._fail();
-    } finally {
-      this.isFetching = false;
-      // M-图片竞态：fetch 期间到来的渲染请求（换图 / resize / 设置变更）刚才被
-      // isFetching 挡掉。三个丢弃分支（元素更换 / src 变化 / 目标尺寸变化）以及
-      // 请求被挡两种情况都统一在这里补渲染；补渲染自身是异步的，若期间又有新
-      // 请求会再次置位 _pendingRender，不会丢。
-      if (this._pendingRender) {
-        this._pendingRender = false;
-        if (!this.failed && !this.destroyed) {
-          Promise.resolve(this._render()).catch(() => {});
-        }
-      }
-    }
-  }
-
-  _draw() {
-    if (this.failed || this.destroyed) return;
-    try {
-      const { width: canvasW, height: canvasH } = this._getCanvasBackingSize();
-      if (!canvasW || !canvasH) return;
-      const uv = this._computeUV();
-      // 复用 uniform 数组与绑定组：图片静态渲染，纹理/uniform buffer 在生命周期内不变
-      if (!this._drawUniformData) this._drawUniformData = new Float32Array(UNIFORM_FLOATS);
-      const data = this._drawUniformData;
-      const texelW = 1.0 / canvasW;
-      const texelH = 1.0 / canvasH;
-      const lutReady = this.shared.toneLut.update(this.settings.bt2446a);
-      computeUniformData(
-        this.settings, canvasW, canvasH, texelW, texelH, 0, uv, data,
-        {
-          outputIsHDR: this.canvasFormat === 'rgba16float',
-          outputLinear: this.canvasFormat === 'rgba16float' &&
-            this.settings?.canvasEncoding === 'linear',
-          lutReady,
-        }
-      );
-      this.device.queue.writeBuffer(this.uniformBuffer, 0, data);
-
-      if (!this._drawBindGroup || this._drawBindGroupTexture !== this.texture) {
-        this._drawBindGroup = this.device.createBindGroup({
-          layout: this.shared.bindGroupLayout,
-          entries: [
-            { binding: 0, resource: this.texture.createView() },
-            { binding: 1, resource: this.shared.sampler },
-            { binding: 2, resource: { buffer: this.uniformBuffer } },
-            { binding: 3, resource: this.shared.toneLut.view },
-            { binding: 4, resource: this.shared.toneLut.sampler },
-          ],
-        });
-        this._drawBindGroupTexture = this.texture;
-      }
-      const bindGroup = this._drawBindGroup;
-
-      const commandEncoder = this.device.createCommandEncoder();
-      const textureView = this.context.getCurrentTexture().createView();
-      const renderPass = commandEncoder.beginRenderPass({
-        colorAttachments: [
-          {
-            view: textureView,
-            loadOp: 'clear',
-            storeOp: 'store',
-            clearValue: { r: 0, g: 0, b: 0, a: 0 },
-          },
-        ],
-      });
-      renderPass.setPipeline(this.pipeline);
-      renderPass.setBindGroup(0, bindGroup);
-      renderPass.draw(3);
-      renderPass.end();
-      this.device.queue.submit([commandEncoder.finish()]);
-
-      // P2-12：首次隐藏前记录站点原值（每帧都会走到这里，只记一次）
-      if (!this._opacitySaved) {
-        this._originalOpacity = this.image.style.opacity;
-        this._opacitySaved = true;
-      }
-      this.image.style.opacity = '0';
-    } catch (e) {
-      this._fail();
-    }
-  }
-
-  _fail() {
-    if (this.destroyed) return;
-    this.failed = true;
-    // P1-2：失败必须走完整销毁。只有 destroy() 会回调 onDestroyed，
-    //   而 manager 靠它归还 _textureBytes 与 tier 名额、并把条目移出 renderers。
-    //   旧实现只置 failed + 恢复 opacity，renderer 会永久占着预算 → 预算耗尽后整页不再增强。
-    this.destroy();
-  }
-
-  destroy() {
-    if (this.destroyed) return;
-    this.destroyed = true;
-    this._stopCanvasWatch();
-    if (this.resizeObserver) {
-      this.resizeObserver.disconnect();
-      this.resizeObserver = null;
-    }
-    if (this.image) {
-      this.image.removeEventListener('load', this._onImageLoad);
-      // P2-12：只还原我们改过的 opacity
-      if (this._opacitySaved) {
-        this.image.style.opacity = this._originalOpacity;
-        this._opacitySaved = false;
-        this._originalOpacity = null;
-      }
-    }
-    if (this.texture) {
-      try { this.texture.destroy(); } catch {}
-      this.texture = null;
-    }
-    this._drawBindGroup = null;
-    this._drawBindGroupTexture = null;
-    this._drawUniformData = null;
-    if (this.canvas && this.canvas.parentElement) {
-      this.canvas.parentElement.removeChild(this.canvas);
-    }
-    this.canvas = null;
-    this.context = null;
-    this.uniformBuffer = null;
-    if (this._positionAcquired) {
-      releaseRelativeContainer(this.container);
-      this._positionAcquired = false;
-    }
-    this.image = null;
-    this.container = null;
-    // P1-5：通知 manager 清条目（含 _fail() 之后的失效渲染器）
-    const cb = this.onDestroyed;
-    this.onDestroyed = null;
-    if (typeof cb === 'function') {
-      try { cb(this); } catch (e) { console.warn('[HDR Vision] image onDestroyed error:', e); }
-    }
-  }
-}
-
-// ============ 图片管理器 ============

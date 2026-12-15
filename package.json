@@ -1,6 +1,6 @@
 {
   "name": "hdr-vision",
-  "version": "1.6.0",
+  "version": "2.2.0",
   "private": true,
   "description": "HDR Vision Chrome extension - dev tooling only (node_modules is not part of the extension bundle)",
   "scripts": {
@@ -14,9 +14,12 @@
     "pack": "node tools/pack.js",
     "perf": "node tools/perf.js",
     "perf:samples": "node tools/perf.js --samples",
-    "check:node": "npm run lint && npm test && node tools/verify-baseline.js",
-    "check": "npm run check:node && node tools/check-wgsl.js && node tools/check-shader-parity.js && node tools/check-dual-output.js && node tools/probe-knobs.js && node tools/baseline.js --check",
-    "perf:frames": "node tools/perf-frames.js"
+    "check:node": "npm run lint && npm test && node tools/check-coverage.js && node tools/verify-baseline.js",
+    "check": "npm run check:node && node tools/check-wgsl.js && node tools/check-shader-parity.js && node tools/check-dual-output.js && node tools/probe-knobs.js && node tools/check-rife-contract.js && node tools/check-rife-parity.js && node tools/baseline.js --check",
+    "coverage": "node tools/check-coverage.js",
+    "rife:contract": "node tools/check-rife-contract.js",
+    "perf:frames": "node tools/perf-frames.js",
+    "test:acceptance": "node tools/acceptance.js"
   },
   "devDependencies": {
     "eslint": "^9.0.0",

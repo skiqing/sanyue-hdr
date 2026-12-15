@@ -267,6 +267,46 @@
       "description": "Quality (1.3.34) \u2014 grainScaleDesc",
       "message": "8–64（噪声纹素 : 输出像素）。越大颗粒越粗；推荐 **32**（约等于一个输出像素一粒）"
    },
+   "frameInterpolationLabel": {
+      "description": "Quality (2.1 Stage 4) \u2014 frameInterpolationLabel",
+      "message": "帧插值"
+   },
+   "frameInterpolationDesc": {
+      "description": "Quality (2.1 Stage 4) \u2014 frameInterpolationDesc",
+      "message": "默认关闭。**blend**：帧混合（免费，无真运动）；**rife**：RIFE 神经插帧（需 Chrome 121+，核显自动降级）"
+   },
+   "frameInterpOff": {
+      "description": "Quality (2.1 Stage 4) \u2014 frameInterpOff",
+      "message": "关闭（默认）"
+   },
+   "frameInterpBlend": {
+      "description": "Quality (2.1 Stage 4) \u2014 frameInterpBlend",
+      "message": "帧混合"
+   },
+   "frameInterpRife": {
+      "description": "Quality (2.1 Stage 4) \u2014 frameInterpRife",
+      "message": "RIFE 神经插帧"
+   },
+   "frameInterpStatus": {
+      "description": "Quality (2.1 Stage 4) \u2014 frameInterpStatus",
+      "message": "状态"
+   },
+   "rifeDownscaleLabel": {
+      "description": "Quality (2.1 Stage 4) \u2014 rifeDownscaleLabel",
+      "message": "RIFE 降至 720p（省算力）"
+   },
+   "rifeDownscaleDesc": {
+      "description": "Quality (2.1 Stage 4) \u2014 rifeDownscaleDesc",
+      "message": "仅 rife 模式生效：1080p 及以上源先降到 720p 再喂 RIFE（算力约省一半以上），主管线仍按原分辨率渲染，代价是细节略软；≤720p 源不降"
+   },
+   "rifeMaxFpsLabel": {
+      "description": "Quality (2.1 Stage 4) \u2014 rifeMaxFpsLabel",
+      "message": "RIFE 最高帧率"
+   },
+   "rifeMaxFpsDesc": {
+      "description": "Quality (2.1 Stage 4) \u2014 rifeMaxFpsDesc",
+      "message": "仅 rife 模式生效：源帧率达到该值后不再插帧（60fps 源插成 120fps 无意义还白烧算力）；低于该值才插值"
+   },
    "shaderInitFailed": {
       "description": "Localized UI text (Stage 4 / P3-5)",
       "message": "着色器/管线初始化失败（详见扩展控制台）"
@@ -443,6 +483,26 @@
       "description": "Recommendation input dialog (1.2.32)",
       "message": "确认并应用"
    },
+   "recommendedRife": {
+      "description": "Recommendation dialog: enable RIFE (2.1+)",
+      "message": "同时开启 RIFE 帧插值"
+   },
+   "recommendedRifeHint": {
+      "description": "Recommendation dialog: RIFE option hint (2.1+)",
+      "message": "应用推荐设置时直接把帧插值切到 RIFE 模式（关闭则保持当前帧插值设置不变）"
+   },
+   "recommendedRifeDownscale": {
+      "description": "Recommendation dialog: RIFE 720p downscale (2.1+)",
+      "message": "RIFE 降至 720p（省算力）"
+   },
+   "recommendedRifeDownscaleHint": {
+      "description": "Recommendation dialog: RIFE downscale hint (2.1+)",
+      "message": "RIFE 输入降到 720p 再补帧，1080p 源也能流畅（仅 RIFE 模式生效）"
+   },
+   "applyRecommendedRifeOn": {
+      "description": "Recommendation done: RIFE enabled (2.1+)",
+      "message": "已开启 RIFE 帧插值"
+   },
    "recommendedApplying": {
       "description": "Recommendation input dialog (1.2.32)",
       "message": "正在应用…"
@@ -558,6 +618,70 @@
    "diagAutoTuneUndo": {
       "description": "Diagnostics (1.3.34)",
       "message": "撤销"
+   },
+   "diagRife": {
+      "description": "Diagnostics (2.1)",
+      "message": "帧插值"
+   },
+   "diagRifeOff": {
+      "description": "Diagnostics (2.1)",
+      "message": "关闭"
+   },
+   "diagRifeBlend": {
+      "description": "Diagnostics (2.1)",
+      "message": "帧混合"
+   },
+   "diagRifeActive": {
+      "description": "Diagnostics (2.1)",
+      "message": "生效 · GPU {ms}ms（峰值 {max}ms）"
+   },
+   "diagRifeDegraded": {
+      "description": "Diagnostics (2.1)",
+      "message": "已降级：{reason}"
+   },
+   "diagRifeWarming": {
+      "description": "Diagnostics (2.1)",
+      "message": "启动中…"
+   },
+   "diagRifeCapped": {
+      "description": "Diagnostics (2.1)",
+      "message": "跳过：源 {fps}fps ≥ 上限"
+   },
+   "diagGpu": {
+      "description": "Diagnostics (2.1)",
+      "message": "GPU"
+   },
+   "diagGpuValue": {
+      "description": "Diagnostics (2.1)",
+      "message": "{adapter} · {state}"
+   },
+   "diagGpuUnknown": {
+      "description": "Diagnostics (2.1)",
+      "message": "未知 adapter"
+   },
+   "diagGpuReady": {
+      "description": "Diagnostics (2.1)",
+      "message": "已初始化"
+   },
+   "diagGpuNotReady": {
+      "description": "Diagnostics (2.1)",
+      "message": "未初始化"
+   },
+   "diagGpuPipelineErr": {
+      "description": "Diagnostics (2.1)",
+      "message": "管线错误"
+   },
+   "diagGpuIdle": {
+      "description": "Diagnostics (2.1)",
+      "message": "未申请（本页无媒体）"
+   },
+   "diagTab": {
+      "description": "Diagnostics (2.1)",
+      "message": "诊断页面"
+   },
+   "diagSourceNoVideoGpu": {
+      "description": "Diagnostics (2.1)",
+      "message": "脚本 {v} · 本页无有效视频（GPU 未就绪：{why}）"
    },
    "diagUnknown": {
       "description": "Diagnostics (1.2.38)",
@@ -1038,6 +1162,146 @@
    "sectionBasic": {
       "description": "Popup UI text (1.3.30 i18n)",
       "message": "基础参数"
+   },
+   "sectionPerception": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "观感增强"
+   },
+   "memoryBudget": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "显存预算"
+   },
+   "memoryBudgetDesc": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "8K 视频纹理总显存上限。默认 320MB；弱机或显存紧张时可降低，8K 大纹理场景可上浮到 512MB（需开启 8K 降档开关配合）"
+   },
+   "force8kDownscale": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "8K 降档"
+   },
+   "force8kDownscaleDesc": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "开启后 8K 源自动降到 4K 渲染（省显存，牺牲分辨率）；关闭则 8K 原生渲染（需足够显存）"
+   },
+   "fallback2d": {
+      "description": "Status text (2.0 i18n)",
+      "message": "SDR 模式（此浏览器不支持 WebGPU，已降级为 2D canvas）"
+   },
+   "exportSettings": {
+      "description": "Button label (2.0 i18n)",
+      "message": "导出设置"
+   },
+   "importSettings": {
+      "description": "Button label (2.0 i18n)",
+      "message": "导入设置"
+   },
+   "exportDone": {
+      "description": "Status text (2.0 i18n)",
+      "message": "已导出当前设置为 JSON 文件"
+   },
+   "exportFail": {
+      "description": "Status text (2.0 i18n)",
+      "message": "导出失败：{error}"
+   },
+   "importDone": {
+      "description": "Status text (2.0 i18n)",
+      "message": "导入成功，设置已生效"
+   },
+   "importFail": {
+      "description": "Status text (2.0 i18n)",
+      "message": "导入失败：{error}"
+   },
+   "sectionToneCurve": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "色调曲线"
+   },
+   "toneMappingCurveLabel": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "色调映射算法"
+   },
+   "toneMappingCurveDesc": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "推荐 **BT.2446a**（默认，与 mpv+libplacebo 一致）。BT.2394 高光更保守；ACES filmic 色彩更自然"
+   },
+   "toneCurveBt2446a": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "BT.2446a（默认 · 推荐）"
+   },
+   "toneCurveBt2394": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "BT.2394（高光保守）"
+   },
+   "toneCurveAces": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "ACES Filmic（色彩自然）"
+   },
+   "scaleAlgorithmLabel": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "缩放算法"
+   },
+   "scaleAlgorithmDesc": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "推荐 **box**（默认，零差异）。**lanczos** 高频细节保留更好（4K→1080p 显著提升）；**bicubic** 折中"
+   },
+   "scaleBox": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "Box（默认 · 推荐）"
+   },
+   "scaleLanczos": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "Lanczos（高清细节）"
+   },
+   "scaleBicubic": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "Bicubic（折中）"
+   },
+   "gamutMappingLabel": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "色域映射"
+   },
+   "gamutMappingDesc": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "默认关闭。**clip** 等比缩放保持色相；**compress** 软压缩边界导数连续，比 clip 更平滑"
+   },
+   "gamutOff": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "关闭（默认）"
+   },
+   "gamutClip": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "Clip（等比缩放）"
+   },
+   "gamutCompress": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "Compress（软压缩）"
+   },
+   "collapseSection": {
+      "description": "Popup UI text (2.1 i18n)",
+      "message": "点击折叠/展开"
+   },
+   "perceptionStrength": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "观感强度"
+   },
+   "perceptionStrengthDesc": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "SDR 片源的「会员级观感」重塑：暗部提亮、对比立体、色彩饱满、高光保留。0 = 默认档（关闭，逐位零变化）；预设「会员级观感」= 0.35"
+   },
+   "perceptionEnv": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "环境亮度"
+   },
+   "perceptionEnvDesc": {
+      "description": "Popup UI text (2.0 i18n)",
+      "message": "观看环境亮度（0 暗房 ~ 100 亮房）。暗房 ×1.0 全量增强；亮房 ×0.7 抑制增强并抬升纯黑锚；40~60 线性过渡。仅 BT.2446a 模式生效"
+   },
+   "presetMemberLook": {
+      "description": "Preset name (2.0 i18n)",
+      "message": "会员级观感"
+   },
+   "presetMemberLookDesc": {
+      "description": "Preset description (2.0 i18n)",
+      "message": "观感强度 0.35 + 暗房环境：暗部通透、对比立体、色彩饱满、高光保留 —— SDR 免费流的「会员级」观感"
    },
    "exposureDesc": {
       "description": "Popup UI text (1.3.30 i18n)",

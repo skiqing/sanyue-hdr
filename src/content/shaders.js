@@ -17,6 +17,12 @@ const UNIFORM_FIELDS = [
   //   字段 → 零初始化天然旁路（B1 是管线级改动，开启时基线必然红，红线 §5：
   //   不许动阈值迁就噪声）。
   'denoiseEnabled', 'denoiseStrength',
+  // ★ 阶段 1：缩放算法（0=box/bilinear, 1=lanczos-3, 2=bicubic）
+  'scaleAlgorithm',
+  // ★ 阶段 2：色域映射（0=off, 1=clip, 2=compress）
+  'gamutMapping',
+  // ★ 阶段 4：帧插值（0=off, 1=blend, 2=rife）+ 插值位置（0=原帧, 0.5=中间帧）
+  'frameInterpolation', 'frameIndex',
 ];
 const U = Object.fromEntries(UNIFORM_FIELDS.map((name, i) => [name, i]));
 
@@ -354,6 +360,23 @@ return vec3<f32>(
 );
 }
 
+// ★ 阶段 2：色域映射 —— BT.2020 linear → sRGB gamut clip
+//   在 OKLab 之后、srgbEncode 之前调用（线性空间）。
+//   off=旁路；clip=等比缩放到 gamut 内；compress=软压缩（边界处平滑收敛）
+fn gamutClipLinear(c: vec3<f32>) -> vec3<f32> {
+  if (uniforms.gamutMapping < 0.5) { return c; }
+  let mx = max(c.r, max(c.g, c.b));
+  if (mx <= 1.0) { return c; }
+  if (uniforms.gamutMapping < 1.5) {
+    // clip：等比缩放，保持色相
+    return c / mx;
+  }
+  // compress：软压缩 —— 超 1.0 的部分按比例收敛，边界处导数连续
+  let excess = mx - 1.0;
+  let softScale = 1.0 / (1.0 + excess * 0.5);
+  return c * softScale;
+}
+
 fn boostHighlights(color: vec3<f32>, threshold: f32, maxBoost: f32) -> vec3<f32> {
 let luma = luminance(color);
 let p = 2.0 / max(1.0 - threshold, 0.05);
@@ -426,6 +449,8 @@ if (uniforms.useBT2446a > 0.5) {
 if (uniforms.skipSaturation < 0.5) {
   c = processInOKLab(c, uniforms.saturation);
 }
+// ★ 阶段 2：色域映射（OKLab 之后、输出编码之前）
+c = gamutClipLinear(c);
 return c;
 }
 
@@ -582,6 +607,8 @@ if (uniforms.outputIsHDR > 0.5) {
 if (uniforms.skipSaturation < 0.5) {
   outc = processInOKLab(max(outc, vec3<f32>(0.0)), uniforms.saturation);
 }
+// ★ 阶段 2：色域映射（HDR 路径同样在 OKLab 之后、编码之前）
+outc = gamutClipLinear(outc);
 return outc;
 }
 `;
@@ -640,6 +667,22 @@ if (ratio < 2.5) {
 // 3×3：间距 1/3 画布像素，相邻 tap 的双线性足迹相接，不会留缝
 var ox = stepX * 0.3333333;
 var oy = stepY * 0.3333333;
+// ★ 阶段 1：scaleAlgorithm=1 (lanczos-3) 时用 Mitchell-Netravali 权重替代均匀 box
+//   1D 权重 (B=1/3, C=1/3)：M(0)=2/9, M(1)=1/18 → 归一化后 center=0.665, adjacent=0.168
+//   2D 外积：center=0.442, adjacent=0.112, diagonal=0.028
+//   相比 box(1/9≈0.111 均匀)：中心更重、边缘更轻，高频细节保留更好
+if (uniforms.scaleAlgorithm > 0.5) {
+  var c0 = textureSampleBaseClampToEdge(videoTexture, videoSampler, uv).rgb * 0.442;
+  c0 += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv + vec2<f32>(ox, 0.0)).rgb * 0.112;
+  c0 += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv - vec2<f32>(ox, 0.0)).rgb * 0.112;
+  c0 += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv + vec2<f32>(0.0, oy)).rgb * 0.112;
+  c0 += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv - vec2<f32>(0.0, oy)).rgb * 0.112;
+  c0 += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv + vec2<f32>(ox, oy)).rgb * 0.028;
+  c0 += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv + vec2<f32>(-ox, oy)).rgb * 0.028;
+  c0 += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv + vec2<f32>(ox, -oy)).rgb * 0.028;
+  c0 += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv - vec2<f32>(ox, oy)).rgb * 0.028;
+  return c0;
+}
 var c = textureSampleBaseClampToEdge(videoTexture, videoSampler, uv).rgb;
 c += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv + vec2<f32>(ox, 0.0)).rgb;
 c += textureSampleBaseClampToEdge(videoTexture, videoSampler, uv - vec2<f32>(ox, 0.0)).rgb;
@@ -1245,7 +1288,12 @@ let uv = vec2<f32>(
 // ★ 1.2.51：中心像素改走缩采样（画布小于源时按比例 2×2 / 3×3）
 // 1.3.27 / O5：倍率同时留给下面的 detail 探针复用中心像素用
 let sampleRatio = sampleScaleRatio();
-let rawColor = sampleVideoBase(uv, sampleRatio);
+var rawColor = sampleVideoBase(uv, sampleRatio);
+// ★ 阶段 4：帧混合（frameInterpolation=1 时，在处理前混合上一帧与当前帧）
+if (uniforms.frameInterpolation > 0.5 && uniforms.frameInterpolation < 1.5) {
+  let prevColor = textureSample(prevFrameTexture, videoSampler, uv).rgb;
+  rawColor = mix(prevColor, rawColor, uniforms.frameIndex);
+}
 var color = rawColor;
 // 1.3.25：3/4 层 detail 的源。取 deband 之后、CAS 之前的图像 ——
 // 沿用 rawColor 会让高频差分把 deband 压掉的噪声原样搬回来（见 detailSrc）。
@@ -1407,6 +1455,7 @@ ${uniformsDecl}
 @group(0) @binding(2) var<uniform> uniforms: Uniforms;
 @group(0) @binding(3) var toneLutTexture: texture_2d<f32>;
 @group(0) @binding(4) var toneLutSampler: sampler;
+@group(0) @binding(5) var prevFrameTexture: texture_2d<f32>;
 ${vertexShader}
 ${commonFunctions}
 
@@ -1423,6 +1472,7 @@ ${uniformsDecl}
 @group(0) @binding(2) var<uniform> uniforms: Uniforms;
 @group(0) @binding(3) var toneLutTexture: texture_2d<f32>;
 @group(0) @binding(4) var toneLutSampler: sampler;
+@group(0) @binding(5) var prevFrameTexture: texture_2d<f32>;
 ${vertexShader}
 ${commonFunctions}
 

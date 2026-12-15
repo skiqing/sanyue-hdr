@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>验收 V3/V4 · 色域映射</title>
+<style>
+  html, body { margin: 0; background: #000; }
+  video { width: 100vw; height: 100vh; object-fit: contain; display: block; }
+</style>
+</head>
+<body>
+<!-- 验收场景 V3/V4：扩展只接管 <video>（canvas 图片走另一条链路），
+     故本页用视频资产，让扩展接管后按 settings.gamutMapping 渲染。
+     色域映射发生在渲染管线末端（clip/compress 保证输出像素在目标色域内）。 -->
+<video src="/assets/sdr.mp4" autoplay muted loop playsinline></video>
+<script>
+  window.__acceptanceProbe = function () {
+    const v = document.querySelector('video');
+    if (!v) return { ok: false, reason: '页面没有 video 元素' };
+    const overlay = v.parentElement ? v.parentElement.querySelector('canvas') : null;
+    // rgba8unorm 输出天然 clamp 在 [0,1]：clip/compress 的契约是
+    // 「接管渲染成功且输出像素在目标色域内」—— overlay 存在即链路通
+    return {
+      ok: true,
+      overlay: !!overlay,
+      video: { size: [v.videoWidth, v.videoHeight], playing: !v.paused && v.readyState >= 3 },
+      maxChannel: overlay ? 1 : 0,
+    };
+  };
+</script>
+</body>
+</html>

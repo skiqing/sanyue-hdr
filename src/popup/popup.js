@@ -50,7 +50,9 @@
     diagHdr: document.getElementById('diag-hdr'),
     diagCurve: document.getElementById('diag-curve'),
     diagSource: document.getElementById('diag-source'),
+    diagGpu: document.getElementById('diag-gpu'),
     diagUiVersion: document.getElementById('diag-ui-version'),
+    diagTab: document.getElementById('diag-tab'),
     diagCounts: document.getElementById('diag-counts'),
     diagError: document.getElementById('diag-error'),
     diagErrorRow: document.getElementById('diag-error-row'),
@@ -59,6 +61,7 @@
     autoTuneToggle: document.getElementById('auto-tune-toggle'),
     diagAutoTune: document.getElementById('diag-auto-tune'),
     diagAutoTuneUndo: document.getElementById('diag-auto-tune-undo'),
+    diagRife: document.getElementById('diag-rife'),
     hdrToggle: document.getElementById('hdr-toggle'),
     modeCards: document.querySelectorAll('.mode-card'),
     presetList: document.getElementById('preset-list'),
@@ -82,6 +85,8 @@
     recommendedModal: document.getElementById('recommended-modal'),
     recommendedPeak: document.getElementById('recommended-peak'),
     recommendedSdr: document.getElementById('recommended-sdr'),
+    recommendedRife: document.getElementById('recommended-rife'),
+    recommendedRifeDownscale: document.getElementById('recommended-rife-downscale'),
     recommendedPeakField: document.getElementById('recommended-peak-field'),
     recommendedSdrField: document.getElementById('recommended-sdr-field'),
     recommendedPeakError: document.getElementById('recommended-peak-error'),
@@ -112,6 +117,13 @@
     targetMid: document.getElementById('target-mid'),
     targetMidValue: document.getElementById('target-mid-value'),
     toneTargetsActual: document.getElementById('tone-targets-actual'),
+
+    // 2.0 观感增强：观感强度 / 环境亮度（perception 组，BT.2446a 域内）
+    perceptionStrength: document.getElementById('perception-strength'),
+    perceptionStrengthValue: document.getElementById('perception-strength-value'),
+    perceptionEnv: document.getElementById('perception-env'),
+    perceptionEnvValue: document.getElementById('perception-env-value'),
+    perceptionSettings: document.getElementById('perception-settings'),
 
     brightnessThreshold: document.getElementById('brightness-threshold'),
     brightnessThresholdValue: document.getElementById('brightness-threshold-value'),
@@ -167,11 +179,26 @@
     grainScaleValue: document.getElementById('grain-scale-value'),
     grainScaleItem: document.getElementById('grain-scale-item'),
 
+    // ★ 阶段 4：帧插值
+    frameInterpolation: document.getElementById('frame-interpolation'),
+    frameInterpStatus: document.getElementById('frame-interp-status'),
+    rifeDownscale: document.getElementById('rife-downscale'),
+    rifeMaxFps: document.getElementById('rife-max-fps'),
+    rifeMaxFpsValue: document.getElementById('rife-max-fps-value'),
+
     renderScale: document.getElementById('render-scale'),
     renderScaleValue: document.getElementById('render-scale-value'),
+
+    // 阶段 3：显存预算 / 8K 降档
+    memoryBudget: document.getElementById('memory-budget'),
+    memoryBudgetValue: document.getElementById('memory-budget-value'),
+    force8kDownscale: document.getElementById('force-8k-downscale'),
     enhanceImages: document.getElementById('enhance-images'),
 
     hdrSourceMode: document.getElementById('hdr-source-mode'),
+    toneMappingCurve: document.getElementById('tone-mapping-curve'),
+    gamutMapping: document.getElementById('gamut-mapping'),
+    scaleAlgorithm: document.getElementById('scale-algorithm'),
     canvasMode: document.getElementById('canvas-mode'),
     canvasEncoding: document.getElementById('canvas-encoding'),
     highlightCeiling: document.getElementById('highlight-ceiling'),
@@ -182,6 +209,10 @@
     hdrPeak: document.getElementById('hdr-peak'),
     hdrPeakValue: document.getElementById('hdr-peak-value'),
     resetBtn: document.getElementById('reset-btn'),
+    exportBtn: document.getElementById('export-btn'),
+    importBtn: document.getElementById('import-btn'),
+    importFile: document.getElementById('import-file'),
+    importStatus: document.getElementById('import-status'),
     capturePathList: document.getElementById('capture-path-list'),
     captureStatus: document.getElementById('capture-status'),
     cropTopPx: document.getElementById('crop-top'),
@@ -191,6 +222,9 @@
   let advancedDirty = false;  // 高级设置是否有未保存改动
   // 1.2.38：诊断快照。lastDiag 来自内容脚本，lastSave 来自 popup 本地保存状态机。
   let lastDiag = null;
+  // 诊断对象标签页：popup 只诊断 currentWindow 的活动标签，视频在别的窗口/
+  // 别的标签时，「本页无视频」其实是「诊断错了页」。把 URL/标题摆出来自证。
+  let lastTabInfo = null;
   // 1.2.39：state = idle | ok | timeout | no_receiver | unsupported
   let lastConn = { state: 'idle', version: '' };
   let lastSave = { state: 'idle', text: '' };
@@ -249,6 +283,17 @@
 
   // Phase 0 / P0-2：normalize 与 service worker 共用同一份实现。
   const normalize = HDRSettings.normalizeSettings;
+
+  // ★ 2.1：枚举型 select 的「下标 ↔ 字符串」换算。
+  //   存储与渲染端统一用下标数字（0/1/2），select 只展示 option 字符串，
+  //   两端口径不一致会让用户的选择被 normalize 丢弃（P0-2）。
+  function enumValue(list, index) {
+    return list[index] || list[0];
+  }
+  function enumIndex(list, value) {
+    const i = list.indexOf(value);
+    return i < 0 ? 0 : i;
+  }
 
   function activeGroup() {
     return settings.mappingMode === 'bt2446a' ? settings.bt2446a : settings.powerCurve;
@@ -385,7 +430,7 @@
   // ★ 全局推荐设置：先让用户确认两个物理事实，再一键配置所有可调参数。
   //   hdrPeakNits / sdrSliderPercent 只有用户知道；它们与真实余量一起决定
   //   白点 / 高光上限 / 整体强度该收敛到多少。保存失败整体回退。
-  async function applyRecommended(peakNits, sdrPercent) {
+  async function applyRecommended(peakNits, sdrPercent, opts) {
     const result = HDRSettings.computeRecommended(settings, peakNits, sdrPercent);
     if (!result.ok) {
       if (el.recommendedError) {
@@ -397,6 +442,18 @@
 
     const snapshot = HDRSettings.deepClone(settings);
     settings = result.next;
+
+    // ★ 2.1+：推荐设置附加项 —— 是否直接开启 RIFE / 是否 720p 限制。
+    //   与推荐值正交（在 computeRecommended 结果之上叠加），未勾选则
+    //   保持用户当前帧插值设置不变（不误关用户已开的模式）。
+    const wantRife = !!(opts && opts.rife);
+    const wantDownscale = !!(opts && opts.rifeDownscale);
+    if (wantRife) {
+      const rifeIdx = HDRSettings.FRAME_INTERPOLATION_MODES.indexOf('rife');
+      if (rifeIdx >= 0) settings.frameInterpolation = rifeIdx;
+    }
+    if (wantDownscale) settings.rifeDownscale = true;
+
     render();
 
     const ok = await save();
@@ -433,6 +490,11 @@
       }
       if (result.next.capturePath === 'auto') {
         text += ' · ' + t('applyRecommendedGreenBandHint', '若出现逐帧闪烁或顶部绿边：取帧改 2D 快照');
+      }
+      // ★ 2.1+：RIFE 附加项生效提示
+      if (wantRife) {
+        text += ' · ' + t('applyRecommendedRifeOn', '已开启 RIFE 帧插值');
+        if (wantDownscale) text += '（720p）';
       }
       el.applyRecommendedStatus.textContent = text;
     }
@@ -613,6 +675,15 @@
     if (!el.recommendedModal) return;
     if (el.recommendedPeak) el.recommendedPeak.value = String(settings.hdrPeakNits ?? 1000);
     if (el.recommendedSdr) el.recommendedSdr.value = String(settings.sdrSliderPercent ?? 35);
+    // ★ 2.1+：RIFE 附加项初始态 = 「应用后会是什么」—— 当前已是 rife 则
+    //   勾上（幂等），720p 限制跟当前 rifeDownscale 走（默认开）。
+    if (el.recommendedRife) {
+      el.recommendedRife.checked = settings.frameInterpolation
+        === HDRSettings.FRAME_INTERPOLATION_MODES.indexOf('rife');
+    }
+    if (el.recommendedRifeDownscale) {
+      el.recommendedRifeDownscale.checked = settings.rifeDownscale !== false;
+    }
     clearRecommendedErrors();
     updateRecommendedPreview();
     if (el.recommendedCaptureNote) {
@@ -656,6 +727,9 @@
     for (const node of [el.recommendedPeak, el.recommendedSdr]) {
       if (node) node.disabled = busy;
     }
+    for (const node of [el.recommendedRife, el.recommendedRifeDownscale]) {
+      if (node) node.disabled = busy;
+    }
     if (el.recommendedConfirm) {
       el.recommendedConfirm.textContent = busy
         ? t('recommendedApplying', '正在应用…')
@@ -674,7 +748,10 @@
     setRecommendedBusy(true);
     let ok = false;
     try {
-      ok = await applyRecommended(parsed.peak, parsed.pct);
+      ok = await applyRecommended(parsed.peak, parsed.pct, {
+        rife: !!(el.recommendedRife && el.recommendedRife.checked),
+        rifeDownscale: !!(el.recommendedRifeDownscale && el.recommendedRifeDownscale.checked),
+      });
     } catch (e) {
       console.error('[HDR Vision] 应用推荐设置失败:', e);
       if (el.recommendedError) {
@@ -924,6 +1001,15 @@
       el.powerSettings.classList.add('active');
     }
 
+    // 2.0 观感增强：perception 组挂在 bt2446a 域内，幂函数模式下整组隐藏
+    el.perceptionSettings.classList.toggle('active', isBT);
+    const perception = (settings.bt2446a && settings.bt2446a.perception)
+      || { strength: 0, envBrightness: 50 };
+    el.perceptionStrength.value = perception.strength;
+    el.perceptionStrengthValue.textContent = perception.strength.toFixed(2);
+    el.perceptionEnv.value = perception.envBrightness;
+    el.perceptionEnvValue.textContent = String(Math.round(perception.envBrightness));
+
     // P0-1：只计算「显示用的有效值」，绝不写回 settings。
     // 渲染端 resolveTargets() 已按画布能力收敛白点；storage 保存的是用户意图。
     // 这样在 SDR 屏打开 popup、或把画布切成 8bit，都不会把 1.4 永久改成 1.25。
@@ -990,6 +1076,18 @@
     el.grainAmountItem.classList.toggle('hidden', !settings.grain.enabled);
     el.grainScaleItem.classList.toggle('hidden', !settings.grain.enabled);
 
+    // ★ 阶段 4：帧插值
+    el.frameInterpolation.value = enumValue(HDRSettings.FRAME_INTERPOLATION_MODES, settings.frameInterpolation);
+    el.frameInterpStatus.textContent = '';
+    el.frameInterpStatus.hidden = true;
+    // ★ 2.1：RIFE 降采样开关（仅 rife 模式有意义，blend/off 下置灰不隐藏）
+    el.rifeDownscale.checked = settings.rifeDownscale === true;
+    el.rifeDownscale.disabled = settings.frameInterpolation < 2;
+    // ★ 2.1：RIFE 最高帧率（rifeMaxFps）—— 同样仅 rife 模式有意义
+    el.rifeMaxFps.value = settings.rifeMaxFps;
+    el.rifeMaxFpsValue.textContent = settings.rifeMaxFps + ' fps';
+    el.rifeMaxFps.disabled = settings.frameInterpolation < 2;
+
     // 1.3.29：HDR 源路径的说明。1.3.28 及之前这两个开关在 HDR 源上完全不执行，
     // 界面也不说 —— 用户会以为「开了没用是 bug」。现在生效了，但作用在解码前的
     // 编码值上，与 SDR 路径的位置不同，需要写明。
@@ -1006,9 +1104,18 @@
 
     el.renderScale.value = settings.renderScale;
     el.renderScaleValue.textContent = Math.round(settings.renderScale * 100) + '%';
+
+    // 阶段 3：显存预算 + 8K 降档
+    const perf = settings.performance || {};
+    el.memoryBudget.value = perf.memoryBudgetMB ?? 320;
+    el.memoryBudgetValue.textContent = (perf.memoryBudgetMB ?? 320) + ' MB';
+    el.force8kDownscale.checked = perf.force8kDownscale === true;
     el.enhanceImages.checked = settings.enhanceImages;
 
     el.hdrSourceMode.value = settings.hdrSourceMode;
+    el.toneMappingCurve.value = settings.toneMappingCurve || 'bt2446a';
+    el.gamutMapping.value = enumValue(HDRSettings.GAMUT_MAPPINGS, settings.gamutMapping);
+    el.scaleAlgorithm.value = enumValue(HDRSettings.SCALE_ALGORITHMS, settings.scaleAlgorithm);
     el.hdrPeak.value = settings.hdrPeakNits;
     el.hdrPeakValue.textContent = String(settings.hdrPeakNits);
     updateSdrReadout();
@@ -1254,6 +1361,35 @@
       el.advancedToggle.classList.toggle('open');
     });
 
+    // ★ 子域折叠：点击标题切换内容显隐，状态持久化
+    el.advancedPanel.querySelectorAll('.ss-toggle').forEach(title => {
+      const ssKey = title.dataset.ss;
+      title.addEventListener('click', () => {
+        const isCollapsed = title.classList.toggle('collapsed');
+        if (isCollapsed) {
+          if (!Array.isArray(settings.collapsedSubsections)) {
+            settings.collapsedSubsections = [];
+          }
+          if (!settings.collapsedSubsections.includes(ssKey)) {
+            settings.collapsedSubsections.push(ssKey);
+          }
+        } else {
+          if (Array.isArray(settings.collapsedSubsections)) {
+            settings.collapsedSubsections = settings.collapsedSubsections.filter(k => k !== ssKey);
+          }
+        }
+        save();
+      });
+    });
+
+    // 恢复折叠状态
+    const collapsed = Array.isArray(settings.collapsedSubsections) ? settings.collapsedSubsections : [];
+    el.advancedPanel.querySelectorAll('.ss-toggle').forEach(title => {
+      if (collapsed.includes(title.dataset.ss)) {
+        title.classList.add('collapsed');
+      }
+    });
+
     // ★ SDR 滑块：拖动即时生效
     el.sdrSlider.addEventListener('input', () => {
       const v = parseInt(el.sdrSlider.value, 10);
@@ -1353,6 +1489,25 @@
       settings.powerCurve.peakBrightness = v;
       el.peakBrightnessValue.textContent = v.toFixed(2);
       updateActualWhitePoint();
+      markDirty();
+    });
+
+    // 2.0 观感增强：perception 组（normalize 保证组存在，这里仍做防御）
+    const perceptionGroup = () => {
+      if (!settings.bt2446a.perception) settings.bt2446a.perception = { strength: 0, envBrightness: 50 };
+      return settings.bt2446a.perception;
+    };
+    el.perceptionStrength.addEventListener('input', () => {
+      const v = parseFloat(el.perceptionStrength.value);
+      perceptionGroup().strength = v;
+      el.perceptionStrengthValue.textContent = v.toFixed(2);
+      markDirty();
+    });
+
+    el.perceptionEnv.addEventListener('input', () => {
+      const v = Math.round(parseFloat(el.perceptionEnv.value));
+      perceptionGroup().envBrightness = v;
+      el.perceptionEnvValue.textContent = String(v);
       markDirty();
     });
 
@@ -1495,6 +1650,27 @@
       markDirty();
     });
 
+    // ★ 阶段 4：帧插值
+    el.frameInterpolation.addEventListener('change', () => {
+      settings.frameInterpolation = enumIndex(HDRSettings.FRAME_INTERPOLATION_MODES, el.frameInterpolation.value);
+      el.rifeDownscale.disabled = settings.frameInterpolation < 2;
+      el.rifeMaxFps.disabled = settings.frameInterpolation < 2;
+      markDirty();
+    });
+
+    // ★ 2.1：RIFE 最高帧率（步长 5 由 RANGES 保证，storage 侧只夹范围）
+    el.rifeMaxFps.addEventListener('input', () => {
+      settings.rifeMaxFps = Math.round(parseFloat(el.rifeMaxFps.value));
+      el.rifeMaxFpsValue.textContent = settings.rifeMaxFps + ' fps';
+      markDirty();
+    });
+
+    // ★ 2.1：RIFE 降采样开关
+    el.rifeDownscale.addEventListener('change', () => {
+      settings.rifeDownscale = el.rifeDownscale.checked;
+      markDirty();
+    });
+
     el.sharpenStrength.addEventListener('input', () => {
       const v = parseFloat(el.sharpenStrength.value);
       settings.sharpen.strength = v;
@@ -1509,6 +1685,21 @@
       markDirty();
     });
 
+    // 阶段 3：显存预算 + 8K 降档
+    el.memoryBudget.addEventListener('input', () => {
+      const v = Math.round(parseFloat(el.memoryBudget.value));
+      if (!settings.performance) settings.performance = {};
+      settings.performance.memoryBudgetMB = v;
+      el.memoryBudgetValue.textContent = v + ' MB';
+      markDirty();
+    });
+
+    el.force8kDownscale.addEventListener('change', () => {
+      if (!settings.performance) settings.performance = {};
+      settings.performance.force8kDownscale = el.force8kDownscale.checked;
+      markDirty();
+    });
+
     el.enhanceImages.addEventListener('change', () => {
       settings.enhanceImages = el.enhanceImages.checked;
       markDirty();
@@ -1520,6 +1711,21 @@
       updateSdrReadout();
       // 显式模式改变后，分层控件的置灰状态要立刻跟着变；不能等下一次诊断或整页重绘。
       updateDualState();
+      save();
+    });
+
+    el.toneMappingCurve.addEventListener('change', () => {
+      settings.toneMappingCurve = el.toneMappingCurve.value;
+      save();
+    });
+
+    el.gamutMapping.addEventListener('change', () => {
+      settings.gamutMapping = enumIndex(HDRSettings.GAMUT_MAPPINGS, el.gamutMapping.value);
+      save();
+    });
+
+    el.scaleAlgorithm.addEventListener('change', () => {
+      settings.scaleAlgorithm = enumIndex(HDRSettings.SCALE_ALGORITHMS, el.scaleAlgorithm.value);
       save();
     });
 
@@ -1553,6 +1759,56 @@
       settings.sharpen = { enabled: false, strength: 0.5 };
       render();
       save();
+    });
+
+    // 阶段 4：导出设置 —— 下载当前配置为 JSON 文件
+    el.exportBtn.addEventListener('click', () => {
+      try {
+        const json = JSON.stringify(settings, null, 2);
+        const blob = new Blob([json], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'hdr-vision-settings.json';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        if (el.importStatus) {
+          el.importStatus.textContent = t('exportDone', '已导出当前设置为 JSON 文件');
+        }
+      } catch (e) {
+        if (el.importStatus) {
+          el.importStatus.textContent = t('exportFail', '导出失败：' + e.message);
+        }
+      }
+    });
+
+    // 阶段 4：导入设置 —— 读取 JSON 文件 → normalizeSettings → render + save
+    el.importBtn.addEventListener('click', () => {
+      el.importFile.click();
+    });
+
+    el.importFile.addEventListener('change', async () => {
+      const file = el.importFile.files[0];
+      el.importFile.value = ''; // 允许重复导入同一文件
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const raw = JSON.parse(text);
+        // normalizeSettings 保证脏值被夹紧 / 回退默认，与 storage 写入路径一致
+        const normalized = HDRSettings.normalizeSettings(raw);
+        settings = normalized;
+        render();
+        await save();
+        if (el.importStatus) {
+          el.importStatus.textContent = t('importDone', '导入成功，设置已生效');
+        }
+      } catch (e) {
+        if (el.importStatus) {
+          el.importStatus.textContent = t('importFail', '导入失败：' + e.message);
+        }
+      }
     });
 
     el.canvasEncoding.addEventListener('change', () => {
@@ -1805,8 +2061,19 @@
         source = diagFill(tr('diagSourceStale', '脚本 {v} · 扩展 {cur} · 请刷新页面'),
           { v: lastConn.version, cur: EXT_VERSION });
       } else if (!v) {
-        source = diagFill(tr('diagSourceNoVideo', '脚本 {v} · 本页无有效视频'),
-          { v: lastConn.version });
+        // ★ GPU 未就绪时点名真实原因：「本页无有效视频」与「GPU 初始化失败」
+        //   此前同形，用户只能盲猜。管线错误/设备丢失优先报，其余仍按无视频报。
+        const g = diag && diag.gpu;
+        // 有视频元素却 GPU 未就绪才是故障；本页没媒体时懒加载未申请 GPU 属正常，
+        // 不追加「GPU 未就绪」以免把正常状态误报成错误。
+        const gpuWhy = g && g.hasVideoElement
+          ? (g.pipelineError || (g.lost ? 'device lost' : !g.initialized ? '未初始化' : ''))
+          : '';
+        source = gpuWhy
+          ? diagFill(tr('diagSourceNoVideoGpu', '脚本 {v} · 本页无有效视频（GPU 未就绪：{why}）'),
+            { v: lastConn.version, why: gpuWhy })
+          : diagFill(tr('diagSourceNoVideo', '脚本 {v} · 本页无有效视频'),
+            { v: lastConn.version });
       } else {
         source = diagFill(tr('diagSourceOk', '脚本 {v}'), { v: lastConn.version });
       }
@@ -1815,12 +2082,31 @@
     }
     add('diagSource', tr('diagSource', '连接状态'), source);
 
+    // ①-a GPU 就绪明细：adapter 描述 + 初始化状态。「接管失败但诊断说没视频」
+    //   的问题靠这一行自证 —— adapter 为空说明 requestAdapter 就没拿到东西。
+    const g = diag && diag.gpu;
+    add('diagGpu', tr('diagGpu', 'GPU'),
+      g ? diagFill(tr('diagGpuValue', '{adapter} · {state}'), {
+        adapter: g.adapter || tr('diagGpuUnknown', '未知 adapter'),
+        state: g.pipelineError ? tr('diagGpuPipelineErr', '管线错误')
+          : g.initialized ? tr('diagGpuReady', '已初始化')
+          : (g.hasVideoElement ? tr('diagGpuNotReady', '未初始化') : tr('diagGpuIdle', '未申请（本页无媒体）')),
+      }) : '', { hideIfEmpty: false });
+
     // ①-b 界面版本（1.3.12）
     // 「连接状态」里的版本号来自内容脚本，只能证明页面里的脚本；用户重载扩展后
     // 如果 popup 仍是旧版，那一行会照旧显示旧号，看不出差别。这里直接把 popup
     // 自身的 manifest 版本摆出来：它和刚重载的版本不一致，就说明界面没换新。
     add('diagUiVersion', tr('diagUiVersion', '界面版本'),
       EXT_VERSION ? diagFill(tr('diagUiVersionValue', '{v}（popup 自身）'), { v: EXT_VERSION }) : '');
+
+    // ①-d 诊断对象：popup 只诊断活动标签，视频在别的标签/窗口时，
+    //   「本页无视频」其实是「诊断错了页」。标题 + URL 自证诊断的是哪一页。
+    //   typeof 守卫：诊断块被测试沙箱单独抽取执行时外层变量不存在。
+    const tab = (typeof lastTabInfo !== 'undefined' && lastTabInfo) || null;
+    add('diagTab', tr('diagTab', '诊断页面'),
+      tab ? (tab.title || '(untitled)') + (tab.url ? ' · ' + tab.url : '') : '',
+      { hideIfEmpty: false });
 
     // ①-c 实际生效的渲染环节（1.3.29）
     //   设置面板里有 5 个开关，但 HDR 源接管时分层的整段不执行 —— 只报「双层已开」
@@ -2174,6 +2460,32 @@
     lastAutoTuneApplied = at && at.applied && Object.keys(at.applied).length ? at : null;
     add('diagAutoTune', tr('diagAutoTune', '最近写入'), autoText, { hideIfEmpty: false });
 
+    // ⑧b RIFE 帧插值状态：mode=off/blend 时简短显示，rife 生效时给 GPU 耗时，
+    //   降级时显示原因 —— 用户据此确认「RIFE 到底有没有真跑起来」。
+    const rf = v && v.rife;
+    let rifeText = '';
+    if (rf) {
+      if (rf.mode === 'off') {
+        rifeText = tr('diagRifeOff', '关闭');
+      } else if (rf.mode === 'blend') {
+        rifeText = tr('diagRifeBlend', '帧混合');
+      } else if (rf.status === 'degraded') {
+        rifeText = diagFill(tr('diagRifeDegraded', '已降级：{reason}'),
+          { reason: rf.reason || '未知' });
+      } else if (rf.status === 'active') {
+        rifeText = diagFill(tr('diagRifeActive', '生效 · GPU {ms}ms（峰值 {max}ms）'),
+          { ms: rf.gpuMs, max: rf.gpuMsMax });
+      } else {
+        rifeText = tr('diagRifeWarming', '启动中…');
+      }
+      // ★ 2.1：帧率上限生效（源帧率 ≥ 上限，跳过插帧）与降采样标注
+      if (rf.capped) {
+        rifeText = diagFill(tr('diagRifeCapped', '跳过：源 {fps}fps ≥ 上限'), { fps: rf.capped });
+      }
+      if (rf.downscale && rifeText) rifeText += ' · ' + rf.downscale;
+    }
+    add('diagRife', tr('diagRife', '帧插值'), rifeText, { hideIfEmpty: false });
+
     // ⑨ 最近保存：本地状态，不依赖内容脚本
     add('diagSave', tr('diagSave', '最近保存'),
       lastSave.text || tr('diagSaveNone', '本次未保存'));
@@ -2259,6 +2571,7 @@
       // 查询标签页 + 发消息整体纳入超时：页面主线程卡死时两处都可能不回。
       const request = (async () => {
         const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        lastTabInfo = tab ? { url: tab.url || '', title: tab.title || '' } : null;
         if (!tab?.id) {
           lastConn = { state: 'unsupported', version: '' };
           return 'unavailable';
@@ -2347,6 +2660,11 @@
       case 'no_webgpu':
         el.statusIndicator.classList.add('error');
         el.statusText.textContent = t('webgpuNotSupported', '此浏览器不支持 WebGPU');
+        break;
+      case 'fallback_2d':
+        // 阶段 3：Firefox / Safari 降级明示
+        el.statusIndicator.classList.add('warning');
+        el.statusText.textContent = t('fallback2d', 'SDR 模式（此浏览器不支持 WebGPU，已降级为 2D canvas）');
         break;
       case 'shader_error':
         // P1-6：WGSL 编译 / pipeline 校验失败，页面里已有控制台详细行号

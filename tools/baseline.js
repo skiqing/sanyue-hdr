@@ -273,6 +273,7 @@ window.__render = async function () {
         { binding: 2, resource: { buffer: ub } },
         { binding: 3, resource: lutTex.createView() },
         { binding: 4, resource: sampler },
+        { binding: 5, resource: lutTex.createView() },
       ] });
       const r = { srcTex, outTex, rowBytes, readBuf, bg };
       resCache.set(key, r);
@@ -460,7 +461,7 @@ function stats(f32) {
 
 // ---------------- 主流程 ----------------
 function parseArgs(argv) {
-  const a = { check: false, list: false, tag: '', heatmap: false, threshold: 1 / 255, band: false, noise: false, temporal: false, radius: '' };
+  const a = { check: false, list: false, tag: '', heatmap: false, threshold: 1 / 255, band: false, noise: false, temporal: false, radius: '', curve: '' };
   for (let i = 0; i < argv.length; i++) {
     const s = argv[i];
     if (s === '--check') a.check = true;
@@ -472,6 +473,7 @@ function parseArgs(argv) {
     else if (s === '--radius') a.radius = argv[++i] || '';
     else if (s === '--tag') a.tag = argv[++i] || '';
     else if (s === '--threshold') a.threshold = parseFloat(argv[++i]);
+    else if (s === '--curve') a.curve = argv[++i] || '';
   }
   return a;
 }
@@ -1054,7 +1056,9 @@ async function main() {
     throw new Error('--threshold 需要一个 > 0 的有限数，得到: ' + args.threshold);
   }
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-  const shaderSpec = extractShader();
+  // ★ 阶段 3：--curve 指定烘焙曲线（dual/bt2394/aces），默认 dual（BT.2446a）
+  const curveId = ['dual', 'bt2394', 'aces'].includes(args.curve) ? args.curve : 'dual';
+  const shaderSpec = extractShader(curveId);
 
   if (args.list) {
     console.log('版本: ' + pkg.version);
@@ -1068,6 +1072,7 @@ async function main() {
     console.log('扫频: node tools/baseline.js --band [--radius 12,4]');
     console.log('噪声: node tools/baseline.js --noise [--radius 12,4]');
     console.log('时域: node tools/baseline.js --temporal（16 帧，测降噪收益与拖影代价）');
+    console.log('曲线: node tools/baseline.js --tag <名> --curve dual|bt2394|aces');
     return;
   }
 
@@ -1114,7 +1119,7 @@ async function main() {
   if (!args.check) {
     fs.mkdirSync(dir, { recursive: true });
     const manifest = {
-      version: pkg.version, tag, shaderHash: hash,
+      version: pkg.version, tag, shaderHash: hash, curve: curveId,
       createdAt: new Date().toISOString(),
       width: res.files[0].w, height: res.files[0].h,
       scenes: res.scenes, profiles: res.profiles, files: {},
@@ -1138,6 +1143,11 @@ async function main() {
 
   // ---- check ----
   const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+  // ★ 阶段 3：曲线一致性校验——check 时烘焙曲线必须与基线 manifest 一致
+  if (manifest.curve && manifest.curve !== curveId) {
+    throw new Error('曲线不匹配：基线 manifest.curve=' + manifest.curve + '，当前 --curve=' + curveId +
+      '（用 --curve ' + manifest.curve + ' 重新 check，或重新抓基线）');
+  }
   const heatDir = path.join(OUT_ROOT, '_diff');
   if (args.heatmap) fs.mkdirSync(heatDir, { recursive: true });
 

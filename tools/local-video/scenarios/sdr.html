@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>验收 A1 · SDR 视频接管</title>
+<style>
+  html, body { margin: 0; background: #000; }
+  video { width: 100vw; height: 100vh; object-fit: contain; display: block; }
+</style>
+</head>
+<body>
+<!-- 验收场景 A1：SDR 视频 —— 扩展应注入内容脚本并插入 canvas 覆盖层接管渲染 -->
+<video src="/assets/sdr.mp4" autoplay muted loop playsinline></video>
+<script>
+  // 页面内探针：扩展接管后会在 video 旁插入 canvas。探针只依赖 DOM 事实，
+  // 不依赖扩展内部符号 —— 扩展实现变了探针仍然有效。
+  window.__acceptanceProbe = function () {
+    const v = document.querySelector('video');
+    if (!v) return { ok: false, reason: '页面没有 video 元素' };
+    const overlay = v.parentElement ? v.parentElement.querySelector('canvas') : null;
+    return {
+      ok: true,
+      video: {
+        size: [v.videoWidth, v.videoHeight],
+        playing: !v.paused && !v.ended && v.readyState >= 3,
+        readyState: v.readyState,
+      },
+      overlay: !!overlay,
+      overlaySize: overlay ? [overlay.width, overlay.height] : null,
+      canvases: document.querySelectorAll('canvas').length,
+    };
+  };
+</script>
+</body>
+</html>

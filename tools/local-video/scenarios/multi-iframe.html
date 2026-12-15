@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>验收 A5 · 多 iframe 显存预算</title>
+<style>
+  html, body { margin: 0; background: #000; overflow: hidden; }
+  iframe { position: absolute; border: 0; display: block; }
+</style>
+</head>
+<body>
+<!-- 验收场景 A5：全局显存预算 —— N 个 iframe 各播 4K8 补齐源视频，
+     全局配额 512MB（每 iframe ≈ 33.3MB copy 路径纹理）。N=20 时总量
+     666MB 超预算：期望「部分接管、部分拒绝」—— 至少一个接管，且不是全部
+     接管（预算真在拦）。判定标准写死在这个文件里，验收脚本只负责取数。
+     两个坑（都踩过）：
+     1. external 零拷贝路径 0 字节不占配额 —— 无补齐行的 4K 源会走 external，
+        预算永远不触发；源必须有补齐行（3840x2168 → coded 2176）才自动走
+        快照/copy 路径申请配额。
+     2. canvas 尺寸被 min(显示,源) 收敛 —— iframe CSS 必须与源同量级，
+        320x180 的小 iframe 总量永远到不了 512MB。
+     并发数取 20（4K 解码重，太密会饿死整条链路）。堆叠定位保证全部在视口内。 -->
+<script>
+  var N = Math.min(60, Math.max(2, parseInt(getQuery('n') || '40', 10)));
+  function getQuery(k) {
+    var m = new RegExp('[?&]' + k + '=([^&]*)').exec(location.search);
+    return m ? decodeURIComponent(m[1]) : null;
+  }
+  var results = {};
+  window.addEventListener('message', function (e) {
+    var d = e.data;
+    if (!d) return;
+    if (d.type === 'acceptance:announce') results[d.name] = null;
+    if (d.type === 'acceptance:result') results[d.name] = d.result;
+  });
+  for (var i = 0; i < N; i++) {
+    var f = document.createElement('iframe');
+    // 名字经查询参数传给 iframe 内部（元素属性不会透进子 window）
+    f.src = '/scenarios/iframe-video.html?name=frame-' + i + '&src=/assets/sdr-4k8.mp4';
+    // 堆叠在同一位置：IO 只看「是否在视口内」，不看是否被遮挡 ——
+    // 全部相交 → 全部申请全局预算 → 超 512MB 的部分被拦截。
+    // 关键：源必须有补齐行（3840x2168 → coded 2176）才会自动走快照/copy 路径
+    // 申请配额；无补齐的 4K 源走 external 零拷贝，0 字节，预算形同虚设。
+    // copy 路径纹理 ≈ 3840*2168*4 ≈ 33.3MB/个 × 20 = 666MB > 512MB。
+    f.style.width = '3840px';
+    f.style.height = '2168px';
+    f.style.left = '0px';
+    f.style.top = '0px';
+    f.__acceptanceName = 'frame-' + i;
+    document.body.appendChild(f);
+  }
+  window.__acceptanceProbe = function () {
+    return new Promise(function (resolve) {
+      var frames = Array.prototype.slice.call(document.querySelectorAll('iframe'));
+      var deadline = Date.now() + 4000;
+      function finish() {
+        var names = Object.keys(results);
+        var rs = names.map(function (n) { return results[n]; });
+        var admitted = rs.filter(function (r) { return r && r.overlay; }).length;
+        resolve({
+          ok: admitted >= 1 && admitted < N,
+          total: N,
+          answered: rs.filter(Boolean).length,
+          admitted: admitted,
+          // 预算真在拦的形态：接管数 < 请求数（而不是全部接管或全不接管）
+          budgetEnforced: admitted > 0 && admitted < N,
+        });
+      }
+      if (!frames.length) { finish(); return; }
+      var timer = setInterval(function () {
+        frames.forEach(function (f) {
+          try { f.contentWindow.postMessage({ type: 'acceptance:probe', name: f.__acceptanceName }, '*'); } catch {}
+        });
+        var answered = Object.keys(results).filter(function (n) { return results[n]; }).length;
+        if (answered >= frames.length || Date.now() > deadline) {
+          clearInterval(timer);
+          finish();
+        }
+      }, 300);
+    });
+  };
+</script>
+</body>
+</html>
