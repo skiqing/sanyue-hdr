@@ -3358,6 +3358,19 @@ test('取帧方式：位于预设板块下方，且不在高级设置面板内',
   assert.match(popup, /function renderCapturePath\(\)/);
 });
 
+test('帧插值：从高级设置拎出，位于取帧方式下方、高级面板之外', () => {
+  const capture = popupHtml.indexOf('id="capture-section"');
+  const section = popupHtml.indexOf('id="frame-interp-section"');
+  const select = popupHtml.indexOf('id="frame-interpolation"');
+  const downscale = popupHtml.indexOf('id="rife-downscale"');
+  const maxFps = popupHtml.indexOf('id="rife-max-fps"');
+  const advanced = popupHtml.indexOf('id="advanced-panel"');
+  assert.ok(capture > 0 && section > capture, '帧插值板块应紧跟取帧方式板块');
+  assert.ok(select > section && select < advanced, '帧插值下拉应在高级设置面板之外');
+  assert.ok(downscale > section && downscale < advanced, 'RIFE 降采样开关应随板块拎出');
+  assert.ok(maxFps > section && maxFps < advanced, 'RIFE 最高帧率应随板块拎出');
+});
+
 test('取帧方式卡片：复用预设样式，选中态与点击行为正确', async () => {
   const start = popup.indexOf('  // 取帧方式卡片：与预设共用 .preset-item 样式');
   const end = fnAt(popup, 'applyPreset');

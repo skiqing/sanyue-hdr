@@ -53,7 +53,7 @@ async function ensureRT(device, w, h) {
   _initKey = key;
   _initDevice = device;
   _initPromise = (async () => {
-    const prev = _rt, prevDevice = _rtDevice;
+    const prev = _rt;
     try {
       _f16Supported = detectF16(device);
       if (!_f16Supported) {
