@@ -8,6 +8,48 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [2.2.5] — 2026-12-15
+
+RIFE conv0b（stride-2 3×3，48→96）内核 v4 优化：套用 convblock v4 的思路 ——
+输入 tile 对齐到源偶数列并按 `vec2<f16>` 整对、行结构化装载，窗口每行 3 对，
+权重改为 `array<vec4<f32>>` 全局预取（不依赖 subgroups）。输出与旧内核逐位
+一致；720p 网格单 conv0b 0.317 → 0.081ms（约 -74%），门禁口径单 mid 吞吐
+4.15 → 1.5ms（约 -64%）。
+
+### 性能
+
+- **conv0b v4 内核（`wgslConvRBs2V4`）**：
+  - 输入 tile 起点左移到 2×ox0-2（对齐源偶数列），绑定 `array<vec2<f16>>`
+    整对读取；行结构化 staging（线程固定 pair 列、按行循环）消除逐元素
+    div/mod 与边界分支，列填充把 64 线程利用率提到 60/64。
+  - 窗口每行 3 对 → 5 列 f32 寄存器；权重打包为 `array<vec4<f32>>`
+    （布局同 `wgslPackW4V(C1, C2)`），按 `hoist` = all / ky / tap 三档预取，
+    同地址按 L1 合并广播。
+  - 每线程 2×2 输出 × COC 通道，累加顺序 (s, ci, ky, kx) 不变，与旧
+    `wgslConvRBs2`（w4/f16）逐位一致：720p 0/345600、480p 0/155520、
+    1088p 0/783360 字节差异。
+  - 隔离微基准（GPU 时间戳，9 轮中位）：720p 0.317 → **0.081ms（-74%）**，
+    480p 0.277 → 0.066ms（-76%），1088p 0.657 → 0.162ms（-75%；对比最优
+    旧形状 coc16/w4 0.469ms 仍 -65%）。
+- **调优器 s2 扫描**：新增 v4 变体族（coc8 slab6 all/ky/tap、coc16 ky、
+  16×4 几何），传统 `{coc,w4}` 形状保留为兜底；s2 扫描补时钟预热 + 复测
+  取 min（修复冷时钟下把 8×8/all 误判输给 16×4 的问题）。
+- **生产接入**：`createRT` 在 `convTune.s2.v4` 时用 `wgslPackW4V(C1, C2)`
+  打包 conv0b 权重并改用 `wgslConvRBs2V4`；网格按 tune 的 wgx/wgy/coc 计算；
+  `rife.js` 校验 s2 v4 条目（shared 上限、wg 范围、hoist 取值），
+  `CONV_TUNE_VERSION` 2→3 使旧缓存失效重调一次。
+
+### 工程
+
+- 单测 `tools/test/rife-autotune.test.js` 更新到 v3 缓存 / s2 v4 返回形状，
+  新增「s2 v4 超 shared 丢弃 / wg/hoist 越界丢弃 / 旧 {coc,w4} 兼容」断言
+  （该文件共 12 条）。
+- 门禁 `check-rife-tune` 通过：冷启动 6.3s → 热启动 0.7s，mid 逐字节一致，
+  720p 单 mid 吞吐 tuned 1.5ms vs default 4.15ms（-64%）。
+- 微基准脚本与数据在工作区 `.workbuddy/conv-opt-s2/`（未入仓）。
+
+---
+
 ## [2.2.4] — 2026-12-15
 
 RIFE 帧率上限自动关闭插帧：源帧率达到「RIFE 最高帧率」（默认 60fps）时

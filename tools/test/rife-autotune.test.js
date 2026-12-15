@@ -30,7 +30,7 @@ const KEY_720 = 'amd:rdna-2|96x96|80x45';
 // 第 4 条优化后本机胜出的是 v4 内核（v2 缓存版本开始）
 const GOOD_TUNE = {
   v4: true, coc: 4, slab: 12, wgx: 16, ms: 0.1127,
-  s2: { coc: 8, w4: true, ms: 0.3031 },
+  s2: { v4: true, coc: 8, slab: 6, hoist: 'all', ms: 0.081 },
 };
 
 const MANIFEST = {
@@ -127,12 +127,12 @@ test('首次 ensureRT：调优一次、convTune 传给 createRT、写入 storage
   assert.equal(h.rtCalls.length, 1);
   assert.deepEqual(h.rtCalls[0].convTune, {
     v4: true, coc: 4, slab: 12, wgx: 16,
-    s2: { coc: 8, w4: true },
+    s2: { v4: true, coc: 8, slab: 6, hoist: 'all' },
   });
   assert.ok(h.hasLog('info', '首次调优') && h.hasLog('info', '已调优'), '应有首次调优/完成日志');
   await flush();
   const saved = storage.data[STORAGE_KEY];
-  assert.ok(saved && saved.v === 2, '应写入带版本号的条目（当前 v2）');
+  assert.ok(saved && saved.v === 3, '应写入带版本号的条目（当前 v3）');
   assert.deepEqual(saved.entries[KEY_720].tune, h.rtCalls[0].convTune);
   // 同键再调：命中内存缓存，不再调优 / 不再 createRT
   const rt2 = await h.HdrRife.ensureRT(device, 1280, 720);
@@ -143,7 +143,7 @@ test('首次 ensureRT：调优一次、convTune 传给 createRT、写入 storage
 
 test('新会话命中持久化缓存：零调优、零写入，createRT 仍拿到 convTune', async () => {
   const storage = makeStorage({
-    [STORAGE_KEY]: { v: 2, entries: { [KEY_720]: { tune: GOOD_TUNE, at: Date.now(), ms: 5200 } } },
+    [STORAGE_KEY]: { v: 3, entries: { [KEY_720]: { tune: GOOD_TUNE, at: Date.now(), ms: 5200 } } },
   });
   const h = makeCtx({ storage });
   const rt = await h.HdrRife.ensureRT(makeDevice(), 1280, 720);
@@ -159,7 +159,7 @@ test('损坏缓存（shared 内存超限）丢弃并重调', async () => {
   // coc4/slab20/wgx16/wgy8/w4 且非 sg：shared = 20*612*2 + 4*20*9*4 = 27360 > 16384
   const bad = { coc: 4, slab: 20, wgx: 16, wgy: 8, sg: false, w4: true, v2: true };
   const storage = makeStorage({
-    [STORAGE_KEY]: { v: 2, entries: { [KEY_720]: { tune: bad, at: 1, ms: 1 } } },
+    [STORAGE_KEY]: { v: 3, entries: { [KEY_720]: { tune: bad, at: 1, ms: 1 } } },
   });
   const h = makeCtx({ storage });
   await h.HdrRife.ensureRT(makeDevice(), 1280, 720);
@@ -244,7 +244,7 @@ test('v4 条目：shared 超限丢弃重调；无 subgroups 设备仍保留 v4�
   // v4 coc4/slab20/wgx16/wgy8：shared = 20*18*18*4 = 25920 > 16384 → 丢弃重调
   const badV4 = { v4: true, coc: 4, slab: 20, wgx: 16, wgy: 8 };
   const storage = makeStorage({
-    [STORAGE_KEY]: { v: 2, entries: { [KEY_720]: { tune: badV4, at: 1, ms: 1 } } },
+    [STORAGE_KEY]: { v: 3, entries: { [KEY_720]: { tune: badV4, at: 1, ms: 1 } } },
   });
   const h = makeCtx({ storage });
   await h.HdrRife.ensureRT(makeDevice(), 1280, 720);
@@ -254,12 +254,35 @@ test('v4 条目：shared 超限丢弃重调；无 subgroups 设备仍保留 v4�
   // 无 subgroups：v4 不是 sg 变体，不应被降级/丢弃
   const h2 = makeCtx({ tuneConvRB: async () => GOOD_TUNE });
   await h2.HdrRife.ensureRT(makeDevice({ subgroups: false }), 1280, 720);
-  assert.deepEqual(h2.rtCalls[0].convTune, { v4: true, coc: 4, slab: 12, wgx: 16, s2: { coc: 8, w4: true } });
-  // 旧版本号（v1）缓存整体失效：重新调优
-  const old = makeStorage({ [STORAGE_KEY]: { v: 1, entries: { [KEY_720]: { tune: GOOD_TUNE, at: 1, ms: 1 } } } });
+  assert.deepEqual(h2.rtCalls[0].convTune, { v4: true, coc: 4, slab: 12, wgx: 16, s2: { v4: true, coc: 8, slab: 6, hoist: 'all' } });
+  // 旧版本号（v2）缓存整体失效：重新调优（v3 加 conv0b v4 内核）
+  const old = makeStorage({ [STORAGE_KEY]: { v: 2, entries: { [KEY_720]: { tune: GOOD_TUNE, at: 1, ms: 1 } } } });
   const h3 = makeCtx({ storage: old });
   await h3.HdrRife.ensureRT(makeDevice(), 1280, 720);
-  assert.equal(h3.tuneCalls.length, 1, 'v1 缓存应失效（调优器/变体表变更）');
+  assert.equal(h3.tuneCalls.length, 1, 'v2 缓存应失效（调优器/变体表变更）');
+});
+
+test('s2 v4 条目校验：超 shared 丢弃（回退 s2 默认）、wg/hoist 越界丢弃、旧 {coc,w4} 形状仍兼容', async () => {
+  const mk = (s2) => ({
+    v4: true, coc: 4, slab: 12, wgx: 16, s2,
+  });
+  // 16x8 wg + slab12：s2 布局放不下（12*33*33*4 = 52272 > 16384）→ s2 丢弃
+  const hasS2 = async (s2) => {
+    const h = makeCtx({ tuneConvRB: async () => mk(s2) });
+    await h.HdrRife.ensureRT(makeDevice(), 1280, 720);
+    return h.rtCalls[0].convTune.s2;
+  };
+  assert.equal(await hasS2({ v4: true, coc: 8, slab: 12, hoist: 'all', wgx: 16, wgy: 8 }), undefined);
+  assert.equal(await hasS2({ v4: true, coc: 8, slab: 6, hoist: 'nope' }), undefined);
+  assert.equal(await hasS2({ v4: true, coc: 8, slab: 6, hoist: 'all', wgx: 7, wgy: 8 }), undefined);
+  assert.deepEqual(await hasS2({ v4: true, coc: 8, slab: 6, hoist: 'all' }),
+    { v4: true, coc: 8, slab: 6, hoist: 'all' });
+  // 非默认几何保留字段
+  assert.deepEqual(await hasS2({ v4: true, coc: 8, slab: 6, hoist: 'ky', wgx: 16, wgy: 4 }),
+    { v4: true, coc: 8, slab: 6, hoist: 'ky', wgx: 16, wgy: 4 });
+  // 旧形状 { coc, w4 } 继续接受（未升级缓存/旧调优器）
+  assert.deepEqual(await hasS2({ coc: 8, w4: true }), { coc: 8, w4: true });
+  assert.deepEqual(await hasS2({ coc: 16 }), { coc: 16, w4: false });
 });
 
 test('无 chrome.storage 也能工作（本会话现调，不持久化）', async () => {
@@ -293,4 +316,6 @@ test('源码锚点：controller 申请 subgroups/timestamp-query；tuneConvRB �
   const rt = fs.readFileSync(path.join(ROOT, 'src/content/rife-rt.js'), 'utf8');
   assert.ok(/async function tuneConvRB\(device, \{ ci, co, w16, h16, s2ci, shouldStop \}\)/.test(rt));
   assert.ok(/shouldStop && shouldStop\(\)\) return null/.test(rt), '中止信号须有出口');
+  assert.ok(/function wgslConvRBs2V4\(/.test(rt), 'conv0b v4 内核存在');
+  assert.ok(/s2V4Shared\(v\.wgx \|\| 8, v\.wgy \|\| 8, v\.slab\)/.test(rt), 's2 调优器应校验 v4 共享内存');
 });

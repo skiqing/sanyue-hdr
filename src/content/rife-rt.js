@@ -801,6 +801,185 @@ ${[0, 1, 2, 3].map(p => `    {
 }`;
 }
 
+// conv0b（stride-2 3x3）v4 内核：与 wgslConvRBV4 同思路 —— 输入 tile 对齐到
+// 源偶数列并按 vec2<f16> 整对、行结构化装载进 shared；窗口每行 3 对（5 列）；
+// 权重为 array<vec4<f32>>（布局同 wgslPackW4V，global L1 合并广播，不依赖
+// subgroups）；每线程 2x2 输出 × COC 通道。累加顺序 (s, ci, ky, kx) 不变，
+// 输出与旧 wgslConvRBs2 逐位一致（720p/480p/1088p 网格实测 0 差异）。
+// 实测 RX 6800 XT 720p 网格单 conv0b 0.317 → 0.081ms（约 -74%）。
+// 约束：CO % 4 == 0、CO % COC == 0、IW 为偶数（createRT 侧对 W8 把关）。
+function s2V4Shared(wgx, wgy, slab) {
+  const otw = wgx * 2, th = wgy * 4 + 1;
+  const baseSp = otw + 1, nt = wgx * wgy;
+  let bestAct = -1, bestSp = 0;
+  for (let pad = 0; pad <= 4; pad++) {
+    const sp = baseSp + pad;
+    const groups = Math.floor(nt / sp);
+    if (groups < 1) continue;
+    if (slab * th * sp * 4 > 16384) continue;
+    if (groups * sp > bestAct) { bestAct = groups * sp; bestSp = sp; }
+  }
+  return bestAct < 0 ? Infinity : slab * th * bestSp * 4;
+}
+
+function wgslConvRBs2V4(CI, CO, IW, IH, OW, OH, tune) {
+  const COC = (tune && tune.coc) || 8;
+  if (COC % 4 !== 0 || CO % COC !== 0) throw new Error('wgslConvRBs2V4: bad coc');
+  const WGX = (tune && tune.wgx) || 8, WGY = (tune && tune.wgy) || 8;
+  const SLAB = (tune && tune.slab) || 6;
+  const HOIST = (tune && tune.hoist) || 'all';
+  const NCG = COC / 4;
+  const OTW = WGX * 2, OTH = WGY * 2;
+  const TH = OTH * 2 + 1;                 // 4*WGY + 1 行
+  const NT = WGX * WGY;
+  const baseSp = OTW + 1;                 // 2*WGX + 1 对/行（对齐源偶数列）
+  let SP = 0, bestAct = -1;
+  for (let pad = 0; pad <= 4; pad++) {
+    const sp = baseSp + pad;
+    const groups = Math.floor(NT / sp);
+    if (groups < 1) continue;
+    if (SLAB * TH * sp * 4 > 16384) continue;
+    if (groups * sp > bestAct) { bestAct = groups * sp; SP = sp; }
+  }
+  if (bestAct < 0) throw new Error('wgslConvRBs2V4: shared 内存排布失败（slab 过大）');
+  const TILE_PAIRS = TH * SP;
+  const ROWSP = Math.floor(NT / SP), ACT = ROWSP * SP;
+  const SLC = CI % SLAB === 0 ? SLAB : 0;
+  const PLANE = (IW * IH) / 2, ROW = IW / 2;
+
+  // 累加器
+  const accInit = [];
+  for (let p = 0; p < 4; p++) for (let c = 0; c < COC; c++) {
+    accInit.push(`  var a${p}_${c} = bias[cb + ${c}];`);
+  }
+
+  // tile staging：对齐 pair、行结构化（无逐元素 div/mod）
+  const slabIter = SLC ? SLC : 'sl';
+  const zeroStore = `tile2[cs * ${TILE_PAIRS} + ry * ${SP} + gxs] = vec2<f16>(0.0);`;
+  const rowBase = `(s + cs) * ${PLANE} + ty * ${ROW} + px`;
+  const stageBody = [
+    `      for (var ry = gys; ry < ${TH}; ry += ${ROWSP}) {`,
+    `        let ty = iy0 + ry;`,
+    `        if (ty >= 0 && ty < ${IH} && okP) {`,
+    `          for (var cs = 0; cs < ${slabIter}; cs++) {`,
+    `            tile2[cs * ${TILE_PAIRS} + ry * ${SP} + gxs] = src2[${rowBase}];`,
+    `          }`,
+    `        } else {`,
+    `          for (var cs = 0; cs < ${slabIter}; cs++) { ${zeroStore} }`,
+    `        }`,
+    `      }`,
+  ].join('\n');
+
+  // 窗口：5 行 × 3 对 → 25 个 f32（列 c0=.y c1=.x c2=.y c3=.x c4=.y）
+  const winLines = [];
+  winLines.push(`      let tb = ci * ${TILE_PAIRS} + ly * ${4 * SP} + lx * 2;`);
+  for (let r = 0; r < 5; r++) {
+    const rb = r * SP;
+    winLines.push(`      let q${r}_0 = tile2[tb + ${rb}];`);
+    winLines.push(`      let q${r}_1 = tile2[tb + ${rb + 1}];`);
+    winLines.push(`      let q${r}_2 = tile2[tb + ${rb + 2}];`);
+    winLines.push(`      let u${r}_0 = f32(q${r}_0.y); let u${r}_1 = f32(q${r}_1.x); let u${r}_2 = f32(q${r}_1.y); let u${r}_3 = f32(q${r}_2.x); let u${r}_4 = f32(q${r}_2.y);`);
+  }
+
+  // taps：权重 vec4（global L1）预取 all/ky/tap 三档；FMA 顺序同旧内核
+  const wBase = (g, tap) => `wgt4[((zcg * ${NCG} + ${g}) * ${CI} + s + ci) * 9 + ${tap}]`;
+  const tapLines = [];
+  if (HOIST === 'all') {
+    for (let g = 0; g < NCG; g++) for (let tap = 0; tap < 9; tap++) {
+      tapLines.push(`      let w${g}_${tap} = ${wBase(g, tap)};`);
+    }
+  }
+  for (let ky = 0; ky < 3; ky++) {
+    if (HOIST === 'ky') {
+      for (let g = 0; g < NCG; g++) for (let kx = 0; kx < 3; kx++) {
+        const tap = ky * 3 + kx;
+        tapLines.push(`      let w${g}_${tap} = ${wBase(g, tap)};`);
+      }
+    }
+    for (let kx = 0; kx < 3; kx++) {
+      const tap = ky * 3 + kx;
+      tapLines.push('      {');
+      for (let g = 0; g < NCG; g++) {
+        let wref;
+        if (HOIST === 'all' || HOIST === 'ky') {
+          wref = `w${g}_${tap}`;
+        } else {
+          tapLines.push(`        let wv${g} = ${wBase(g, tap)};`);
+          wref = `wv${g}`;
+        }
+        for (let c = 0; c < 4; c++) {
+          const comp = 'xyzw'[c];
+          const ch = g * 4 + c;
+          for (let p = 0; p < 4; p++) {
+            const rr = ky + ((p >> 1) * 2);
+            const cc = kx + ((p & 1) * 2);
+            tapLines.push(`        a${p}_${ch} += u${rr}_${cc} * ${wref}.${comp};`);
+          }
+        }
+      }
+      tapLines.push('      }');
+    }
+  }
+
+  // epilogue：leaky relu + f16 写回
+  const epi = [];
+  for (let c = 0; c < COC; c++) epi.push(`  let al${c} = alpha[cb + ${c}];`);
+  for (let p = 0; p < 4; p++) {
+    const px = p & 1, py = p >> 1;
+    for (let c = 0; c < COC; c++) {
+      epi.push(`  {`);
+      epi.push(`    let x = x0 + ${px}; let y = y0 + ${py};`);
+      epi.push(`    if (x < ${OW} && y < ${OH}) {`);
+      epi.push(`      let a = a${p}_${c};`);
+      epi.push(`      let v = select(al${c} * a, a, a >= 0.0);`);
+      epi.push(`      dst[(cb + ${c}) * ${OH * OW} + y * ${OW} + x] = f16(v);`);
+      epi.push(`    }`);
+      epi.push(`  }`);
+    }
+  }
+
+  return /* wgsl */`
+enable f16;
+@group(0) @binding(0) var<storage, read> src2: array<vec2<f16>>;
+@group(0) @binding(1) var<storage, read> wgt4: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> bias: array<f32>;
+@group(0) @binding(3) var<storage, read> alpha: array<f32>;
+@group(0) @binding(4) var<storage, read_write> dst: array<f16>;
+
+var<workgroup> tile2: array<vec2<f16>, ${SLAB * TILE_PAIRS}>;
+
+@compute @workgroup_size(${WGX}, ${WGY}, 1)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>,
+        @builtin(workgroup_id) wid: vec3<u32>,
+        @builtin(local_invocation_index) li: u32) {
+  let lx = i32(lid.x); let ly = i32(lid.y);
+  let ox0 = i32(wid.x) * ${OTW}; let oy0 = i32(wid.y) * ${OTH};
+  let x0 = ox0 + lx * 2; let y0 = oy0 + ly * 2;
+  let zcg = i32(wid.z);
+  let cb = zcg * ${COC};
+  let iy0 = oy0 * 2 - 1;
+${accInit.join('\n')}
+
+  for (var s = 0; s < ${CI}; s += ${SLAB}) {
+    let sl = ${SLC ? SLAB : `min(${SLAB}, ${CI} - s)`};
+    workgroupBarrier();
+    if (i32(li) < ${ACT}) {
+      let gxs = i32(li) % ${SP};
+      let gys = i32(li) / ${SP};
+      let px = ox0 - 1 + gxs;
+      let okP = px >= 0 && px < ${ROW};
+${stageBody}
+    }
+    workgroupBarrier();
+    for (var ci = 0; ci < sl; ci++) {
+${winLines.join('\n')}
+${tapLines.join('\n')}
+    }
+  }
+${epi.join('\n')}
+}`;
+}
+
 // texture-input prep variants: the video frame lives in a GPU texture (uploaded via
 // copyExternalImageToTexture) and never touches the CPU; the sampler also does the
 // display->model resize for free. Sampling at texel centers == exact texel values.
@@ -1470,8 +1649,13 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
   // before the s2 sweep existed fall back to mirroring the cb w4 flag
   const s2Tune = useF16 ? ((convTune && convTune.s2) || (needW4 ? { w4: true } : null)) : null;
   const s2W4 = !!(s2Tune && s2Tune.w4);
+  // ★ 2.2.5：conv0b 的 v4 内核（对齐 pair staging + vec4 权重）—— 走 wgt4 打包
+  //   权重（布局同 wgslPackW4V(C1, C2)），源行宽 W8 须为偶数（w/16 恒偶数）。
+  const s2V4 = useF16 && !!s2Tune && !!s2Tune.v4
+    && (C1 % 4 === 0) && (C2 % 4 === 0) && (W8 % 2 === 0);
   const pToF32 = (needW4 || s2W4) ? pipe(WGSL_TO_F32) : null;
   const pPack4 = v4Tuned ? pipe(wgslPackW4V(C2, C2)) : null;
+  const pPack4s2 = s2V4 ? pipe(wgslPackW4V(C1, C2)) : null;
   // ALL weight conversions record into one encoder and go out in ONE submit
   // (convFlush below) - the old one-submit-per-tensor pattern cost ~60 driver
   // round-trips at init. Retired intermediates are released after that submit.
@@ -1523,6 +1707,15 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     const n = man[name].shape.reduce((a, b) => a * b, 1);
     const packed = bufBytes(n * 4);
     convDispatch(pPack4, half, packed, n / 4);
+    convRetire.push(half);
+    return packed;
+  };
+  // ★ 2.2.5：conv0b（C1 → C2）v4 内核的 vec4 权重打包（布局 [cg][ci][tap][4]）
+  const cbPack4s2 = (name) => {
+    const half = convW(name);
+    const n = man[name].shape.reduce((a, b) => a * b, 1);
+    const packed = bufBytes(n * 4);
+    convDispatch(pPack4s2, half, packed, n / 4);
     convRetire.push(half);
     return packed;
   };
@@ -1627,8 +1820,11 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     pipeAsync(tfact ? wgslPrepQuarterTex6(w, h, useF16)
       : (textureInput ? wgslPrepQuarterTex(w, h, useF16) : wgslPrepQuarter(w, h, useF16))),
     pipeAsync(wgslConv(CI0, C1, QW, QH, W8, H8, 2, false, useF16)),
-    pipeAsync(useF16 ? wgslConvRBs2(C1, C2, W8, H8, W16, H16, s2Tune)
-                     : wgslConv(C1, C2, W8, H8, W16, H16, 2, false, false)),
+    pipeAsync(useF16
+      ? (s2V4
+          ? wgslConvRBs2V4(C1, C2, W8, H8, W16, H16, s2Tune)
+          : wgslConvRBs2(C1, C2, W8, H8, W16, H16, s2Tune))
+      : wgslConv(C1, C2, W8, H8, W16, H16, 2, false, false)),
     pipeAsync(useF16
       ? convGen(C2, C2, W16, H16, W16, H16, false, convTune)
       : wgslConv(C2, C2, W16, H16, W16, H16, 1, false, false)),
@@ -1804,7 +2000,8 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
   // never writes f16r). Likewise tfact's cb5 stashes the trunk straight into
   // hbuf - both copyBufferToBuffer round trips of the old wiring are gone.
   // w4 conv0b reads pre-widened f32 weights (cbW == convW when s2 w4 is off)
-  const bgConv0b = bg(pConv0b, [f8, cbW('block0.conv0.1.0.weight', s2W4), wbuf['block0.conv0.1.0.bias'], wbuf['block0.conv0.1.1.weight'], f16r]);
+  const bgConv0b = bg(pConv0b, [f8, s2V4 ? cbPack4s2('block0.conv0.1.0.weight')
+    : cbW('block0.conv0.1.0.weight', s2W4), wbuf['block0.conv0.1.0.bias'], wbuf['block0.conv0.1.1.weight'], f16r]);
   const bgB = [];
   {
     let cbSrc = f16r, cbDst = f16a;
@@ -1844,9 +2041,12 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
   const cbX = useF16 ? Math.ceil(W16 / cbTX) : gx(W16);
   const cbY = useF16 ? Math.ceil(H16 / cbTY) : gx(H16);
   const cbZ = useF16 ? C2 / ((convTune && convTune.coc) || 4) : C2 / 4;
-  // stride-2 RB conv0b covers a 16x16 output tile per wg; COC comes from the tune
-  const c0bX = useF16 ? Math.ceil(W16 / 16) : gx(W16);
-  const c0bY = useF16 ? Math.ceil(H16 / 16) : gx(H16);
+  // stride-2 RB conv0b: 传统内核固定 16x16 tile；v4 内核按 tune 的 wgx/wgy
+  // 覆盖 (wgx*2) x (wgy*2) output tile，COC 同样来自 tune
+  const c0bTX = s2V4 ? ((s2Tune.wgx || 8) * 2) : 16;
+  const c0bTY = s2V4 ? ((s2Tune.wgy || 8) * 2) : 16;
+  const c0bX = useF16 ? Math.ceil(W16 / c0bTX) : gx(W16);
+  const c0bY = useF16 ? Math.ceil(H16 / c0bTY) : gx(H16);
   const c0bZ = useF16 ? C2 / ((s2Tune && s2Tune.coc) || (C2 % 8 === 0 ? 8 : 4)) : C2 / 4;
 
   // per-stage GPU times via timestamp queries (needs 'timestamp-query' on the device)
@@ -2466,31 +2666,59 @@ async function tuneConvRB(device, { ci, co, w16, h16, s2ci, shouldStop }) {
     let best = null;
     msList.forEach((ms, vi) => { if (!best || ms < best.ms) best = { ...variants[vi], ms }; });
     // stride-2 sweep (conv0b shape: s2ci -> co, input 2x grid): the winner rides
-    // along as best.s2. Measured on Ada: w4+coc16 took conv0b 0.77 -> 0.46ms @1080p
-    // (coc16 halves the z-slices, w4 evicts the quarter-rate CVTs) - but per-GPU
-    // truth comes from here, never hardcoded.
-    if (s2ci && co % 8 === 0) {
+    // along as best.s2. ★ 2.2.5：新增 v4 内核族（对齐 pair staging + vec4
+    // 权重，wgslConvRBs2V4）—— 720p 网格 0.317 → 0.081ms（-74%，逐位一致）。
+    // 传统 {coc,w4} 形状保留为兜底/对照；结果形如 { v4:true, coc, slab, hoist,
+    // [wgx,wgy] } 或旧的 { coc, w4 }，每卡实测决定。
+    if (s2ci && co % 4 === 0) {
       if (shouldStop && shouldStop()) return null;
       const iw = w16 * 2, ih = h16 * 2;
       const s2src = buf(s2ci * iw * ih * 2);
-      const s2v = [{ coc: 8 }, { coc: 16 }, { coc: 8, w4: true }, { coc: 16, w4: true }]
-        .filter(v => co % v.coc === 0);
+      const s2V4Ok = s2ci % 4 === 0 && iw % 2 === 0;
+      const s2v = [
+        ...(s2V4Ok ? [
+          { v4: true, coc: 8, slab: 6, hoist: 'all' },   // 默认形状（incumbent）
+          { v4: true, coc: 8, slab: 6, hoist: 'ky' },
+          { v4: true, coc: 8, slab: 6, hoist: 'tap' },
+          { v4: true, coc: 16, slab: 6, hoist: 'ky' },
+          { v4: true, coc: 8, slab: 6, hoist: 'ky', wgx: 16, wgy: 4 },
+        ] : []),
+        { coc: 8 }, { coc: 8, w4: true },
+      ].filter(v => co % v.coc === 0
+        && (!v.v4 || s2V4Shared(v.wgx || 8, v.wgy || 8, v.slab) <= 16384));
       const s2p = await Promise.all(s2v.map(v => device.createComputePipelineAsync({
         layout: 'auto', compute: { module: device.createShaderModule({
-          code: wgslConvRBs2(s2ci, co, iw, ih, w16, h16, v) }), entryPoint: 'main' } })));
+          code: v.v4 ? wgslConvRBs2V4(s2ci, co, iw, ih, w16, h16, v)
+            : wgslConvRBs2(s2ci, co, iw, ih, w16, h16, v) }), entryPoint: 'main' } })));
       let s2best = null, s2def = null;
       const s2items = s2v.map((v, vi) => ({
         pipe: s2p[vi],
         bg: device.createBindGroup({ layout: s2p[vi].getBindGroupLayout(0), entries: [
           { binding: 0, resource: { buffer: s2src } },
-          { binding: 1, resource: { buffer: v.w4 ? wgt32 : wgt } },
+          { binding: 1, resource: { buffer: (v.w4 || v.v4) ? wgt32 : wgt } },
           { binding: 2, resource: { buffer: bias } }, { binding: 3, resource: { buffer: alpha } },
           { binding: 4, resource: { buffer: dst } }] }),
-        dims: [Math.ceil(w16 / 16), Math.ceil(h16 / 16), co / v.coc],
+        dims: v.v4
+          ? [Math.ceil(w16 / ((v.wgx || 8) * 2)), Math.ceil(h16 / ((v.wgy || 8) * 2)), co / v.coc]
+          : [Math.ceil(w16 / 16), Math.ceil(h16 / 16), co / v.coc],
       }));
-      const s2ms = await measure(s2items);
+      // ★ 2.2.5：与主扫描同口径 —— 编译后先热身时钟，全部变体复测一轮取 min。
+      //   否则首个变体（incumbent）在冷时钟下被高估，会误选更差的几何
+      //   （实测单轮无预热把 8x8/all 误判输给 16x4）。
+      {
+        const enc = device.createCommandEncoder();
+        const wp = enc.beginComputePass();
+        record(s2items[0], 48, wp);
+        wp.end();
+        device.queue.submit([enc.finish()]);
+        await device.queue.onSubmittedWorkDone();
+      }
+      const s2ms1 = await measure(s2items);
+      if (!s2ms1) { s2src.destroy(); return null; }
+      const s2ms2 = await measure(s2items);
       s2src.destroy();
-      if (!s2ms) return null;
+      if (!s2ms2) return null;
+      const s2ms = s2ms1.map((m, i) => Math.min(m, s2ms2[i]));
       s2ms.forEach((ms, vi) => {
         if (vi === 0) s2def = { ...s2v[0], ms }; // the pre-tune default shape
         if (!s2best || ms < s2best.ms) s2best = { ...s2v[vi], ms };
@@ -2499,7 +2727,13 @@ async function tuneConvRB(device, { ci, co, w16, h16, s2ci, shouldStop }) {
       // a tie-pick costing +0.2ms on the pair at 720p) - a challenger must beat
       // the default shape by a clear margin, otherwise the default ships
       if (s2best !== s2def && s2best.ms > s2def.ms * 0.9) s2best = s2def;
-      best.s2 = { coc: s2best.coc, w4: !!s2best.w4, ms: s2best.ms };
+      if (s2best.v4) {
+        best.s2 = { v4: true, coc: s2best.coc, slab: s2best.slab, hoist: s2best.hoist };
+        if ((s2best.wgx || 8) !== 8) best.s2.wgx = s2best.wgx;
+        if ((s2best.wgy || 8) !== 8) best.s2.wgy = s2best.wgy;
+      } else {
+        best.s2 = { coc: s2best.coc, w4: !!s2best.w4 };
+      }
     }
     return best;
   } finally {

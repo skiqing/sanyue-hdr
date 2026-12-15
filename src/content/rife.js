@@ -54,7 +54,7 @@ async function loadWeights() {
 //   dataset.rifeTuneTimeout='<ms>' 覆盖单次调优等待上限（默认 15s）。
 // ---------------------------------------------------------------------------
 const CONV_TUNE_STORAGE_KEY = 'hdr_vision_rife_conv_tune';
-const CONV_TUNE_VERSION = 2;          // 调优器/变体表版本：递增使旧缓存整体失效（v2: +v4 内核）
+const CONV_TUNE_VERSION = 3;          // 调优器/变体表版本：递增使旧缓存整体失效（v2: +v4 convblock；v3: +conv0b v4）
 const CONV_TUNE_TIMEOUT_MS = 15000;   // 单次调优等待上限（超时中止，本会话用默认内核）
 const CONV_TUNE_MIN_TIMEOUT_MS = 10;
 const CONV_TUNE_MAX_ENTRIES = 8;      // 持久化条目上限（超出按时间淘汰最旧）
@@ -132,24 +132,65 @@ function sanitizeConvTune(raw, co, hasSubgroups) {
     if (wgy !== 8) tune.wgy = wgy;
   }
   if (raw.s2 && typeof raw.s2 === 'object') {
-    const s2coc = Number(raw.s2.coc);
-    if ((s2coc === 8 || s2coc === 16) && co % s2coc === 0) {
-      tune.s2 = { coc: s2coc, w4: !!raw.s2.w4 };
+    const s2r = raw.s2;
+    if (s2r.v4) {
+      // ★ 2.2.5：conv0b v4 内核（对齐 pair staging + vec4 权重）。shared 上限
+      //   复算与 rife-rt.js s2V4Shared 同一套排布搜索（本文件不依赖 runtime 加载）。
+      const s2coc = Number(s2r.coc);
+      const s2slab = Number(s2r.slab);
+      const sx = s2r.wgx == null ? 8 : Number(s2r.wgx);
+      const sy = s2r.wgy == null ? 8 : Number(s2r.wgy);
+      const hoist = s2r.hoist == null ? 'all' : String(s2r.hoist);
+      if ((s2coc === 4 || s2coc === 8 || s2coc === 16) && co % s2coc === 0
+        && Number.isInteger(s2slab) && s2slab >= 1 && s2slab <= 32
+        && (sx === 4 || sx === 8 || sx === 16) && (sy === 4 || sy === 8 || sy === 16)
+        && sx * sy <= 256
+        && (hoist === 'all' || hoist === 'ky' || hoist === 'tap')) {
+        const th = sy * 4 + 1, baseSp = sx * 2 + 1, nt = sx * sy;
+        let act = -1;
+        for (let pad = 0; pad <= 4; pad++) {
+          const sp = baseSp + pad;
+          const groups = Math.floor(nt / sp);
+          if (groups < 1) continue;
+          if (s2slab * th * sp * 4 > 16384) continue;
+          if (groups * sp > act) act = groups * sp;
+        }
+        if (act > 0) {
+          tune.s2 = { v4: true, coc: s2coc, slab: s2slab, hoist };
+          if (sx !== 8) tune.s2.wgx = sx;
+          if (sy !== 8) tune.s2.wgy = sy;
+        }
+      }
+    } else {
+      const s2coc = Number(s2r.coc);
+      if ((s2coc === 8 || s2coc === 16) && co % s2coc === 0) {
+        tune.s2 = { coc: s2coc, w4: !!s2r.w4 };
+      }
     }
   }
   return tune;
+}
+
+function describeS2Tune(s2) {
+  if (!s2) return '';
+  if (s2.v4) {
+    return 's2 v4 coc' + s2.coc + '/slab' + s2.slab
+      + (s2.wgx || s2.wgy ? ' · wg' + (s2.wgx || 8) + 'x' + (s2.wgy || 8) : '')
+      + (s2.hoist && s2.hoist !== 'all' ? ' · ' + s2.hoist : '');
+  }
+  return 's2 coc' + s2.coc + (s2.w4 ? '/w4' : '');
 }
 
 function describeConvTune(t) {
   if (t.v4) {
     return 'v4 coc' + t.coc + '/slab' + t.slab
       + (t.wgx ? ' · wg' + t.wgx + 'x' + (t.wgy || 8) : '')
-      + (t.s2 ? ' · s2 coc' + t.s2.coc + (t.s2.w4 ? '/w4' : '') : '');
+      + (t.s2 ? ' · ' + describeS2Tune(t.s2) : '');
   }
   return 'coc' + t.coc + '/slab' + t.slab
     + (t.wgx ? ' · wg' + t.wgx + 'x' + (t.wgy || 8) : '')
     + (t.sg ? ' · sg' : '') + (t.w4 ? ' · w4' : '') + (t.v2 ? '/v2' : '')
-    + (t.s2 ? ' · s2 coc' + t.s2.coc + (t.s2.w4 ? '/w4' : '') : '');
+    + (t.s2 ? ' · ' + describeS2Tune(t.s2) : '');
 }
 
 function tuneStorage() {
