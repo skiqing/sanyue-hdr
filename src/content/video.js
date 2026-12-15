@@ -75,6 +75,9 @@ function _gpuErrorStorm(device) {
   const st = states && states.get(device);
   return !!(st && st.storm);
 }
+// ★ 2.2.9：常见标称呈现帧率 —— rAF 中位间隔换算后吸附到标称值（如 60Hz 屏
+//   实测 59.9fps → 60），避免 mEff 落在整数边缘（1.997×）让相位规划漂出多余相位。
+const _PRESENT_RATES = [24, 25, 30, 48, 50, 60, 72, 75, 90, 100, 120, 144, 165, 240];
 
 class VideoRenderer {
   constructor(shared, video, settings) {
@@ -219,6 +222,23 @@ class VideoRenderer {
     this._rifeLateSlots = 0;          // 迟到/回退槽位计数（诊断）
     this._rifePublishedSeq = 0;       // 已发布 pair 对应的源帧序号
     this._rifeBgCache = [];           // copy 布局绑定组小缓存（源/mid 纹理交替绑定）
+    // ★ 2.2.9：按实际呈现节奏跳过无法上屏的相位 —— rAF 间隔中位数换算实测
+    //   呈现帧率（60Hz 屏 ≈ 60fps）；有效输出高于它时钳到呈现帧率、只生成能
+    //   显示的相位；呈现节奏低于源帧率时暂挂 RIFE 呈现，恢复后自动解除。
+    this._presentTickAt = 0;          // 上一次 rAF 呈现拍的 ts（采样基准）
+    this._presentDts = [];            // 最近若干 rAF 间隔（ms）
+    this._presentFps = 0;             // 实测呈现帧率（0=未知）
+    this._rifePresentClamped = false; // 有效输出被呈现帧率钳制（诊断）
+    this._rifePresentPaused = false;  // 呈现帧率不足以插帧 → 暂挂 RIFE 呈现
+    // ★ 2.2.9：HDR 主管线 pass 级 GPU 计时（诊断归因 HDR 效果 vs RIFE 各占多少）
+    this._mainGpuTq = null;
+    this._mainGpuResolve = null;
+    this._mainGpuBuf = null;
+    this._mainGpuOn = false;
+    this._mainGpuTried = false;
+    this._mainGpuPending = false;
+    this._mainGpuDrawCount = 0;
+    this._mainGpuTimes = [];
     // ★ 2.1：RIFE 输入降采样（rifeDownscale 开启时长边降到 720p）
     this._rifeDownscaleFactor = 1;   // 内容宽高 × factor = RIFE 纹理内容区
     this._rifeTierIdx = 0;           // 慢 GPU 自适应阶梯（0=720p/原尺寸 1=480p 2=360p）
@@ -1760,6 +1780,8 @@ class VideoRenderer {
   //   outFps = min(源帧率 × rifeMultiplier, rifeMaxFps)；mEff = outFps / 源帧率。
   //   源帧率达到 rifeMaxFps 时 _rifeFpsCapGate 已关闭插帧，这里 mEff<=1.02 时
   //   也返回 null（源帧率≈上限，插了没有收益）。mEff 变化时相位余数清零重排。
+  // ★ 2.2.9：输出高于实测呈现帧率时钳到呈现帧率（60Hz 屏即 60fps），只生成
+  //   能上屏的相位 —— 否则高倍率的 mid 算了也显示不出来（lateSlots 空涨）。
   _rifeUpdateTarget() {
     const rawMul = Number(this.settings?.rifeMultiplier);
     const mul = Number.isFinite(rawMul) && rawMul >= 1 ? Math.min(4, rawMul) : 2;
@@ -1768,13 +1790,33 @@ class VideoRenderer {
     const src = this._estimateSrcFps() || 0;
     let out = src > 0 ? src * mul : 0;
     if (limit > 0 && out > limit) out = limit;
+    // ★ 2.2.9：按实际呈现节奏跳过无法上屏的相位。
+    //   present = rAF 间隔中位数换算的实测呈现帧率（_notePresentTick）。目标
+    //   帧率超过呈现帧率（如 60Hz 屏上 90/120fps）时槽位根本来不及显示，直接
+    //   把输出钳到呈现帧率，mEff 随之重算 —— 相位规划只保留能被呈现的槽位。
+    //   dataset.rifePresentClamp='0' 是运行时逃逸阀（真机 A/B 对照用）。
+    let presentClamped = false;
+    const present = this._presentFps || 0;
+    if (present >= 24 && out > present * 1.03 + 0.5) {
+      let clampOff = false;
+      try { clampOff = (document?.documentElement?.dataset?.rifePresentClamp || '') === '0'; } catch {}
+      if (!clampOff) {
+        out = present;
+        presentClamped = true;
+      }
+    }
     const mEff = src > 0 ? out / src : 0;
     if (!(src > 0) || !(mEff > 1.02)) {
       this._rifeOutFps = 0;
       this._rifeOutPeriod = 0;
       this._rifeEffMul = 1;
+      this._rifePresentClamped = presentClamped;
+      // 呈现帧率不高于源帧率（后台节流/低刷屏）：插帧没有可显示的槽位，
+      //   暂挂 RIFE 呈现、退回实时源帧；呈现节奏恢复后下一轮自动解除。
+      if (presentClamped) this._pauseRifeForPresent();
       return null;
     }
+    if (this._rifePresentPaused) this._rifePresentPaused = false;   // 呈现节奏恢复
     if (Math.abs(mEff - (this._rifeEffMul || 1)) > 1e-3) {
       this._rifeOutCarry = 0;
       this._rifeSlots = [];
@@ -1784,7 +1826,52 @@ class VideoRenderer {
     this._rifeOutFps = out;
     this._rifeOutPeriod = 1000 / out;
     this._rifeEffMul = mEff;
-    return { src, out, mEff, period: 1000 / out, mul, limit };
+    this._rifePresentClamped = presentClamped;
+    return { src, out, mEff, period: 1000 / out, mul, limit, presentFps: present, presentClamped };
+  }
+
+  // ★ 2.2.9：实测呈现节奏（rAF 间隔中位数 → 帧率）。呈现循环每拍调用；长间隔
+  //   （后台节流/卡顿 >120ms）丢弃窗口重采，避免把暂停误当低刷新率。
+  _notePresentTick(now) {
+    const prev = this._presentTickAt || 0;
+    this._presentTickAt = now;
+    if (!(prev > 0) || !(now > prev)) return;
+    const dt = now - prev;
+    if (dt > 120) { this._presentDts = []; return; }
+    if (dt < 2) return;
+    const buf = this._presentDts || (this._presentDts = []);
+    buf.push(dt);
+    if (buf.length > 15) buf.shift();
+    if (buf.length < 5) return;
+    const sorted = buf.slice().sort((a, b) => a - b);
+    const med = sorted[Math.floor(sorted.length / 2)];
+    if (!(med >= 2)) return;
+    let fps = Math.max(20, Math.min(360, 1000 / med));
+    // 吸附到常见标称刷新率（±3%）：60Hz 屏实测中位 16.69ms → 59.9fps → 60fps
+    for (const n of _PRESENT_RATES) {
+      if (Math.abs(fps - n) <= n * 0.03) { fps = n; break; }
+    }
+    this._presentFps = fps;
+  }
+
+  // ★ 2.2.9：呈现帧率不足以插帧时暂挂 RIFE 呈现，清掉旧对（prev/slots/在途结果），
+  //   渲染退回实时源帧。呈现循环保持运行以继续采样，节奏恢复由 _rifeUpdateTarget 解除。
+  _pauseRifeForPresent() {
+    if (this._rifePresentPaused) return;
+    this._rifePresentPaused = true;
+    this._rifePresentClamped = true;
+    this._rifeMidTex = null;
+    this._rifeMidTexs = [];
+    this._rifeSlots = [];
+    this._rifeSlotIdx = 0;
+    this._rifePairReady = false;
+    this._rifePairTexB = null;
+    this._rifeDrawTex = null;
+    this._rifeOutCarry = 0;
+    this._rifeHasPrev = false;      // 恢复后重新建立 prev，避免跨暂停重影
+    this._rifeSrcTickAt = 0;
+    this._rifeNextSlotAt = 0;
+    this._rifeEpoch = (this._rifeEpoch || 0) + 1;
   }
 
   // ★ 2.2.8：一对源帧的输出槽位相位规划。相位从 carry 起按 d=1/mEff 递增，
@@ -1850,6 +1937,8 @@ class VideoRenderer {
     this._rifeOutFps = 0;
     this._rifeOutPeriod = 0;
     this._rifeEffMul = 1;
+    this._rifePresentClamped = false;
+    this._rifePresentPaused = false;
     this._rifeBgCache = [];
     if (typeof this._stopRifePresenter === 'function') this._stopRifePresenter();
     // 代号递增：在途 generateMid 的 then 回调比对后丢弃结果（否则会把 mid
@@ -1915,7 +2004,8 @@ class VideoRenderer {
   _rifePresentActive() {
     return !this.destroyed && this.isRendering
       && this.settings?.frameInterpolation >= 2 && !this._rifeDegraded
-      && !this._rifeFpsCapped && this.hdrMode <= 0 && !this._rifeCorsBlocked
+      && !this._rifeFpsCapped && !this._rifePresentPaused
+      && this.hdrMode <= 0 && !this._rifeCorsBlocked
       && !_gpuErrorStorm(this.device);
   }
 
@@ -1963,8 +2053,8 @@ class VideoRenderer {
     this._rifeMidPending = false;
     this._rifeMidShown = false;
     this._rifeUpdateTarget();
-    if (!this._rifeNextSlotAt) this._rifeNextSlotAt = t;
-    this._ensureRifePresenter();
+    if (this._rifePresentActive() && !this._rifeNextSlotAt) this._rifeNextSlotAt = t;
+    this._ensureRifePresenter();   // 暂挂期间也保持 rAF 采样（呈现节奏恢复检测）
   }
 
   _ensureRifePresenter() {
@@ -1972,8 +2062,12 @@ class VideoRenderer {
     const loop = (ts) => {
       this._rifeRafId = 0;
       if (this.destroyed || !this.isRendering) return;
-      this._rifePresentTick(ts);
-      if (this._rifePresentActive() && !(this.video && this.video.paused)) {
+      const now = (typeof ts === 'number') ? ts : performance.now();
+      this._notePresentTick(now);   // ★ 2.2.9：每拍采样呈现节奏（rAF 间隔）
+      this._rifePresentTick(now);
+      // 暂挂期间循环继续跑：只采样、不画，用来探测呈现节奏恢复
+      if ((this._rifePresentActive() || this._rifePresentPaused)
+        && !(this.video && this.video.paused)) {
         this._rifeRafId = requestAnimationFrame(loop);
       }
     };
@@ -2010,6 +2104,8 @@ class VideoRenderer {
     this._rifeOutFps = 0;
     this._rifeOutPeriod = 0;
     this._rifeEffMul = 1;
+    this._rifePresentClamped = false;
+    this._rifePresentPaused = false;
     this._rifeBgCache = [];
     this._stopRifePresenter();
   }
@@ -2546,6 +2642,15 @@ class VideoRenderer {
       srcFps: this._srcFps || 0,
       renderMs: Math.round((this._renderMs || 0) * 10) / 10,
       renderMsMax: Math.round((this._renderMsMaxWin || 0) * 10) / 10,
+      // ★ 2.2.9：HDR 主管线 pass 的 GPU 耗时（timestamp-query 每 4 帧采样一次，
+      //   用于归因「HDR 效果 vs RIFE」各自占多少；设备不支持时为 null）
+      mainGpuMs: (this._mainGpuTimes && this._mainGpuTimes.length)
+        ? Math.round((this._mainGpuTimes.reduce((a, b) => a + b, 0) / this._mainGpuTimes.length) * 10) / 10
+        : null,
+      mainGpuMsMax: (this._mainGpuTimes && this._mainGpuTimes.length)
+        ? Math.round(Math.max(...this._mainGpuTimes) * 10) / 10
+        : null,
+      mainGpuSamples: (this._mainGpuTimes && this._mainGpuTimes.length) || 0,
       frameBudgetMs: this._cbFps > 0
         ? Math.round((1000 / this._cbFps) * 10) / 10
         : 0,
@@ -2593,6 +2698,10 @@ class VideoRenderer {
           outFps: this._rifeOutFps ? Math.round(this._rifeOutFps * 10) / 10 : null,
           phases: (this._rifeMidTexs && this._rifeMidTexs.length) || 0,
           lateSlots: this._rifeLateSlots || 0,
+          // ★ 2.2.9：实测呈现帧率 / 输出是否被呈现帧率钳制 / 暂挂状态
+          presentFps: this._presentFps ? Math.round(this._presentFps * 10) / 10 : null,
+          clamped: !!this._rifePresentClamped,
+          paused: !!this._rifePresentPaused,
           // ★ 2.1：降采样生效时诊断面板标注输入分辨率，便于确认开关真的作用了
           downscale: this._rifeDownscaleFactor < 1 ? '720p' : null,
           gpuMs: times.length ? Math.round((times.reduce((a, b) => a + b, 0) / times.length) * 10) / 10 : null,
@@ -3609,6 +3718,65 @@ class VideoRenderer {
     return false;
   }
 
+  // ★ 2.2.9：HDR 主管线 pass 级 GPU 计时（诊断归因：HDR 效果 vs RIFE 各占多少）。
+  //   用 timestamp-query 夹住 render pass 起止，每 4 帧采样一次；设备不支持/
+  //   创建失败时静默停用（不影响渲染）。
+  _ensureMainGpuProbe() {
+    if (this._mainGpuOn) return true;
+    if (this._mainGpuTried) return false;
+    this._mainGpuTried = true;
+    try {
+      const dev = this.device;
+      if (!dev || !dev.features || typeof dev.features.has !== 'function'
+        || !dev.features.has('timestamp-query') || typeof dev.createQuerySet !== 'function') {
+        return false;
+      }
+      const usage = (typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage) || {};
+      const tq = dev.createQuerySet({ type: 'timestamp', count: 2 });
+      const resolve = dev.createBuffer({
+        size: 16,
+        usage: (usage.QUERY_RESOLVE | usage.COPY_SRC) || 0,
+      });
+      const buf = dev.createBuffer({
+        size: 16,
+        usage: (usage.COPY_DST | usage.MAP_READ) || 0,
+      });
+      this._mainGpuTq = tq;
+      this._mainGpuResolve = resolve;
+      this._mainGpuBuf = buf;
+      this._mainGpuOn = true;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // 读回一次主管线 GPU 耗时（ns → ms）；在途读回未完成时由调用方跳过采样。
+  _readMainGpuTime() {
+    const buf = this._mainGpuBuf;
+    if (!buf) return;
+    this._mainGpuPending = true;
+    const readMode = (typeof GPUMapMode !== 'undefined' && GPUMapMode && GPUMapMode.READ)
+      ? GPUMapMode.READ : 1;
+    Promise.resolve(buf.mapAsync(readMode)).then(() => {
+      let ms = null;
+      try {
+        const ts = new BigUint64Array(buf.getMappedRange().slice(0));
+        ms = Number(ts[1] - ts[0]) / 1e6;   // WebGPU 时间戳单位为 ns
+      } catch { ms = null; }
+      try { buf.unmap(); } catch {}
+      if (Number.isFinite(ms) && ms >= 0) {
+        const arr = this._mainGpuTimes || (this._mainGpuTimes = []);
+        arr.push(ms);
+        if (arr.length > 24) arr.shift();
+      }
+      this._mainGpuPending = false;
+    }).catch(() => {
+      try { buf.unmap(); } catch {}
+      this._mainGpuPending = false;
+    });
+  }
+
   _renderFrame() {
     if (this.failed || this.destroyed) return this._skip('dead');
     // P2-6：退避窗口内不提交任何绘制（帧回调仍在跑，开销只有一次时间戳比较）
@@ -3733,12 +3901,31 @@ class VideoRenderer {
         };
       }
       passDesc.colorAttachments[0].view = textureView;
+      // ★ 2.2.9：主管线 pass 计时采样（每 4 帧一次；读回未完成时跳过采样）
+      const mainGpuProbe = this._ensureMainGpuProbe() && !this._mainGpuPending
+        && ((this._mainGpuDrawCount++ & 3) === 0);
+      passDesc.timestampWrites = mainGpuProbe ? {
+        querySet: this._mainGpuTq,
+        beginningOfPassWriteIndex: 0,
+        endOfPassWriteIndex: 1,
+      } : undefined;
       const renderPass = commandEncoder.beginRenderPass(passDesc);
       renderPass.setPipeline(pipeline);
       renderPass.setBindGroup(0, bindGroup);
       renderPass.draw(3);
       renderPass.end();
+      let mainGpuEncoded = false;
+      if (mainGpuProbe) {
+        try {
+          commandEncoder.resolveQuerySet(this._mainGpuTq, 0, 2, this._mainGpuResolve, 0);
+          commandEncoder.copyBufferToBuffer(this._mainGpuResolve, 0, this._mainGpuBuf, 0, 16);
+          mainGpuEncoded = true;
+        } catch {
+          this._mainGpuOn = false;   // 探测失败 → 停用，不影响正常渲染
+        }
+      }
       this.device.queue.submit([commandEncoder.finish()]);
+      if (mainGpuEncoded) this._readMainGpuTime();
 
       // ★ 阶段 4：帧混合 / RIFE —— 画完之后更新上一帧
       //（RIFE mid 生成已挪到源帧回调：_renderWithVideoFrameCallback /
@@ -3802,6 +3989,10 @@ class VideoRenderer {
     this._rifeMidTexs = [];
     this._rifeNextSlotAt = 0;
     this._rifeOutCarry = 0;
+    this._rifePresentPaused = false;
+    this._rifePresentClamped = false;
+    this._presentDts = [];
+    this._presentTickAt = 0;
     this._stopCanvasWatch();
     if (this.videoFrameCallbackId !== null && this.video) {
       try { this.video.cancelVideoFrameCallback(this.videoFrameCallbackId); } catch {}
@@ -3928,6 +4119,15 @@ class VideoRenderer {
     // P1-4：释放校准用 buffer 与绿条检测 canvas
     try { this._probeUniform?.destroy(); } catch {}
     this._probeUniform = null;
+    // ★ 2.2.9：主管线计时探针资源随渲染器释放
+    try { this._mainGpuTq?.destroy(); } catch {}
+    try { this._mainGpuResolve?.destroy(); } catch {}
+    try { this._mainGpuBuf?.destroy(); } catch {}
+    this._mainGpuTq = null;
+    this._mainGpuResolve = null;
+    this._mainGpuBuf = null;
+    this._mainGpuOn = false;
+    this._mainGpuTimes = [];
     // 1.3.35：噪声探针的 uniform 同属每渲染器资源，与 _probeUniform 同口径释放
     try { this._noiseUniform?.destroy(); } catch {}
     this._noiseUniform = null;

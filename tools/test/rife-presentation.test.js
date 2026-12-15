@@ -471,3 +471,150 @@ test('2.2.8 源码锚点：rVFC 取帧+生成，呈现走按输出周期抽槽�
   assert.ok(rifeRtSrc.includes('function runPairMultiTimed(a, b, ts, outTexs)'));
   assert.ok(rifeRtSrc.includes('runPairMulti, runPairMultiTimed'));
 });
+
+test('2.2.9 行为：输出高于实测呈现帧率时钳到呈现帧率（60Hz 屏 → 60fps），只规划能上屏的相位', () => {
+  const R = loadRuntime();
+  const upd = R.VideoRenderer.prototype._rifeUpdateTarget;
+  const plan = R.VideoRenderer.prototype._planRifePair;
+
+  // 30fps × 4× 上限 120，60Hz 屏：120 > 60 → 钳到 60 → mEff=2 → 只 1 相位
+  const s4 = makeStub(R, {
+    _mediaDtMin: 1 / 30, _presentFps: 60,
+    settings: { frameInterpolation: 2, rifeMultiplier: 4, rifeMaxFps: 120 },
+  });
+  const t4 = upd.call(s4);
+  assert.ok(t4);
+  assert.equal(t4.out, 60);
+  assert.equal(t4.mEff, 2);
+  assert.equal(s4._rifeOutFps, 60);
+  assert.equal(s4._rifeEffMul, 2);
+  assert.equal(s4._rifePresentClamped, true);
+  const pl4 = plan.call(s4, t4.mEff);
+  assert.deepEqual([...pl4.phases], [0.5], '4× 在 60Hz 屏只生成 1 张 mid（与 2× 等价）');
+  assert.equal(pl4.entries.length, 2);
+
+  // 24fps × 4× 上限 120，60Hz 屏：钳到 60 → mEff=2.5 → 交替 2/3 槽
+  const s24 = makeStub(R, {
+    _mediaDtMin: 1 / 24, _presentFps: 60,
+    settings: { frameInterpolation: 2, rifeMultiplier: 4, rifeMaxFps: 120 },
+  });
+  const t24 = upd.call(s24);
+  assert.equal(t24.out, 60);
+  assert.ok(Math.abs(t24.mEff - 2.5) < 1e-9);
+  assert.equal(s24._rifePresentClamped, true);
+
+  // 120Hz 屏：4×120 = 120 ≤ 120 → 不钳制，保留 3 相位
+  const s120 = makeStub(R, {
+    _mediaDtMin: 1 / 30, _presentFps: 120,
+    settings: { frameInterpolation: 2, rifeMultiplier: 4, rifeMaxFps: 120 },
+  });
+  const t120 = upd.call(s120);
+  assert.equal(t120.out, 120);
+  assert.equal(t120.mEff, 4);
+  assert.equal(s120._rifePresentClamped, false);
+  assert.equal(plan.call(s120, 4).phases.length, 3);
+
+  // 目标本来就是 60fps（2×）：与呈现帧率齐平，测量抖动不算钳制
+  const s2 = makeStub(R, {
+    _mediaDtMin: 1 / 30, _presentFps: 59.7,
+    settings: { frameInterpolation: 2, rifeMultiplier: 2, rifeMaxFps: 60 },
+  });
+  const t2 = upd.call(s2);
+  assert.equal(t2.out, 60);
+  assert.equal(s2._rifePresentClamped, false, '呈现帧率测量抖动不得把 60fps 目标钳掉');
+
+  // 逃逸阀：dataset.rifePresentClamp='0' 关闭钳制（真机 A/B 对照）
+  const ctx = R.ctx;
+  ctx.document.documentElement = { dataset: { rifePresentClamp: '0' } };
+  try {
+    const sOff = makeStub(R, {
+      _mediaDtMin: 1 / 30, _presentFps: 60,
+      settings: { frameInterpolation: 2, rifeMultiplier: 4, rifeMaxFps: 120 },
+    });
+    const tOff = upd.call(sOff);
+    assert.equal(tOff.out, 120);
+    assert.equal(sOff._rifePresentClamped, false);
+  } finally {
+    ctx.document.documentElement = null;
+  }
+});
+
+test('2.2.9 行为：呈现帧率不高于源帧率时暂挂 RIFE 呈现，节奏恢复后自动解除', () => {
+  const R = loadRuntime();
+  const upd = R.VideoRenderer.prototype._rifeUpdateTarget;
+  const active = R.VideoRenderer.prototype._rifePresentActive;
+  const stub = makeStub(R, {
+    _mediaDtMin: 1 / 30, _presentFps: 30,   // 节流到 30fps，与源帧率相同
+    settings: { frameInterpolation: 2, rifeMultiplier: 4, rifeMaxFps: 120 },
+    _rifeMidTex: { id: 'mid' }, _rifeHasPrev: true,
+    _rifeSlots: [{ kind: 'source' }], _rifeSlotIdx: 1, _rifeOutCarry: 0.4,
+    _rifeNextSlotAt: 500, _rifeSrcTickAt: 400, _rifeEpoch: 2,
+  });
+  assert.equal(active.call(stub), true, '暂挂前呈现活跃');
+  const t = upd.call(stub);
+  assert.equal(t, null, '钳到与源帧率相同 → 无插帧目标');
+  assert.equal(stub._rifePresentPaused, true);
+  assert.equal(stub._rifePresentClamped, true);
+  assert.equal(active.call(stub), false, '暂挂后渲染退回实时源帧');
+  assert.equal(stub._rifeMidTex, null);
+  assert.equal(stub._rifeMidTexs.length, 0);
+  assert.equal(stub._rifeSlots.length, 0);
+  assert.equal(stub._rifeHasPrev, false, '恢复后重新建立 prev，避免重影');
+  assert.equal(stub._rifeOutCarry, 0);
+  assert.equal(stub._rifeNextSlotAt, 0);
+  assert.equal(stub._rifeSrcTickAt, 0);
+  assert.equal(stub._rifeEpoch, 3, '在途生成作废');
+
+  // 呈现节奏恢复（回到 60Hz）→ 下一轮自动解除并恢复目标
+  stub._presentFps = 60;
+  const t2 = upd.call(stub);
+  assert.ok(t2);
+  assert.equal(t2.out, 60);
+  assert.equal(stub._rifePresentPaused, false);
+  assert.equal(stub._rifePresentClamped, true, '仍被呈现帧率钳制到 60fps');
+  assert.equal(active.call(stub), true);
+});
+
+test('2.2.9 行为：rAF 间隔中位数换算实测呈现帧率，长间隔丢弃窗口重采', () => {
+  const R = loadRuntime();
+  const note = R.VideoRenderer.prototype._notePresentTick;
+  const stub = makeStub(R, {});
+  let t = 1000;
+  note.call(stub, t);
+  for (const d of [16.67, 16.6, 16.7, 16.65, 16.68, 16.66]) { t += d; note.call(stub, t); }
+  assert.equal(stub._presentFps, 60, '60Hz rAF 吸附到标称 60fps（不落 59.9 边缘倍率）');
+  // 长间隔（后台节流/暂停恢复 >120ms）→ 丢弃窗口，不把空档当低刷
+  const before = stub._presentFps;
+  t += 500; note.call(stub, t);
+  assert.equal(stub._presentDts.length, 0);
+  assert.equal(stub._presentFps, before, '长间隔不更新呈现帧率');
+  // 重新攒够 5 个采样后按新节奏更新（120Hz）
+  for (let i = 0; i < 6; i++) { t += 8.33; note.call(stub, t); }
+  assert.equal(stub._presentFps, 120, '120Hz 吸附到标称 120fps');
+  // 重复/倒退时间戳安全忽略
+  note.call(stub, t);
+  note.call(stub, t - 1);
+  assert.equal(stub._presentFps, 120);
+});
+
+test('2.2.9 源码锚点：呈现循环采样节奏、目标按呈现帧率钳制、主管线 GPU 计时探针', () => {
+  const ensAt = videoSrc.indexOf('_ensureRifePresenter() {');
+  assert.ok(ensAt > 0);
+  const ensBody = videoSrc.slice(ensAt, videoSrc.indexOf('\n  _stopRifePresenter()', ensAt));
+  assert.ok(ensBody.includes('this._notePresentTick(now)'), '呈现循环每拍采样 rAF 间隔');
+  assert.ok(ensBody.includes('this._rifePresentActive() || this._rifePresentPaused'), '暂挂期间继续采样');
+
+  assert.ok(videoSrc.includes('dataset?.rifePresentClamp'), "dataset.rifePresentClamp='0' 逃逸阀");
+  assert.ok(videoSrc.includes('if (presentClamped) this._pauseRifeForPresent();'));
+  assert.ok(videoSrc.includes('presentFps: this._presentFps'));
+  assert.ok(videoSrc.includes('clamped: !!this._rifePresentClamped'));
+
+  // 主管线 GPU 计时：timestampWrites 夹住 render pass，resolve+copy 后读回
+  const frameAt = videoSrc.indexOf('  _renderFrame() {');
+  const frameBody = videoSrc.slice(frameAt, videoSrc.indexOf('\n  stopRendering() {', frameAt));
+  assert.ok(frameBody.includes('passDesc.timestampWrites = mainGpuProbe ? {'));
+  assert.ok(frameBody.includes('commandEncoder.resolveQuerySet(this._mainGpuTq, 0, 2, this._mainGpuResolve, 0);'));
+  assert.ok(frameBody.includes('if (mainGpuEncoded) this._readMainGpuTime();'));
+  assert.ok(videoSrc.includes('mainGpuMs: (this._mainGpuTimes && this._mainGpuTimes.length)'));
+  assert.ok(/try \{ this\._mainGpuTq\?\.destroy\(\); \} catch \{\}/.test(videoSrc));
+});

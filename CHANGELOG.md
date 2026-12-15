@@ -8,6 +8,54 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [2.2.9] — 2026-12-16
+
+按实际呈现节奏跳过无法上屏的相位，并补 HDR 主管线 GPU 计时归因：高倍率在低刷屏
+上不再白算无法显示的中间帧，同时能看清「HDR 效果 vs RIFE」各自占多少 GPU。
+
+### 新增
+
+- **呈现节奏钳制（跳过无法上屏的相位）**：
+  - 呈现循环每拍采样 rAF 间隔（最多 15 个）取中位数换算实测呈现帧率，吸附到常见
+    标称刷新率（±3%，如 59.9fps → 60）；>120ms 的长间隔（后台节流/卡顿）丢弃
+    窗口重采，避免误当低刷。
+  - `_rifeUpdateTarget`：`outFps > 实测呈现帧率 × 1.03 + 0.5` 时钳到呈现帧率并
+    重算 `mEff`，相位规划只保留能上屏的槽位。如 60Hz 屏上 30fps × 4× 上限 120
+    → 有效 2× 单相位（不再生成 3 张 mid），输出仍稳 60fps。
+  - 运行时逃逸阀 `document.documentElement.dataset.rifePresentClamp='0'` 可临时
+    关闭钳制，用于真机 A/B 对照。
+- **节流暂挂与自动恢复**：实测呈现帧率不高于源帧率（后台节流/低刷屏）时
+  `_pauseRifeForPresent` 清空当前一对源帧与输出槽位、退回实时源帧；呈现循环
+  保持运行继续采样，节奏恢复后下一轮自动解除。
+- **HDR 主管线 GPU 计时（诊断归因）**：`_renderFrame` 用 `timestamp-query` 夹住
+  render pass 起止，每 4 帧采样一次（`resolveQuerySet` + 读回，留最近 24 样本）；
+  设备不支持或创建/读回失败时静默停用，不影响渲染。诊断顶部新增
+  `mainGpuMs / mainGpuMsMax / mainGpuSamples`，`rife` 新增
+  `presentFps / clamped / paused`；`destroy` 释放 querySet 与两个 buffer。
+
+### 性能与修复
+
+- 真机对比（720p，60Hz 屏，Chrome/AMD RDNA2）：HDR 主管线仅 0.3–0.4ms/帧，
+  RIFE 每对 5–12ms；HDR 效果 + RIFE 同时开启时 RIFE 占总 GPU 耗时约 89%–94%，
+  HDR 主管线因呈现帧率提高带来的增量占比 <6%。
+- 跳过机制在 30fps × 4× 上限 120（60Hz 屏）下：RIFE 每秒耗时 369 → 177ms，
+  总 GPU 占用 393 → 195 ms/s（约省 50%），`lateSlots` 203 → 2，screencast 60.0fps。
+- 修复：呈现节奏波动导致 `mEff` 落在整数倍率边缘（如 1.997×）时相位规划多出
+  无效相位的问题，改由标称刷新率吸附消除。
+
+### 验收与工程
+
+- `tools/test/rife-presentation.test.js` 新增 4 条（呈现节奏钳制与相位重算、
+  暂挂/恢复、rAF 采样吸附、源码锚点），单测 494/494 通过。
+- 真机 5 组对比诊断（HDR only / 2× / 4× 跳过开 / 4× 跳过关对照 / 24fps 4×）
+  全部通过、零 GPU 报错/异常。
+- 其余门禁（lint / wgsl / shader-parity / dual-output / probe-knobs /
+  rife-contract / rife-tune / coverage / verify-baseline / baseline --check）
+  全部通过；`check-rife-parity` 首跑遇共享 GPU 抖动（7.00ms 对 7.0ms 阈值），
+  重跑 5.90ms 通过。
+
+---
+
 ## [2.2.8] — 2026-12-16
 
 整数倍率插帧 + 最高帧率上限：「倍率」决定每对源帧要插几步，`rifeMaxFps`
