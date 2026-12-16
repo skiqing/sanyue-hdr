@@ -1289,10 +1289,19 @@ let uv = vec2<f32>(
 // 1.3.27 / O5：倍率同时留给下面的 detail 探针复用中心像素用
 let sampleRatio = sampleScaleRatio();
 var rawColor = sampleVideoBase(uv, sampleRatio);
-// ★ 阶段 4：帧混合（frameInterpolation=1 时，在处理前混合上一帧与当前帧）
+// ★ 阶段 4 / 2.2.11：运动自适应帧混合（frameInterpolation=1）。
+//   旧实现无条件 mix(prev, curr, 0.5)：镜头摇移/人物动作/字幕移动时前后帧
+//   直接叠成双影（逐帧 50/50 交叉淡化），静止首帧还会拿未初始化的 prev 混黑。
+//   现按逐像素前后差（三通道最大绝对差）判定运动：差异大（运动边缘/切镜/
+//   首帧）权重直接取 1.0 = 只画当前帧，不再产生重影；仅低差异区域保留
+//   frameIndex（默认 0.5）的混合，用于静态区轻微抑噪。
 if (uniforms.frameInterpolation > 0.5 && uniforms.frameInterpolation < 1.5) {
   let prevColor = textureSample(prevFrameTexture, videoSampler, uv).rgb;
-  rawColor = mix(prevColor, rawColor, uniforms.frameIndex);
+  let diff3 = abs(rawColor - prevColor);
+  let diffMax = max(diff3.r, max(diff3.g, diff3.b));
+  let motionW = smoothstep(0.012, 0.05, diffMax);
+  let blendW = mix(uniforms.frameIndex, 1.0, motionW);
+  rawColor = mix(prevColor, rawColor, blendW);
 }
 var color = rawColor;
 // 1.3.25：3/4 层 detail 的源。取 deband 之后、CAS 之前的图像 ——

@@ -273,7 +273,7 @@
    },
    "frameInterpolationDesc": {
       "description": "Quality (2.1 Stage 4) — frameInterpolationDesc",
-      "message": "Off by default. **blend**: frame blending (free, no real motion); **rife**: RIFE neural interpolation (requires Chrome 121+, auto-degrades on integrated GPUs)"
+      "message": "Off by default. **blend**: frame blending (free, no real motion; moving pixels, cuts and the first frame use the current frame to avoid double-image ghosting); **rife**: RIFE neural interpolation (requires Chrome 121+, auto-degrades on integrated GPUs)"
    },
    "frameInterpOff": {
       "description": "Quality (2.1 Stage 4) — frameInterpOff",

@@ -111,7 +111,7 @@
     <section class="section" id="frame-interp-section">
       <h2 class="section-title" id="frame-interp-title" data-i18n="frameInterpolationLabel">帧插值</h2>
       <div class="setting-item">
-        <p class="setting-desc" data-i18n="frameInterpolationDesc">默认关闭。**blend**：帧混合（免费，无真运动）；**rife**：RIFE 神经插帧（需 Chrome 121+，核显自动降级）</p>
+        <p class="setting-desc" data-i18n="frameInterpolationDesc">默认关闭。**blend**：帧混合（免费，无真运动；运动/切镜区域自动取当前帧，避免叠帧重影）；**rife**：RIFE 神经插帧（需 Chrome 121+，核显自动降级）</p>
         <select id="frame-interpolation" class="select-input" aria-labelledby="frame-interp-title">
           <option value="off" data-i18n="frameInterpOff">关闭（默认）</option>
           <option value="blend" data-i18n="frameInterpBlend">帧混合</option>

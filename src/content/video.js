@@ -2188,6 +2188,10 @@ class VideoRenderer {
   //   每轮：<video> → curr，与上一帧 prev 生成 mid；成功后 prev↔curr 乒乓。
   //   首帧只建立 prev（否则 prev 与 curr 是同一帧，插值等于不动）。
   _maybeGenerateRifeMid() {
+    // ★ 2.2.11：仅 rife 模式（frameInterpolation=2）生成；帧混合(1)/关闭(0)
+    //   必须直接返回。旧实现漏了模式判断 —— 帧混合模式下仍在后台跑完整的
+    //   trunk+head RIFE 生成（违背「零模型开销」且白占 GPU）。
+    if (Number(this.settings?.frameInterpolation) !== 2) return;
     // 一次性探测日志：真机/验收无从确认 RIFE 链路是否被触达（静默 return 多）
     if (!this._rifeProbeLogged) {
       this._rifeProbeLogged = true;

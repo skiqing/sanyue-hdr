@@ -273,7 +273,7 @@
    },
    "frameInterpolationDesc": {
       "description": "Quality (2.1 Stage 4) \u2014 frameInterpolationDesc",
-      "message": "默认关闭。**blend**：帧混合（免费，无真运动）；**rife**：RIFE 神经插帧（需 Chrome 121+，核显自动降级）"
+      "message": "默认关闭。**blend**：帧混合（免费，无真运动；运动/切镜区域自动取当前帧，避免叠帧重影）；**rife**：RIFE 神经插帧（需 Chrome 121+，核显自动降级）"
    },
    "frameInterpOff": {
       "description": "Quality (2.1 Stage 4) \u2014 frameInterpOff",
