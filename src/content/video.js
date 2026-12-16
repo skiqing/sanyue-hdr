@@ -1,3 +1,4 @@
+/*! 卅月 HDR (HDR Vision) · Copyright (c) 2026 卅月 · All Rights Reserved · MIT License · https://skiqing.github.io/sanyue-hdr/ */
 
 // ★ 1.2.53：external 降级后的回切节奏。
 //   一次瞬时异常（换源瞬间、驱动重建、跨进程解码抖动）不应该让整个会话永久走 copy ——

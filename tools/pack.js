@@ -26,6 +26,7 @@ const ROOT = path.resolve(__dirname, '..');
 // 新增文件后必须同步这里，tools/test/pack.test.js 会校验漏项。
 const RUNTIME_FILES = [
   'manifest.json',
+  'LICENSE',
   'THIRD_PARTY_NOTICES.md',
   'icons/icon16.png', 'icons/icon32.png', 'icons/icon48.png', 'icons/icon128.png',
   '_locales/zh_CN/messages.json', '_locales/en/messages.json',

@@ -1,4 +1,5 @@
 <!DOCTYPE html>
+<!-- 卅月 HDR (HDR Vision) · Copyright (c) 2026 卅月 · All Rights Reserved · MIT License · https://skiqing.github.io/sanyue-hdr/ -->
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
@@ -21,6 +22,12 @@
               aria-haspopup="dialog" aria-controls="sponsor-modal" aria-expanded="false"
               data-i18n="sponsorBadge">♥ 赞赏</button>
     </header>
+
+    <!-- ★ 2.2.20：永久免费声明（常驻首屏，避免把赞赏误读为付费/功能锁） -->
+    <div class="free-banner" id="free-banner" role="note">
+      <span class="free-dot" aria-hidden="true">✓</span>
+      <span data-i18n="freeBanner">永久免费使用 · 全部功能开放，赞赏完全自愿</span>
+    </div>
 
     <section class="card status-card">
       <div class="status-row">
@@ -570,6 +577,18 @@
         </div>
       </div>
     </section>
+
+    <!-- ★ 2.2.20：版权与许可声明（署名 + 许可随扩展展示；版本号由脚本从 manifest 注入） -->
+    <footer class="app-footer" id="app-footer">
+      <div class="footer-copy" data-i18n="footerCopyright">版权所有 © 2026 卅月 · 卅月 HDR · 保留署名与许可声明</div>
+      <div class="footer-meta">
+        <span data-i18n="footerFree">永久免费使用 · 赞赏完全自愿</span>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <span data-i18n="footerLicense">MIT 许可</span>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <span id="footer-version"></span>
+      </div>
+    </footer>
   </div>
 
   <!-- 1.2.32：应用推荐前的输入步骤。两个值浏览器都读不到，只能由用户告知。 -->
@@ -641,11 +660,13 @@
         <h2 class="modal-title" id="sponsor-modal-title" data-i18n="sponsorTitle">赞赏支持</h2>
         <button class="modal-close" id="sponsor-close" type="button" aria-label="Close">×</button>
       </div>
-      <p class="modal-desc" id="sponsor-modal-desc" data-i18n="sponsorDesc">卅月 HDR 由个人免费维护。如果它让你的观影体验更好，欢迎扫码赞赏支持，金额随意。</p>
+      <p class="modal-desc" id="sponsor-modal-desc" data-i18n="sponsorDesc">卅月 HDR 永久免费使用，全部功能开放、无付费墙。如果它让你的观影体验更好，欢迎扫码赞赏支持，完全自愿、金额随意。</p>
+      <p class="sponsor-free" data-i18n="sponsorFree">永久免费使用 · 赞赏完全自愿，不影响任何功能</p>
       <div class="sponsor-qr-wrap">
         <img src="sponsor-alipay.png" class="sponsor-qr" alt="Alipay QR" width="210" height="315">
       </div>
       <p class="sponsor-hint" data-i18n="sponsorHint">打开支付宝 → 扫一扫 → 从相册选择这张赞赏码。感谢每一份支持 ♥</p>
+      <p class="sponsor-copy" data-i18n="sponsorCopyright">版权所有 © 2026 卅月 · 卅月 HDR</p>
       <div class="modal-actions">
         <button class="ghost-btn" id="sponsor-done" type="button" data-i18n="sponsorClose">关闭</button>
       </div>

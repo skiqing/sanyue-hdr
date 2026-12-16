@@ -1,3 +1,4 @@
+/*! 卅月 HDR (HDR Vision) · Copyright (c) 2026 卅月 · All Rights Reserved · MIT License · https://skiqing.github.io/sanyue-hdr/ */
 /**
  * 设置单一来源（Phase 0 / P0-2）
  *

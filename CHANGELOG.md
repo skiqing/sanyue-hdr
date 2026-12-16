@@ -8,6 +8,33 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [2.2.20] — 2026-12-17
+
+加强插件内版权保护，并在插件内明确注明「永久免费使用」。
+
+### 改动
+
+- **弹窗首屏「永久免费使用」提示条（`popup.html` / `popup.css`）**：头部下方新增
+  常驻胶囊提示「永久免费使用 · 全部功能开放，赞赏完全自愿」，避免把赞赏误解为
+  付费或功能锁；文案随语言切换（`freeBanner`）。
+- **页脚版权 / 许可行（`popup.html` / `popup.css` / `popup.js`）**：弹窗底部新增
+  「版权所有 © 2026 卅月 · 卅月 HDR · 保留署名与许可声明」+「永久免费使用 ·
+  赞赏完全自愿 · MIT 许可 · 版本号」；版本号由脚本从 `manifest` 注入，避免写死漂移。
+- **赞赏弹层声明（`popup.html`）**：新增「永久免费使用 · 赞赏完全自愿，不影响任何
+  功能」徽标与版权行；说明文案同步改写为「永久免费使用……完全自愿」。
+- **源码版权横幅**：全部运行时源码文件（content / shared / background / popup
+  的 JS、`popup.css`、`popup.html`）文件头统一添加
+  `Copyright (c) 2026 卅月 · All Rights Reserved · MIT License` 横幅。
+- **元数据与分发**：`manifest.json` 增加 `homepage_url`；`tools/pack.js`
+  `RUNTIME_FILES` 纳入 `LICENSE`，扩展包随附 MIT 许可与版权声明。
+- **文档同步**：README 开头与「许可与版权」段、项目主页 `docs/index.html`
+  徽章 / 页脚 / 赞赏弹层同步注明永久免费与版权归属。
+- **多语言与测试**：新增 `freeBanner` / `footerCopyright` / `footerFree` /
+  `footerLicense` / `sponsorFree` / `sponsorCopyright` 6 个文案（zh_CN / en）；
+  新增 `tools/test/copyright.test.js`（8 条）。
+
+---
+
 ## [2.2.19] — 2026-12-17
 
 插件弹窗（插件页面）新增赞助入口：右上角「♥ 赞赏」徽章 + 支付宝赞赏码弹层。

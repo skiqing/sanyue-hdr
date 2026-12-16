@@ -1,3 +1,4 @@
+/*! 卅月 HDR (HDR Vision) · Copyright (c) 2026 卅月 · All Rights Reserved · MIT License · https://skiqing.github.io/sanyue-hdr/ */
 'use strict';
 // HDR Vision — controller.js（从 content-script.js 拆出，Phase 3 / P3-4）
 

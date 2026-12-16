@@ -1,3 +1,4 @@
+/*! 卅月 HDR (HDR Vision) · Copyright (c) 2026 卅月 · All Rights Reserved · MIT License · https://skiqing.github.io/sanyue-hdr/ */
 /* ============================================================
    卅月 HDR · Popup 样式
    设计基准（1.2.42 深色重构）：
@@ -204,6 +205,87 @@ body::-webkit-scrollbar-thumb {
   color: var(--text-secondary);
   text-align: center;
   text-wrap: balance;
+}
+
+/* ★ 2.2.20：永久免费声明 + 版权页脚 */
+.free-banner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin: 0 0 var(--sp-3);
+  padding: 6px var(--sp-2);
+  border: 1px solid rgba(20, 184, 166, 0.35);
+  border-radius: var(--r-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  line-height: 1.35;
+  text-align: center;
+}
+
+.free-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #062a26;
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.app-footer {
+  margin-top: var(--sp-4);
+  padding: var(--sp-3) 0 2px;
+  border-top: 1px solid var(--border);
+  text-align: center;
+  color: var(--text-muted);
+  font-size: var(--fs-xs);
+  line-height: 1.6;
+}
+
+.footer-copy {
+  color: var(--text-secondary);
+  font-size: var(--fs-sm);
+}
+
+.footer-meta {
+  margin-top: 2px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.footer-sep {
+  opacity: 0.5;
+}
+
+.sponsor-free {
+  margin: 0 0 var(--sp-2);
+  padding: 5px var(--sp-2);
+  border: 1px solid rgba(20, 184, 166, 0.35);
+  border-radius: var(--r-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  text-align: center;
+  line-height: 1.4;
+}
+
+.sponsor-copy {
+  margin-top: var(--sp-3);
+  font-size: var(--fs-xs);
+  color: var(--text-muted);
+  text-align: center;
+  line-height: 1.5;
 }
 
 /* ===== 通用容器 ===== */

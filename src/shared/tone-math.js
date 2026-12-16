@@ -1,3 +1,4 @@
+/*! 卅月 HDR (HDR Vision) · Copyright (c) 2026 卅月 · All Rights Reserved · MIT License · https://skiqing.github.io/sanyue-hdr/ */
 /**
  * 色调数学：由「目标白点 / 目标中调」反解曲线参数。
  *

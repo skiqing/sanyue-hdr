@@ -1,3 +1,4 @@
+/*! 卅月 HDR (HDR Vision) · Copyright (c) 2026 卅月 · All Rights Reserved · MIT License · https://skiqing.github.io/sanyue-hdr/ */
 (function () {
   'use strict';
 
@@ -105,6 +106,9 @@
     sponsorClose: document.getElementById('sponsor-close'),
     sponsorDone: document.getElementById('sponsor-done'),
     sponsorQr: document.querySelector('.sponsor-qr'),
+
+    // ★ 2.2.20：页脚版本号（版权/许可声明行）
+    footerVersion: document.getElementById('footer-version'),
 
     exposure: document.getElementById('exposure'),
     exposureValue: document.getElementById('exposure-value'),
@@ -295,6 +299,10 @@
     }
     if (el.sponsorQr) {
       el.sponsorQr.alt = t('sponsorQrAlt', '支付宝赞赏码');
+    }
+    // ★ 2.2.20：页脚版本号从 manifest 注入，避免 HTML 里写死版本漂移
+    if (el.footerVersion) {
+      el.footerVersion.textContent = EXT_VERSION ? 'v' + EXT_VERSION : '';
     }
   }
 

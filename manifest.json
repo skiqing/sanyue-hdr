@@ -41,6 +41,7 @@
    "default_locale": "zh_CN",
    "minimum_chrome_version": "116",
    "description": "__MSG_extensionDescription__",
+   "homepage_url": "https://skiqing.github.io/sanyue-hdr/",
    "host_permissions": [
       "<all_urls>"
    ],
@@ -56,7 +57,7 @@
       "storage",
       "tabs"
    ],
-   "version": "2.2.19",
+   "version": "2.2.20",
    "web_accessible_resources": [
       {
          "resources": [

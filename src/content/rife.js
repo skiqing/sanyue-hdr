@@ -1,3 +1,4 @@
+/*! 卅月 HDR (HDR Vision) · Copyright (c) 2026 卅月 · All Rights Reserved · MIT License · https://skiqing.github.io/sanyue-hdr/ */
 // ★ 阶段 4：RIFE v7-small 帧插值集成（framegen runtime）
 //   依赖：rife-rt.js（已去掉 export，作为普通脚本加载）
 //   权重：weights/rt_v7s.bin + weights/rt_v7s.json（打包进扩展）

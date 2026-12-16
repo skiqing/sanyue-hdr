@@ -1500,8 +1500,8 @@
       "message": "赞赏支持"
    },
    "sponsorDesc": {
-      "description": "Popup sponsor dialog description (2.2.19)",
-      "message": "卅月 HDR 由个人免费维护。如果它让你的观影体验更好，欢迎扫码赞赏支持，金额随意。"
+      "description": "Popup sponsor dialog description (2.2.19; 2.2.20 free-forever wording)",
+      "message": "卅月 HDR 永久免费使用，全部功能开放、无付费墙。如果它让你的观影体验更好，欢迎扫码赞赏支持，完全自愿、金额随意。"
    },
    "sponsorHint": {
       "description": "Popup sponsor dialog hint (2.2.19)",
@@ -1518,5 +1518,29 @@
    "sponsorCloseLabel": {
       "description": "Popup sponsor dialog close icon aria-label (2.2.19)",
       "message": "关闭"
+   },
+   "freeBanner": {
+      "description": "Popup top permanent-free banner (2.2.20)",
+      "message": "永久免费使用 · 全部功能开放，赞赏完全自愿"
+   },
+   "footerCopyright": {
+      "description": "Popup footer copyright notice (2.2.20)",
+      "message": "版权所有 © 2026 卅月 · 卅月 HDR · 保留署名与许可声明"
+   },
+   "footerFree": {
+      "description": "Popup footer permanent-free notice (2.2.20)",
+      "message": "永久免费使用 · 赞赏完全自愿"
+   },
+   "footerLicense": {
+      "description": "Popup footer license notice (2.2.20)",
+      "message": "MIT 许可"
+   },
+   "sponsorFree": {
+      "description": "Sponsor dialog permanent-free badge (2.2.20)",
+      "message": "永久免费使用 · 赞赏完全自愿，不影响任何功能"
+   },
+   "sponsorCopyright": {
+      "description": "Sponsor dialog copyright line (2.2.20)",
+      "message": "版权所有 © 2026 卅月 · 卅月 HDR"
    }
 }

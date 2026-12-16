@@ -1500,8 +1500,8 @@
       "message": "Support this project"
    },
    "sponsorDesc": {
-      "description": "Popup sponsor dialog description (2.2.19)",
-      "message": "Sanyue HDR is maintained for free by one person. If it improves your viewing experience, feel free to scan and tip any amount."
+      "description": "Popup sponsor dialog description (2.2.19; 2.2.20 free-forever wording)",
+      "message": "Sanyue HDR is permanently free to use — every feature is unlocked, with no paywall. If it improves your viewing experience, feel free to scan and tip any amount; it is entirely optional."
    },
    "sponsorHint": {
       "description": "Popup sponsor dialog hint (2.2.19)",
@@ -1518,5 +1518,29 @@
    "sponsorCloseLabel": {
       "description": "Popup sponsor dialog close icon aria-label (2.2.19)",
       "message": "Close"
+   },
+   "freeBanner": {
+      "description": "Popup top permanent-free banner (2.2.20)",
+      "message": "Permanently free · All features unlocked, tips optional"
+   },
+   "footerCopyright": {
+      "description": "Popup footer copyright notice (2.2.20)",
+      "message": "Copyright © 2026 Shanyue · Sanyue HDR · Attribution and license notice must be retained"
+   },
+   "footerFree": {
+      "description": "Popup footer permanent-free notice (2.2.20)",
+      "message": "Permanently free · Tips optional"
+   },
+   "footerLicense": {
+      "description": "Popup footer license notice (2.2.20)",
+      "message": "MIT License"
+   },
+   "sponsorFree": {
+      "description": "Sponsor dialog permanent-free badge (2.2.20)",
+      "message": "Permanently free · Tips optional, nothing locked"
+   },
+   "sponsorCopyright": {
+      "description": "Sponsor dialog copyright line (2.2.20)",
+      "message": "Copyright © 2026 Shanyue · Sanyue HDR"
    }
 }
