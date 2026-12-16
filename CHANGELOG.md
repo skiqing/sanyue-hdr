@@ -8,6 +8,27 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [2.2.12] — 2026-12-16
+
+RIFE 多相位生成提交路径优化（GPU 占用/吞吐分析里的 C1）：把「一次 trunk + 每个
+相位 head + 计时 resolve」从 2+N+1 次队列提交合并为**单次 submit**。
+
+### 性能
+
+- **多相位生成单次 submit（`rife-rt.js` `runPairMultiTimed` / `runPairMulti`）**：
+  trunk 与全部相位 head 录进同一个 command encoder、一次 `queue.submit` 提交。
+  2.5×/3×/4× 每对源帧的提交次数由 4–6 次降到 1 次，减少 Windows/D3D12 的
+  提交边界与渲染进程↔GPU 进程往返，降低生成侧 CPU 占用与尾延迟。pass 级时间戳
+  仍夹住 trunk 首 pass 与最后一个 head 的 pass，`gpuMs` 探针口径不变。
+- **FiLM 参数按相位隔离**：每个相位持有独立参数缓冲 `filmBufs[phase]` 及对应
+  绑定组（f16 融合 cb6 与非 f16 独立 film pass 两路），单次 submit 内各相位的
+  `t` 互不覆盖；写入按 (相位, t) 缓存，不再依赖「每次 head 提交前重写共享
+  `filmBuf`」的时序。
+- 单相位路径（`runPair` / `runPairTimed` / `runT`）行为不变；数值门禁多相位等价
+  `multi max=0.0/255 · timed max=0.0/255`，720p 性能回归与调优探针照常通过。
+
+---
+
 ## [2.2.11] — 2026-12-16
 
 修复帧混合（blend）重影与后台空跑：旧实现无条件把上一帧与当前帧 50/50 叠加，

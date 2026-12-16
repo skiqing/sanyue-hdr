@@ -1910,12 +1910,20 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
   // tfact-only state: trunk feature buffer + FiLM params (tiny t-MLP runs in JS).
   // With f16 the FiLM affine is fused into cb6's tile load (pConvB6) - the
   // standalone film pass exists only on the non-f16 fallback.
+  // ★ 2.2.12（C1）：FiLM 参数按相位槽位各持一份缓冲（filmBufs[MAXT]）——
+  //   runPairMultiTimed 把 trunk + 全部相位 head 合进同一次 submit 后，旧实现
+  //   共享单个 filmBuf、在每次 head 提交前重写，合并后各相位会读到同一份 t 参数。
+  //   这里给每个相位固定缓冲 + 对应绑定组，写入按 (相位, t) 缓存，不再依赖
+  //   「每次 submit 之间重写」的时序。
   const hbuf = tfact ? bufBytes(C2 * H16 * W16 * (useF16 ? 2 : 4)) : null;
-  const filmBuf = tfact ? buf(2 * C2) : null;
+  const filmBufs = tfact ? Array.from({ length: MAXT }, () => buf(2 * C2)) : null;
   const pFilm = tfact && !useF16 ? pipe(wgslFilm(C2, H16 * W16, useF16)) : null;
-  let bgFilm = null, filmW = null;
+  let bgFilm = null, bgFilms = null, filmW = null;
   if (tfact) {
-    if (pFilm) bgFilm = bg(pFilm, [hbuf, filmBuf, f16b]); // cb6 reads f16b in the new chain
+    if (pFilm) { // 非 f16 回退：独立 film pass 也按相位隔离参数缓冲
+      bgFilms = filmBufs.map((fb) => bg(pFilm, [hbuf, fb, f16b]));
+      bgFilm = bgFilms[0]; // cb6 reads f16b in the new chain
+    }
     const f32 = (name) => {
       const m = weightsManifest[name];
       return new Float32Array(weightsBin, m.offset * 4, m.shape.reduce((a, b) => a * b, 1));
@@ -2003,6 +2011,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
   const bgConv0b = bg(pConv0b, [f8, s2V4 ? cbPack4s2('block0.conv0.1.0.weight')
     : cbW('block0.conv0.1.0.weight', s2W4), wbuf['block0.conv0.1.0.bias'], wbuf['block0.conv0.1.1.weight'], f16r]);
   const bgB = [];
+  const bgB6s = []; // ★ 2.2.12（C1）：按相位绑定的 cb6 绑定组（各自 FiLM 缓冲）
   {
     let cbSrc = f16r, cbDst = f16a;
     for (let i = 0; i < 8; i++) {
@@ -2012,10 +2021,19 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
       let s2 = cbSrc, d2 = cbDst;
       if (tfact && i === 5) d2 = hbuf;             // trunk stash
       if (tfact && i === 6) {
-        if (useF16) { s2 = hbuf; p = pConvB6; extra = [filmBuf]; } // FiLM fused on load
+        if (useF16) { s2 = hbuf; p = pConvB6; extra = [filmBufs[0]]; } // FiLM fused on load
         else { s2 = f16b; }                        // fallback: film pass fills f16b
       }
-      bgB.push({ p, g: bg(p, [s2, v4Tuned ? cbPack4(wn) : cbW(wn), wbuf[bn], wbuf[an], d2, ...extra]) });
+      // 权重包只做一次（cbPack4/cbW 会消费 wbuf[name]，重复调用拿不到原缓冲）
+      const cbWt = v4Tuned ? cbPack4(wn) : cbW(wn);
+      const g = bg(p, [s2, cbWt, wbuf[bn], wbuf[an], d2, ...extra]);
+      bgB.push({ p, g });
+      if (tfact && useF16 && i === 6) {
+        bgB6s.push(g); // 相位 0 复用上面这份
+        for (let k = 1; k < MAXT; k++) {
+          bgB6s.push(bg(pConvB6, [s2, cbWt, wbuf[bn], wbuf[an], d2, filmBufs[k]]));
+        }
+      }
       if (i === 0) { cbSrc = f16a; cbDst = f16b; }
       else { [cbSrc, cbDst] = [cbDst, cbSrc]; }
     }
@@ -2093,8 +2111,8 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     if (!tfact) return 'profileT: tfact weights only';
     if (!device.features.has('timestamp-query')) return 'no timestamp-query feature';
     const tp = texPrepBgs(texA, texB);
-    device.queue.writeBuffer(filmBuf, 0, filmParams(t));
-    lastFilmT = t;
+    device.queue.writeBuffer(filmBufs[0], 0, filmParams(t));
+    filmTByPhase[0] = t;
     const stages = [];
     const st = (name, fn) => stages.push([name, fn]);
     if (sdiff) st('diff', (p) => { p.setPipeline(pDiff); p.setBindGroup(0, tp.diff); p.dispatchWorkgroups(gx(w), gx(h)); });
@@ -2246,8 +2264,17 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
   // the WHOLE batch on the GPU. prepPair + runT let the caller submit each mid
   // just-in-time so present blits interleave with computes - the required
   // presentation delay shrinks from ~2x batch time to ~one mid time.
+  // ---- multi-mid recording (★ 2.2.12 C1) ----
+  // 旧「lazy per-mid」口径（prepPair 提交一次 + 每个相位 runT 各提交一次）在
+  // 扩展的呈现链路里没有收益：呈现 blit 不会插到 trunk 与 head 之间（生成
+  // 与呈现由 video.js 分两处调度，同队列 FIFO 天然保证 mid 先算完再画）。
+  // 现在 runPairMulti/Timed 把 trunk + 全部相位 head 录进同一个 encoder、一次
+  // submit —— 多相位从 2+N+1 次 submit 降到 1 次，省去 Windows/D3D12 的提交
+  // 边界与渲染进程↔GPU 进程往返；各相位 FiLM 参数走独立 filmBufs[相位]，
+  // 单 submit 内互不覆盖（见 recordHead 的 phase 参数）。
   let curPrep = null;
-  let lastFilmT = NaN; // filmBuf holds this t's params; x2 runs hit 0.5 every mid
+  // filmBufs[i] 当前装的是哪个 t 的参数（按相位缓存，t 相同不重复写）
+  const filmTByPhase = tfact ? new Float64Array(MAXT).fill(NaN) : null;
   // trunk recording (no submit): runPair records trunk + head into ONE encoder
   // so a half-speed mid costs ONE queue submit instead of two
   function recordTrunk(a, b, enc, tsBegin) {
@@ -2291,14 +2318,20 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
   }
   // head recording (no submit): the per-mid FiLM + convblocks 6,7 + deconv +
   // refine + flow. runT wraps it in its own submit; runPair shares ONE submit
-  // with the trunk (half-speed path).
-  function recordHead(t, outTex, enc, tsEnd) {
+  // with the trunk (half-speed path). phase: 本次 head 的 FiLM 参数槽位
+  // （多相位合并单 submit 时由调用方给 0..ts.length-1；单相位缺省 0）。
+  function recordHead(t, outTex, enc, tsEnd, phase = 0) {
     if (!curPrep) throw new Error('runT before prepPair');
     if (!textureOutput) throw new Error('runT: texture-output mode only');
+    const ph = (phase > 0 && phase < MAXT) ? phase : 0;
     // tsEnd: {querySet, idx} — 在 head 最后一个 compute pass 写入结束时间戳（runPairTimed）
     if (tfact) {
       // per-mid: FiLM(t) + convblocks 6,7 (+feat0 residual) + deconv + flow
-      if (t !== lastFilmT) { device.queue.writeBuffer(filmBuf, 0, filmParams(t)); lastFilmT = t; }
+      // ★ C1：按相位写入各自缓冲（合并单 submit 后各 head 读到的必须是自己的 t）
+      if (t !== filmTByPhase[ph]) {
+        device.queue.writeBuffer(filmBufs[ph], 0, filmParams(t));
+        filmTByPhase[ph] = t;
+      }
       if (statBuf) enc.clearBuffer(statBuf); // static probe slot reset per mid
       if (rSparse) { // stats/args reset per mid; the residual texture clears via
         // the render-pass fast path (the old clearBuffer moved 691KB per mid)
@@ -2311,10 +2344,10 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
         ? enc.beginComputePass({ timestampWrites: { querySet: tsEnd.querySet, endOfPassWriteIndex: tsEnd.idx } })
         : enc.beginComputePass();
       if (pFilm) { // non-f16 fallback; with f16 the FiLM affine rides cb6's tile load
-        pass.setPipeline(pFilm); pass.setBindGroup(0, bgFilm);
+        pass.setPipeline(pFilm); pass.setBindGroup(0, bgFilms ? bgFilms[ph] : bgFilm);
         pass.dispatchWorkgroups(Math.ceil((C2 * H16 * W16) / 256));
       }
-      pass.setPipeline(bgB[6].p); pass.setBindGroup(0, bgB[6].g); pass.dispatchWorkgroups(cbX, cbY, cbZ);
+      pass.setPipeline(bgB[6].p); pass.setBindGroup(0, bgB6s.length ? bgB6s[ph] : bgB[6].g); pass.dispatchWorkgroups(cbX, cbY, cbZ);
       pass.setPipeline(bgB[7].p); pass.setBindGroup(0, bgB[7].g); pass.dispatchWorkgroups(cbX, cbY, cbZ);
       pass.setPipeline(pDeconv); pass.setBindGroup(0, bgDeconv); pass.dispatchWorkgroups(gx(W8), gx(H8));
       if (pStat) { // static-scene probe: max |flow| of THIS mid, read back for the NEXT
@@ -2434,13 +2467,31 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
   }
 
   // ★ 2.2.8：多相位一次 trunk + 每相位一个 head（t-factored 图 trunk 与 t 无关）。
-  //   filmBuf 是共享 uniform，必须在每次 head 提交前写入该相位的 FiLM 参数 ——
-  //   逐个 runT 提交（队列顺序保证每次提交读到对应的 writeBuffer）。
-  function runPairMulti(a, b, ts, outTexs) {
+  // ★ 2.2.12（C1）：trunk + 全部相位 head 录进同一个 encoder、只 submit 一次
+  //   （旧实现 trunk 一次 + 每相位 head 各一次 + resolve 一次 = 2+N+1 次 submit）。
+  //   各相位 FiLM 参数写入各自 filmBufs[phase]，单 submit 内互不覆盖；跨 pass 的
+  //   读写顺序由同一 encoder 内 compute pass 边界保证（与原逐次提交等价）。
+  // 返回单次 submit 的辅助函数：timed 时在 trunk 首 pass 写开始时间戳、最后一个
+  // head 的 pass 写结束时间戳，并在同一 encoder 末尾 resolve + 拷贝到 slot.buf。
+  function recordMulti(a, b, ts, outTexs, timedSlot, tsEndTs) {
     if (!textureInput) throw new Error('runPairMulti: texture-input mode only');
     if (!textureOutput) throw new Error('runPairMulti: texture-output mode only');
-    prepPair(a, b);
-    for (let i = 0; i < ts.length; i++) runT(ts[i], outTexs[i]);
+    if (ts.length > MAXT) throw new Error('runPairMulti: too many timesteps');
+    const enc = device.createCommandEncoder();
+    recordTrunk(a, b, enc, tsEndTs ? { querySet: tqSet, idx: 0 } : null);
+    for (let i = 0; i < ts.length; i++) {
+      const end = (tsEndTs && i === ts.length - 1) ? { querySet: tqSet, idx: 1 } : null;
+      recordHead(ts[i], outTexs[i], enc, end, i);
+    }
+    if (timedSlot) {
+      enc.resolveQuerySet(tqSet, 0, 2, tqResolve, 0);
+      enc.copyBufferToBuffer(tqResolve, 0, timedSlot.buf, 0, 16);
+    }
+    device.queue.submit([enc.finish()]);
+  }
+
+  function runPairMulti(a, b, ts, outTexs) {
+    recordMulti(a, b, ts, outTexs, null, false);
   }
 
   function runPairMultiTimed(a, b, ts, outTexs) {
@@ -2456,19 +2507,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     }
     slot.busy = true;
     try {
-      const encT = device.createCommandEncoder();
-      recordTrunk(a, b, encT, { querySet: tqSet, idx: 0 });
-      device.queue.submit([encT.finish()]);
-      for (let i = 0; i < ts.length; i++) {
-        const enc = device.createCommandEncoder();
-        if (i === ts.length - 1) recordHead(ts[i], outTexs[i], enc, { querySet: tqSet, idx: 1 });
-        else recordHead(ts[i], outTexs[i], enc);
-        device.queue.submit([enc.finish()]);
-      }
-      const encR = device.createCommandEncoder();
-      encR.resolveQuerySet(tqSet, 0, 2, tqResolve, 0);
-      encR.copyBufferToBuffer(tqResolve, 0, slot.buf, 0, 16);
-      device.queue.submit([encR.finish()]);
+      recordMulti(a, b, ts, outTexs, slot, true);
     } catch (e) {
       slot.busy = false;
       throw e;
