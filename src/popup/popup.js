@@ -99,6 +99,13 @@
     recommendedCancel: document.getElementById('recommended-cancel'),
     recommendedClose: document.getElementById('recommended-close'),
 
+    // ★ 2.2.19：插件页赞助入口
+    sponsorOpen: document.getElementById('sponsor-open'),
+    sponsorModal: document.getElementById('sponsor-modal'),
+    sponsorClose: document.getElementById('sponsor-close'),
+    sponsorDone: document.getElementById('sponsor-done'),
+    sponsorQr: document.querySelector('.sponsor-qr'),
+
     exposure: document.getElementById('exposure'),
     exposureValue: document.getElementById('exposure-value'),
     saturation: document.getElementById('saturation'),
@@ -281,6 +288,13 @@
     });
     if (el.recommendedClose) {
       el.recommendedClose.setAttribute('aria-label', t('recommendedCloseLabel', '关闭'));
+    }
+    // ★ 2.2.19：赞助弹层的无障碍文案 / 二维码 alt 随语言切换
+    if (el.sponsorClose) {
+      el.sponsorClose.setAttribute('aria-label', t('sponsorCloseLabel', '关闭'));
+    }
+    if (el.sponsorQr) {
+      el.sponsorQr.alt = t('sponsorQrAlt', '支付宝赞赏码');
     }
   }
 
@@ -719,6 +733,32 @@
     if (el.applyRecommendedBtn) {
       el.applyRecommendedBtn.setAttribute('aria-expanded', 'false');
       el.applyRecommendedBtn.focus();
+    }
+  }
+
+  // ★ 2.2.19：赞赏支持弹层开合（与推荐弹层相同的模态语义：锁定底层 + 焦点归还）
+  function openSponsorDialog() {
+    if (!el.sponsorModal) return;
+    el.sponsorModal.hidden = false;
+    document.body.classList.add('modal-open');
+    const appRoot = document.querySelector('.app');
+    if (appRoot) appRoot.inert = true;
+    if (el.sponsorOpen) el.sponsorOpen.setAttribute('aria-expanded', 'true');
+    requestAnimationFrame(() => {
+      if (el.sponsorModal.hidden) return;
+      if (el.sponsorClose) el.sponsorClose.focus();
+    });
+  }
+
+  function closeSponsorDialog() {
+    if (!el.sponsorModal || el.sponsorModal.hidden) return;
+    el.sponsorModal.hidden = true;
+    document.body.classList.remove('modal-open');
+    const appRoot = document.querySelector('.app');
+    if (appRoot) appRoot.inert = false;
+    if (el.sponsorOpen) {
+      el.sponsorOpen.setAttribute('aria-expanded', 'false');
+      el.sponsorOpen.focus();
     }
   }
 
@@ -1445,6 +1485,38 @@
         const first = focusable[0];
         const last = focusable[focusable.length - 1];
         if (!el.recommendedModal.contains(document.activeElement)) {
+          e.preventDefault();
+          first.focus();
+        } else if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      });
+    }
+    // ★ 2.2.19：赞助入口（点击徽章开弹层；遮罩 / Esc / 关闭按钮退出；Tab 圈在弹层内）
+    if (el.sponsorModal) {
+      if (el.sponsorOpen) el.sponsorOpen.addEventListener('click', openSponsorDialog);
+      if (el.sponsorClose) el.sponsorClose.addEventListener('click', closeSponsorDialog);
+      if (el.sponsorDone) el.sponsorDone.addEventListener('click', closeSponsorDialog);
+      el.sponsorModal.addEventListener('click', (e) => {
+        if (e.target === el.sponsorModal) closeSponsorDialog();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (el.sponsorModal.hidden) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          closeSponsorDialog();
+          return;
+        }
+        if (e.key !== 'Tab') return;
+        const focusable = [...el.sponsorModal.querySelectorAll('button:not([disabled])')];
+        if (!focusable.length) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (!el.sponsorModal.contains(document.activeElement)) {
           e.preventDefault();
           first.focus();
         } else if (e.shiftKey && document.activeElement === first) {

@@ -38,6 +38,7 @@ const RUNTIME_FILES = [
   'src/content/managers.js', 'src/content/controller.js',
   'src/content/weights/rt_v7s.bin', 'src/content/weights/rt_v7s.json',
   'src/popup/popup.html', 'src/popup/popup.css', 'src/popup/popup.js',
+  'src/popup/sponsor-alipay.png',
 ];
 
 function crc32(buf) {

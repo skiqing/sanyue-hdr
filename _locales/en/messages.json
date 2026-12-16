@@ -1490,5 +1490,33 @@
    "targetWhiteClamped": {
       "description": "Popup UI text (1.3.30 i18n)",
       "message": " (clamped)"
+   },
+   "sponsorBadge": {
+      "description": "Popup sponsor entry badge (2.2.19)",
+      "message": "♥ Sponsor"
+   },
+   "sponsorTitle": {
+      "description": "Popup sponsor dialog title (2.2.19)",
+      "message": "Support this project"
+   },
+   "sponsorDesc": {
+      "description": "Popup sponsor dialog description (2.2.19)",
+      "message": "Sanyue HDR is maintained for free by one person. If it improves your viewing experience, feel free to scan and tip any amount."
+   },
+   "sponsorHint": {
+      "description": "Popup sponsor dialog hint (2.2.19)",
+      "message": "Open Alipay → Scan → pick this QR code from your album. Thanks for every bit of support ♥"
+   },
+   "sponsorQrAlt": {
+      "description": "Popup sponsor QR code alt text (2.2.19)",
+      "message": "Alipay reward QR code"
+   },
+   "sponsorClose": {
+      "description": "Popup sponsor dialog close button (2.2.19)",
+      "message": "Close"
+   },
+   "sponsorCloseLabel": {
+      "description": "Popup sponsor dialog close icon aria-label (2.2.19)",
+      "message": "Close"
    }
 }

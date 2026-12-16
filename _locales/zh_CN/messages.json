@@ -1490,5 +1490,33 @@
    "targetWhiteClamped": {
       "description": "Popup UI text (1.3.30 i18n)",
       "message": "（已收敛）"
+   },
+   "sponsorBadge": {
+      "description": "Popup sponsor entry badge (2.2.19)",
+      "message": "♥ 赞赏"
+   },
+   "sponsorTitle": {
+      "description": "Popup sponsor dialog title (2.2.19)",
+      "message": "赞赏支持"
+   },
+   "sponsorDesc": {
+      "description": "Popup sponsor dialog description (2.2.19)",
+      "message": "卅月 HDR 由个人免费维护。如果它让你的观影体验更好，欢迎扫码赞赏支持，金额随意。"
+   },
+   "sponsorHint": {
+      "description": "Popup sponsor dialog hint (2.2.19)",
+      "message": "打开支付宝 → 扫一扫 → 从相册选择这张赞赏码。感谢每一份支持 ♥"
+   },
+   "sponsorQrAlt": {
+      "description": "Popup sponsor QR code alt text (2.2.19)",
+      "message": "支付宝赞赏码"
+   },
+   "sponsorClose": {
+      "description": "Popup sponsor dialog close button (2.2.19)",
+      "message": "关闭"
+   },
+   "sponsorCloseLabel": {
+      "description": "Popup sponsor dialog close icon aria-label (2.2.19)",
+      "message": "关闭"
    }
 }
