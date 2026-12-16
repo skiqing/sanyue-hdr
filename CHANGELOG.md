@@ -8,6 +8,36 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [2.2.13] — 2026-12-16
+
+RIFE 输入取帧去主线程 2D canvas（C2）：从 `<video>` 到 RIFE 输入纹理的转换改由
+GPU 全屏三角重采样 pass 完成，不再经 `drawImage` 光栅化与 canvas 快照上传，也不
+再有每帧的主线程像素缩放。
+
+### 性能
+
+- **GPU 重采样替代 canvas 中转（`shaders.js` `rifeInputShaderCode/Copy`）**：按内容
+  区 `cw×ch` 归一 uv 并 clamp 到边缘，16 对齐补齐的行/列由 uv clamp 精确拉伸末行/
+  末列（旧 canvas 路径的底部拷贝实测与末行最大差 217，新路径与末行完全一致）；
+  `srcScale/srcOffset` 承接源可见区映射，external 补齐行裁切与主管线同口径。
+- **两条输入路径（`video.js` `_copyVideoToRifeTex`）**：首选 `importExternalTexture`
+  零拷贝源 → 重采样 pass；external 管线未就绪或 import 失败时退到 copy 路径
+  （`copyExternalImageToTexture` 到源尺寸 staging 1:1 承接 + `texture_2d` 变体
+  重采样），staging 按尺寸复用、旧纹理等队列静默后释放。参数 UBO 键控写入。
+- **shared 按需编译（`shared-resources.js`）**：external / copy 两个精简 3 项绑定
+  布局与管线，首次取帧触发异步编译（不阻塞主线程），单变体重试上限 2，销毁清理。
+- **实测（同一帧重复 60 次，GPU 队列完成计时）**：720p 1:1 旧 canvas 0.62ms →
+  external 0.24ms；1080p→720p 0.63 → 0.13ms；1440×1080→1440×1088 0.88 → 0.14ms，
+  像素内容与旧 canvas 路径逐位一致（content max=0）。
+- 诊断新增 `rife.input`（`ext` / `copy`），便于真机确认实际取帧路径。
+
+### 兼容性 / 迁移
+
+- 移除 RIFE 输入中转 canvas（`_rifeInputCanvasFor` / `_rifeInputCanvas*`）；旧两段式
+  external copy（含底行拉伸拷贝）不再使用。真机重载扩展后即可生效。
+
+---
+
 ## [2.2.12] — 2026-12-16
 
 RIFE 多相位生成提交路径优化（GPU 占用/吞吐分析里的 C1）：把「一次 trunk + 每个

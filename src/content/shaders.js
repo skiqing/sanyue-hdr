@@ -1490,6 +1490,57 @@ ${outputNoiseFunctions}
 ${makeLocalBaseFn('videoTexture', 'videoSampler')}
 ${videoFragment}`;
 
+// ★ 2.2.13（C2）：RIFE 输入重采样 —— GPU 渲染 pass 替代主线程 2D canvas 中转。
+//   把视频源（external 零拷贝源，或 copy 路径的 staging 纹理）线性采样到 RIFE
+//   输入纹理：内容区 [0,cw)×[0,ch) 铺满，16 对齐补齐的行/列（1080 → 1088）由
+//   uv clamp 到边缘自动「拉伸最后一行/列」—— 与旧 canvas 中转的语义一致，
+//   且不再有主线程 drawImage 光栅化与 canvas 快照上传。
+//   params.content = 内容区像素尺寸（cw, ch）；输出像素坐标除以 content 后
+//   clamp 到 [0,1]，再乘 srcScale + srcOffset 映射到源纹理可见区（补齐行裁切
+//   与主管线同一口径；不含 object-fit —— RIFE 输入始终是完整原始帧）。
+//   两条路径各一份模块：texture_external 只能用 textureSampleBaseClampToEdge，
+//   texture_2d 用 textureSample。vertexMain / fragmentMain 与主管线同名，
+//   check-wgsl 的通用编译循环可直接覆盖。
+const rifeInputShaderBody = (texDecl, sampleExpr) => `
+struct RifeInputParams {
+  contentX: f32,
+  contentY: f32,
+  srcScaleX: f32,
+  srcScaleY: f32,
+  srcOffsetX: f32,
+  srcOffsetY: f32,
+}
+@group(0) @binding(0) var rifeSourceTexture: ${texDecl};
+@group(0) @binding(1) var rifeSourceSampler: sampler;
+@group(0) @binding(2) var<uniform> rifeParams: RifeInputParams;
+
+@vertex
+fn vertexMain(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+  var pos = array<vec2<f32>, 3>(
+    vec2<f32>(-1.0, -1.0),
+    vec2<f32>(3.0, -1.0),
+    vec2<f32>(-1.0, 3.0)
+  );
+  return vec4<f32>(pos[vid], 0.0, 1.0);
+}
+
+@fragment
+fn fragmentMain(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+  let uv = clamp(vec2<f32>(position.x / rifeParams.contentX, position.y / rifeParams.contentY), vec2<f32>(0.0), vec2<f32>(1.0));
+  let srcUv = vec2<f32>(uv.x * rifeParams.srcScaleX + rifeParams.srcOffsetX, uv.y * rifeParams.srcScaleY + rifeParams.srcOffsetY);
+  let color = ${sampleExpr};
+  return vec4<f32>(color.rgb, 1.0);
+}
+`;
+const rifeInputShaderCode = rifeInputShaderBody(
+  'texture_external',
+  'textureSampleBaseClampToEdge(rifeSourceTexture, rifeSourceSampler, srcUv)'
+);
+const rifeInputShaderCopy = rifeInputShaderBody(
+  'texture_2d<f32>',
+  'textureSample(rifeSourceTexture, rifeSourceSampler, srcUv)'
+);
+
 // ★ 1.3.35（D1 v2）：噪声探针 —— 32×32 tile，每像素在源空间采 3×3 luma，
 //   metric = 邻域平均绝对偏差（编码域，写 r 通道；rgba16float 保精度，
 //   8bit 会把 0.5~1.5 码值的干净源读数压成 0/1，阈值区间失真）。

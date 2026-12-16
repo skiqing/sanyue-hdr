@@ -242,6 +242,18 @@ class VideoRenderer {
     this._mainGpuTimes = [];
     // ★ 2.1：RIFE 输入降采样（rifeDownscale 开启时长边降到 720p）
     this._rifeDownscaleFactor = 1;   // 内容宽高 × factor = RIFE 纹理内容区
+    // ★ 2.2.13（C2）：RIFE 输入 GPU 重采样状态（参数缓冲 / 目标 view 缓存 / staging）
+    this._rifeInUbo = null;
+    this._rifeInUboKey = '';
+    this._rifeInUboData = null;
+    this._rifeInputViews = null;
+    this._rifeStageTex = null;
+    this._rifeStageView = null;
+    this._rifeStageTexW = 0;
+    this._rifeStageTexH = 0;
+    this._rifeStageBind = null;
+    this._rifeStageBindTex = null;
+    this._rifeInputPath = '';       // 最近一次取帧实际走的路径（'ext' 零拷贝 / 'copy' staging；诊断）
     this._rifeTierIdx = 0;           // 慢 GPU 自适应阶梯（0=720p/原尺寸 1=480p 2=360p）
     this._rifeContentW = 0;         // 内容在纹理中的实际宽度（UV 修正用）
     this._rifeContentH = 0;         // 内容在纹理中的实际高度（UV 修正用）
@@ -1666,70 +1678,81 @@ class VideoRenderer {
     this._rifeHasPrev = false;   // 尺寸变化后上一帧失效
   }
 
-  // 把 <video> 当前帧拷进 RIFE 输入纹理。跨域等失败返回 false（本帧不生成）。
-  //   源高不是 16 倍数时（1080 → 1088）：external copy 只写可见行，底部
-  //   padH 行用「最后一行拉伸」补齐 —— 直接用 external copy 的 sourceRect，
-  //   不用 copyTextureToTexture（自拷贝/纹理 copy 在不同 Chrome/Dawn 版本
-  //   上校验不一致，曾报 uncaptured error）。
+  // 把 <video> 当前帧写进 RIFE 输入纹理。跨域等失败返回 false（本帧不生成）。
+  // ★ 2.2.13（C2）：不再走主线程 2D canvas 中转（drawImage 光栅化 + canvas 快照上传）。
+  //   改为 GPU 重采样 pass（rifeInputShaderCode / Copy）：
+  //     1) 首选 external 零拷贝源 importExternalTexture（与主管线同源），线性采样
+  //        按内容区 cw×ch 缩放到目标纹理；16 对齐补齐的行/列由 shader 的 uv clamp
+  //        拉伸边缘像素（等价旧的「最后一行拉伸」，不会再留未初始化像素）；
+  //     2) external 管线未就绪或 import 失败 → copy 路径：先 1:1
+  //        copyExternalImageToTexture 到 staging 纹理（源尺寸），再用 copy 变体
+  //        重采样到目标纹理。全程无 canvas、无主线程像素缩放。
   _copyVideoToRifeTex(tex, w, h) {
+    if (!tex || !w || !h) return false;
+    const device = this.device;
+    const shared = this.shared;
+    if (!device || !shared || !shared.sampler) return false;
     try {
-      const texH = this._rifeTexH || h;
-      // ★ 2.2.0（真机取证结论）：绿框（2D drawImage）完整、蓝框（WebGPU
-      //   video 直拷）裁剪 —— WebGPU 的 video→texture 拷贝会应用视频的
-      //   裁剪元数据（cleanAperture/cropRect），2D drawImage 不应用。
-      //   改走 canvas 中转（video → 2D canvas → texture），与用户所见一致。
+      // 内容区：降采样时是 factor 缩放后的 cw×ch，其余列/行由 uv clamp 补齐
       const down = this._rifeDownscaleFactor < 1;
       const cw = down ? (this._rifeContentW || w) : w;
       const ch = down ? (this._rifeContentH || h) : h;
-      if (this._rifeInputCanvasFor(cw, ch)) {
-        this._rifeInputCanvas.getContext('2d').drawImage(this.video, 0, 0, cw, ch);
-        this.device.queue.copyExternalImageToTexture(
-          { source: this._rifeInputCanvas, flipY: false, premultipliedAlpha: false },
-          { texture: tex, premultipliedAlpha: false },
-          [cw, ch]
-        );
-        if (!down && texH > h) {
-          const padH = texH - h;
-          this.device.queue.copyExternalImageToTexture(
-            {
-              source: this._rifeInputCanvas,
-              sourceOriginX: 0, sourceOriginY: h - 1, sourceWidth: w, sourceHeight: 1,
-              flipY: false, premultipliedAlpha: false,
-            },
-            { texture: tex, origin: [0, h, 0], premultipliedAlpha: false },
-            [w, padH]
-          );
+      const targetView = this._rifeInputView(tex);
+      const ubo = this._ensureRifeInputUbo();
+      if (!targetView || !ubo) return false;
+      // 1) external 零拷贝源（与主管线同源：补齐行裁切口径一致）
+      if (this.useExternalTexture) {
+        const pipeline = shared.getRifeInputPipeline(true);
+        if (pipeline) {
+          let ext = null;
+          try { ext = device.importExternalTexture({ source: this.video }); } catch { ext = null; }
+          if (ext) {
+            let sy = 1;
+            let oy = 0;
+            const pad = typeof this._externalPad === 'function' ? this._externalPad() : null;
+            if (pad && pad.measured && (pad.topUV > 0 || pad.bottomUV > 0)) {
+              sy = Math.max(0.01, 1 - pad.topUV - pad.bottomUV);
+              oy = pad.topUV;
+            }
+            this._rifeInputWriteUbo(ubo, cw, ch, 1, sy, 0, oy);
+            const bg = device.createBindGroup({
+              layout: shared.getRifeInputLayout(true),
+              entries: [
+                { binding: 0, resource: ext },
+                { binding: 1, resource: shared.sampler },
+                { binding: 2, resource: { buffer: ubo } },
+              ],
+            });
+            this._rifeInputDraw(pipeline, bg, targetView);
+            this._rifeInputPath = 'ext';
+            return true;
+          }
         }
-        return true;
       }
-      // ★ 2.1：降采样路径 —— external copy 按目标尺寸整体缩放（WebGPU 规范
-      //   允许 external 拷贝缩放），16 补齐行随之缩放填充，不再需要单独
-      //   拉伸最后一行；非降采样路径保持原两段式（可见行 + 底行拉伸）。
-      if (down) {
-        this.device.queue.copyExternalImageToTexture(
-          { source: this.video, flipY: false, premultipliedAlpha: false },
-          { texture: tex, premultipliedAlpha: false },
-          [cw, ch]
-        );
-        return true;
-      }
-      const padH = texH - h;
-      this.device.queue.copyExternalImageToTexture(
+      // 2) copy 路径：staging 1:1 承接当前帧，再按同一管线重采样
+      const pipelineCopy = shared.getRifeInputPipeline(false);
+      if (!pipelineCopy) return false;
+      const stage = this._ensureRifeStage(w, h);
+      if (!stage) return false;
+      device.queue.copyExternalImageToTexture(
         { source: this.video, flipY: false, premultipliedAlpha: false },
-        { texture: tex, premultipliedAlpha: false },
+        { texture: stage.tex, premultipliedAlpha: false },
         [w, h]
       );
-      if (padH > 0) {
-        this.device.queue.copyExternalImageToTexture(
-          {
-            source: this.video,
-            sourceOriginX: 0, sourceOriginY: h - 1, sourceWidth: w, sourceHeight: 1,
-            flipY: false, premultipliedAlpha: false,
-          },
-          { texture: tex, origin: [0, h, 0], premultipliedAlpha: false },
-          [w, padH]
-        );
+      this._rifeInputWriteUbo(ubo, cw, ch, 1, 1, 0, 0);
+      if (!this._rifeStageBind || this._rifeStageBindTex !== stage.tex) {
+        this._rifeStageBind = device.createBindGroup({
+          layout: shared.getRifeInputLayout(false),
+          entries: [
+            { binding: 0, resource: stage.view },
+            { binding: 1, resource: shared.sampler },
+            { binding: 2, resource: { buffer: ubo } },
+          ],
+        });
+        this._rifeStageBindTex = stage.tex;
       }
+      this._rifeInputDraw(pipelineCopy, this._rifeStageBind, targetView);
+      this._rifeInputPath = 'copy';
       return true;
     } catch (e) {
       // ★ 跨域污染（SecurityError）：准入阶段已被 managers 拦下，这里只在
@@ -1745,17 +1768,90 @@ class VideoRenderer {
     }
   }
 
-  // RIFE 输入中转 canvas（按内容尺寸复用；尺寸变化重建）。
-  _rifeInputCanvasFor(w, h) {
-    if (this._rifeInputCanvas && this._rifeInputCanvasW === w && this._rifeInputCanvasH === h) return true;
+  // RIFE 输入目标纹理的 view 缓存（WeakMap：纹理重建自动失效）
+  _rifeInputView(tex) {
+    if (!this._rifeInputViews) this._rifeInputViews = new WeakMap();
+    let view = this._rifeInputViews.get(tex);
+    if (!view) {
+      try {
+        view = tex.createView();
+        this._rifeInputViews.set(tex, view);
+      } catch { return null; }
+    }
+    return view;
+  }
+
+  // RIFE 输入重采样参数缓冲（content 尺寸 + 源 UV 变换，6 个 f32）
+  _ensureRifeInputUbo() {
+    if (this._rifeInUbo) return this._rifeInUbo;
     try {
-      const cvs = document.createElement('canvas');
-      cvs.width = w; cvs.height = h;
-      this._rifeInputCanvas = cvs;
-      this._rifeInputCanvasW = w;
-      this._rifeInputCanvasH = h;
-      return true;
-    } catch { return false; }
+      this._rifeInUbo = this.device.createBuffer({
+        size: 32,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+      this._rifeInUboKey = '';
+      return this._rifeInUbo;
+    } catch { return null; }
+  }
+
+  // 参数不变不重写（绝大多数帧 content/源映射不变）
+  _rifeInputWriteUbo(ubo, cw, ch, sx, sy, ox, oy) {
+    const key = cw + ',' + ch + ',' + sx + ',' + sy + ',' + ox + ',' + oy;
+    if (key === this._rifeInUboKey) return;
+    const data = this._rifeInUboData || (this._rifeInUboData = new Float32Array(8));
+    data[0] = cw; data[1] = ch;
+    data[2] = sx; data[3] = sy;
+    data[4] = ox; data[5] = oy;
+    this.device.queue.writeBuffer(ubo, 0, data);
+    this._rifeInUboKey = key;
+  }
+
+  // 一次全屏三角重采样：源 → 目标 RIFE 输入纹理
+  _rifeInputDraw(pipeline, bindGroup, view) {
+    const device = this.device;
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{
+        view,
+        loadOp: 'clear',
+        storeOp: 'store',
+        clearValue: { r: 0, g: 0, b: 0, a: 1 },
+      }],
+    });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.draw(3);
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+  }
+
+  // copy 路径 staging 纹理（源尺寸 1:1 承接 copyExternalImageToTexture）
+  _ensureRifeStage(w, h) {
+    if (this._rifeStageTex && this._rifeStageTexW === w && this._rifeStageTexH === h) {
+      return { tex: this._rifeStageTex, view: this._rifeStageView };
+    }
+    try {
+      const old = this._rifeStageTex;
+      const tex = this.device.createTexture({
+        size: [w, h, 1],
+        format: 'rgba8unorm',
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
+          GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      this._rifeStageTex = tex;
+      this._rifeStageView = tex.createView();
+      this._rifeStageTexW = w;
+      this._rifeStageTexH = h;
+      this._rifeStageBind = null;
+      this._rifeStageBindTex = null;
+      if (old) {
+        const release = () => { try { old.destroy(); } catch {} };
+        if (this.device && this.device.queue && this.device.queue.onSubmittedWorkDone) {
+          this.device.queue.onSubmittedWorkDone().then(release).catch(release);
+        } else release();
+      }
+      return { tex, view: this._rifeStageView };
+    } catch { return null; }
   }
 
   _swapRifeTextures() {
@@ -2738,6 +2834,8 @@ class VideoRenderer {
           paused: !!this._rifePresentPaused,
           // ★ 2.1：降采样生效时诊断面板标注输入分辨率，便于确认开关真的作用了
           downscale: this._rifeDownscaleFactor < 1 ? '720p' : null,
+          // ★ 2.2.13（C2）：最近一次 RIFE 输入取帧路径（ext=external 零拷贝重采样 / copy=staging 兜底）
+          input: this._rifeInputPath || null,
           gpuMs: times.length ? Math.round((times.reduce((a, b) => a + b, 0) / times.length) * 10) / 10 : null,
           gpuMsMax: times.length ? Math.round(Math.max(...times) * 10) / 10 : null,
           samples: times.length,
@@ -3255,11 +3353,10 @@ class VideoRenderer {
     this._rifeHasPrev = false;
     // ★ 2.2.7：呈现调度/延迟源帧绑定组随状态重置一起清
     this._resetRifePresentationState();
-    // 中转 canvas 按内容尺寸复用，尺寸变了必须重建（否则画布尺寸与
-    // 拷贝目标不匹配 —— drawImage 会静默缩放错内容）
-    this._rifeInputCanvas = null;
-    this._rifeInputCanvasW = 0;
-    this._rifeInputCanvasH = 0;
+    // ★ 2.2.13（C2）：RIFE 输入改 GPU 重采样（无中转 canvas）—— 参数缓冲按
+    //    content/源映射键控，重置时清键强制下一帧重写；无其它需作废的像素资源。
+    this._rifeInUboKey = '';
+    this._rifeInputPath = '';
   }
 
   // ★ 阶段 2：重置降档（换源 / 设置更新时调用）。恢复原值 + 清零计数。
@@ -4123,6 +4220,17 @@ class VideoRenderer {
     this._rifeSlots = [];
     this._rifePairTexB = null;
     this._rifeBgCache = [];
+    // ★ 2.2.13（C2）：RIFE 输入重采样资源（参数缓冲 / staging 纹理 / view 缓存）
+    try { this._rifeInUbo?.destroy(); } catch {}
+    try { this._rifeStageTex?.destroy(); } catch {}
+    this._rifeInUbo = null;
+    this._rifeStageTex = null;
+    this._rifeStageView = null;
+    this._rifeStageTexW = 0;
+    this._rifeStageTexH = 0;
+    this._rifeStageBind = null;
+    this._rifeStageBindTex = null;
+    this._rifeInputViews = null;
     const releaseRifeTexs = () => {
       for (const t of rifeTexs) { try { t.destroy(); } catch {} }
     };

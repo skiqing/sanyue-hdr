@@ -543,7 +543,8 @@ test('P3-3：死代码已清理', () => {
 
 test('P3-1 / P3-2：fragment 与 uniform/LUT 单一来源', () => {
   // 1.3.6：金字塔 pass 移除后只剩 videoFragment + image 两份入口
-  assert.equal((content.match(/fn fragmentMain\(/g) || []).length, 2, 'videoFragment + image pass');
+  // 2.2.13（C2）：RIFE 输入重采样模板再加 1 份（external/copy 两变体共用同一模板体）→ 3
+  assert.equal((content.match(/fn fragmentMain\(/g) || []).length, 3, 'videoFragment + image pass + rife input');
   assert.equal((content.match(/\$\{videoFragment\}/g) || []).length, 2);
   const fields = content.match(/const UNIFORM_FIELDS = \[([\s\S]*?)\];/)[1];
   // 1.3.32：删掉 legacy 曲线的四个字段（bt2446aBoost/pHDR/logPHDR/midToneLift），48 → 44。
@@ -755,6 +756,9 @@ test('P4-1 行为：shared 只编译首选路径，另一条按需补建', async
     // 1.3.35（D1 v2）：噪声探针模块（P4-1 的 mock 构造 SharedVideoResources 需要）
     noiseProbeShaderCode: '',
     noiseProbeShaderCodeCopy: '',
+    // 2.2.13（C2）：RIFE 输入重采样模块
+    rifeInputShaderCode: '',
+    rifeInputShaderCopy: '',
     HDR_DISPLAY_AVAILABLE: false,
     invalidPipelines: new WeakSet(),
     reportGpuSetupError() {},

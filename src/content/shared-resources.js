@@ -19,6 +19,11 @@ class SharedVideoResources {
     this.noiseShaderModuleCopy = device.createShaderModule({ code: noiseProbeShaderCodeCopy });
     reportShaderErrors(this.noiseShaderModuleExt, 'noise/ext');
     reportShaderErrors(this.noiseShaderModuleCopy, 'noise/copy');
+    // ★ 2.2.13（C2）：RIFE 输入重采样模块（external 零拷贝源 / copy 路径 staging 纹理）
+    this.shaderModuleRifeExt = device.createShaderModule({ code: rifeInputShaderCode });
+    this.shaderModuleRifeCopy = device.createShaderModule({ code: rifeInputShaderCopy });
+    reportShaderErrors(this.shaderModuleRifeExt, 'rife-input/ext');
+    reportShaderErrors(this.shaderModuleRifeCopy, 'rife-input/copy');
 
     this.sampler = device.createSampler({
       magFilter: 'linear',
@@ -59,6 +64,35 @@ class SharedVideoResources {
     this.pipelineLayoutCopy = device.createPipelineLayout({
       bindGroupLayouts: [this.bindGroupLayoutCopy],
     });
+
+    // ★ 2.2.13（C2）：RIFE 输入重采样专用极简布局（0=源纹理/external，1=采样器，2=参数）。
+    //   不复用主管线 6 项布局：参数结构不同且只需 3 项。
+    this.rifeInputLayoutExt = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, externalTexture: {} },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      ],
+    });
+    this.rifeInputLayoutCopy = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+      ],
+    });
+    this.rifeInputPipelineLayoutExt = device.createPipelineLayout({
+      bindGroupLayouts: [this.rifeInputLayoutExt],
+    });
+    this.rifeInputPipelineLayoutCopy = device.createPipelineLayout({
+      bindGroupLayouts: [this.rifeInputLayoutCopy],
+    });
+    // ★ 2.2.13（C2）：RIFE 输入重采样（全屏三角 + 线性采样，目标 rgba8unorm）
+    //   按需异步编译（首次 RIFE 取帧触发），失败最多重试 2 次。
+    this._rifeInputBuilds = { external: null, copy: null };
+    this._rifeInputRetries = { external: 0, copy: 0 };
+    this.rifeInputPipelineExt = null;
+    this.rifeInputPipelineCopy = null;
 
     this._sdrFormat = navigator.gpu.getPreferredCanvasFormat();
     this.pipelineSDRExt = null;
@@ -307,6 +341,55 @@ class SharedVideoResources {
     return this.bindGroupLayoutCopy;
   }
 
+  // ★ 2.2.13（C2）：RIFE 输入重采样布局 / 管线。首次请求触发异步编译，
+  //   未就绪时返回 null（调用方本帧跳过取帧，下一帧再试；不阻塞主线程）。
+  getRifeInputLayout(useExternal) {
+    return useExternal ? this.rifeInputLayoutExt : this.rifeInputLayoutCopy;
+  }
+
+  getRifeInputPipeline(useExternal) {
+    const cur = useExternal ? this.rifeInputPipelineExt : this.rifeInputPipelineCopy;
+    if (cur && !invalidPipelines.has(cur)) return cur;
+    this._buildRifeInputPipeline(useExternal);
+    return null;
+  }
+
+  _buildRifeInputPipeline(useExternal) {
+    if (this._disposed) return null;
+    const key = useExternal ? 'external' : 'copy';
+    if (this._rifeInputBuilds[key]) return this._rifeInputBuilds[key];
+    if ((this._rifeInputRetries[key] || 0) >= 2) return null;
+    const module = useExternal ? this.shaderModuleRifeExt : this.shaderModuleRifeCopy;
+    const layout = useExternal ? this.rifeInputPipelineLayoutExt : this.rifeInputPipelineLayoutCopy;
+    const label = useExternal ? 'rife-input/ext' : 'rife-input/copy';
+    const fail = () => {
+      this._rifeInputBuilds[key] = null;
+      this._rifeInputRetries[key] = (this._rifeInputRetries[key] || 0) + 1;
+      return null;
+    };
+    let promise;
+    try {
+      promise = createPipelineCheckedAsync(this.device, {
+        layout,
+        vertex: { module, entryPoint: 'vertexMain' },
+        fragment: { module, entryPoint: 'fragmentMain', targets: [{ format: 'rgba8unorm' }] },
+        primitive: { topology: 'triangle-list' },
+      }, label).then((pipe) => {
+        if (this._disposed) return null;
+        if (pipe && !invalidPipelines.has(pipe)) {
+          if (useExternal) this.rifeInputPipelineExt = pipe;
+          else this.rifeInputPipelineCopy = pipe;
+          return pipe;
+        }
+        return fail();
+      }, fail);
+    } catch {
+      return fail();
+    }
+    this._rifeInputBuilds[key] = promise;
+    return promise;
+  }
+
   // ★ P1-3：探测串行化。_probeTexture / _probeReadback 是 shared 级单例，
   //   两个视频同时探测会互相覆盖纹理与回读缓冲。旧实现用 _probeBusy 直接丢弃后来者，
   //   导致页面里只有第一个视频能被校准；这里改成排队：后来者等前一个跑完再执行。
@@ -338,6 +421,12 @@ class SharedVideoResources {
     this.noiseProbePipelineCopy = null;
     this.noiseShaderModuleExt = null;
     this.noiseShaderModuleCopy = null;
+    // 2.2.13（C2）：RIFE 输入重采样管线/模块
+    this.rifeInputPipelineExt = null;
+    this.rifeInputPipelineCopy = null;
+    this._rifeInputBuilds = { external: null, copy: null };
+    this.shaderModuleRifeExt = null;
+    this.shaderModuleRifeCopy = null;
     this.pipelineSDRExt = null;
     this.pipelineHDRExt = null;
     this.pipelineSDRCopy = null;

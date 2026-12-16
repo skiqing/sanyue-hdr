@@ -242,8 +242,9 @@ test('2.2.0：tier 降档画面异常 —— 拷贝落内容区 + UV 修正每�
   assert.ok(/this\._rifeContentW = factor < 1 \? Math\.floor\(w \* factor\) : w;/.test(src),
     '内容宽按 factor 计算');
   assert.ok(/const cw = down \? \(this\._rifeContentW \|\| w\) : w;/.test(src)
-    && /\[cw, ch\]/.test(src),
-    '降采样拷贝落内容区（cw/ch = 内容尺寸，不是整幅纹理）');
+    && /const ch = down \? \(this\._rifeContentH \|\| h\) : h;/.test(src)
+    && /this\._rifeInputWriteUbo\(ubo, cw, ch,/.test(src),
+    '降采样重采样按内容区 cw/ch（不是整幅纹理）');
   assert.ok(/let uv = this\._uvParams \|\| null;/.test(src), 'uniform 更新取基础 UV');
   assert.ok(/if \(uv && this\.settings\?\.frameInterpolation >= 2 && !this\._rifeDegraded/.test(src),
     'RIFE 生效且未降级才修正');
@@ -323,8 +324,11 @@ test('P1-8 回归：RIFE 16 对齐补齐（1080p 不再静默不生成）', () =
   assert.ok(/Math\.ceil\(w \* factor \/ 16\) \* 16/.test(body)
     && /Math\.ceil\(h \* factor \/ 16\) \* 16/.test(body),
     'RIFE 纹理必须按 内容×factor 补齐到 16 的倍数');
-  assert.ok(/sourceOriginY: h - 1/.test(src),
-    '底部补齐必须用 external copy sourceRect（禁用纹理间 copy）');
+  // ★ 2.2.13（C2）：底部补齐改由 GPU 重采样 shader 的 uv clamp 拉伸边缘像素
+  //   （取代旧的 external copy sourceRect 两段式拷贝）
+  const shaderSrc = readSrc('src/content/shaders.js');
+  assert.ok(shaderSrc.includes('clamp(vec2<f32>(position.x / rifeParams.contentX, position.y / rifeParams.contentY), vec2<f32>(0.0), vec2<f32>(1.0))'),
+    '补齐行/列由重采样 shader 的 uv clamp 拉伸边缘像素');
   const copyFn = src.indexOf('_copyVideoToRifeTex(tex, w, h) {');
   assert.ok(copyFn >= 0 && !/copyTextureToTexture/.test(src.slice(copyFn, src.indexOf('\n  }', copyFn))),
     'RIFE 取帧不得用 copyTextureToTexture（版本校验不一致）');
@@ -416,16 +420,32 @@ test('2.2.0：rifeDump 转储 mid + 输入双图（定位裁剪层级）', () =>
     '几何日志带源尺寸（诊断缺省 datum）');
 });
 
-test('2.2.0：RIFE 输入拷贝走 canvas 中转（WebGPU video 直拷应用裁剪元数据）', () => {
+test('2.2.13（C2）：RIFE 输入拷贝改 GPU 重采样（去 2D canvas 中转）', () => {
   const src = readSrc('src/content/video.js');
-  assert.ok(/this\._rifeInputCanvas\.getContext\('2d'\)\.drawImage\(this\.video, 0, 0, cw, ch\)/.test(src),
-    'video → 中转 canvas（= 绿框同一条路，不裁）');
-  assert.ok(/\{ source: this\._rifeInputCanvas, flipY: false/.test(src),
-    'canvas → texture 拷贝（绕开 video 直拷的 cleanAperture 裁剪）');
-  assert.ok(/_rifeInputCanvasFor\(cw, ch\)/.test(src), 'canvas 按内容尺寸复用');
-  assert.ok(/this\._rifeInputCanvas = null;/.test(src), '_resetRifeState 重建 canvas（尺寸变化防错配）');
-  assert.ok(/\{ source: this\.video, flipY: false/.test(src),
-    'canvas 失败时落回 video 直拷（tainted 兜底）');
+  const shaderSrc = readSrc('src/content/shaders.js');
+  // 不再有中转 canvas / drawImage / canvas 快照
+  assert.ok(!/_rifeInputCanvas/.test(src), '不得残留 canvas 中转');
+  assert.ok(!/getContext\('2d'\)\.drawImage\(this\.video, 0, 0, cw, ch\)/.test(src), '不得再 2D drawImage 缩放');
+  const at = src.indexOf('_copyVideoToRifeTex(tex, w, h) {');
+  assert.ok(at >= 0, '缺少 _copyVideoToRifeTex');
+  const body = src.slice(at, src.indexOf('\n  }', at));
+  // 首选 external 零拷贝源（与主管线同源，避开 video 直拷的 cleanAperture 裁剪）
+  assert.ok(body.includes('shared.getRifeInputPipeline(true)'), '首选 external 重采样管线');
+  assert.ok(body.includes('device.importExternalTexture({ source: this.video })'), 'external 零拷贝源');
+  assert.ok(/shared\.getRifeInputLayout\(true\)/.test(body), 'external 参数绑定组');
+  assert.ok(body.includes('_externalPad()'), '补齐行裁切取实测 pad 口径');
+  // copy 路径兜底：staging 1:1 拷贝 + copy 变体重采样（不再有 canvas）
+  assert.ok(body.includes('shared.getRifeInputPipeline(false)'), 'copy 变体兜底管线');
+  assert.ok(body.includes('this._ensureRifeStage(w, h)'), 'staging 纹理按源尺寸');
+  assert.ok(/\{ texture: stage\.tex, premultipliedAlpha: false \},\s*\[w, h\]/.test(body), 'staging 1:1 拷贝当前帧');
+  assert.ok(/this\._rifeInputDraw\(pipeline, bg, targetView\)/.test(body), 'external 走统一重采样绘制');
+  assert.ok(/this\._rifeInputDraw\(pipelineCopy, this\._rifeStageBind, targetView\)/.test(body), 'copy 走统一重采样绘制');
+  // 重采样 shader 两变体
+  assert.ok(shaderSrc.includes("const rifeInputShaderCode = rifeInputShaderBody(\n  'texture_external',\n  'textureSampleBaseClampToEdge(rifeSourceTexture, rifeSourceSampler, srcUv)'"),
+    'external 变体用 texture_external + textureSampleBaseClampToEdge');
+  assert.ok(shaderSrc.includes("const rifeInputShaderCopy = rifeInputShaderBody(\n  'texture_2d<f32>',\n  'textureSample(rifeSourceTexture, rifeSourceSampler, srcUv)'"),
+    'copy 变体用 texture_2d + textureSample');
+  assert.ok(!/drawImage\(this\.video/.test(body), '输入拷贝路径无 drawImage');
 });
 
 test('P1-2：GPU 错误风暴收口（10s >8 次 → 暂停 RIFE）', () => {
