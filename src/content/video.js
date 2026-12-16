@@ -78,12 +78,17 @@ function _gpuErrorStorm(device) {
 // ★ 2.2.9：常见标称呈现帧率 —— rAF 中位间隔换算后吸附到标称值（如 60Hz 屏
 //   实测 59.9fps → 60），避免 mEff 落在整数边缘（1.997×）让相位规划漂出多余相位。
 const _PRESENT_RATES = [24, 25, 30, 48, 50, 60, 72, 75, 90, 100, 120, 144, 165, 240];
-// ★ 2.2.15（P1）：对齐抬升允许的最大有效倍率（= 4 张 mid + 源帧）。120Hz 屏
-//   24fps×2/×3/×4 → 60/120/120（≤5×）、25fps → 60/120/120（4.8×）；每对最多
-//   4 张 mid 与 `_planRifePair` 的 `phases.length < 4` / `_rifeOutTexs` 4 张一致。
-const _RIFE_ALIGN_MAX_MUL = 5;
+// ★ 2.2.18（P3-E）：对齐抬升允许的最大有效倍率 5× → 6×。144Hz 屏 24fps×4=96
+//   抬到 144（6×）、25fps×4=100 → 144（5.76×）；120Hz 原有 24fps×2/×3/×4 →
+//   60/120/120（≤5×）不变。分数倍率（如 5.76×）单对最坏 ceil(mEff)-1 = 6 个
+//   内部相位（相位落点可能整对不踩边界），故相位上限 = rife-rt MAXT = 6，
+//   输出纹理组（A/B）各 6 张；`_planRifePair` 的 `phases.length < _RIFE_MAX_PHASES`。
+const _RIFE_ALIGN_MAX_MUL = 6;
+// ★ 2.2.18（P3-E）：每对最多 mid 相位（= rife-rt MAXT=6；整数 6× 实际用 5 个）
+const _RIFE_MAX_PHASES = 6;
 // ★ 2.2.16：弹性槽位队列上限（最多约两对的多相位槽位；远超正常 ±1 槽抖动缓冲）
-const _RIFE_SLOT_QUEUE_MAX = 10;
+// ★ 2.2.18（P3-E）：6× 一对 6–7 槽 → 上限 10 → 12，容得下两对（6+6）
+const _RIFE_SLOT_QUEUE_MAX = 12;
 
 class VideoRenderer {
   constructor(shared, video, settings) {
@@ -183,7 +188,7 @@ class VideoRenderer {
     this._rifePrevTex = null;
     this._rifeCurrTex = null;
     this._rifeOutTex = null;  // ★ 2.2.6：每渲染器自持的 mid 输出纹理（多视频并存互不销毁）
-    this._rifeOutTexs = [];   // ★ 2.2.8：多相位 mid 输出纹理组（每对最多 4 张，按倍率取用）
+    this._rifeOutTexs = [];   // ★ 2.2.8：多相位 mid 输出纹理组（每对最多 _RIFE_MAX_PHASES 张，按倍率取用）
     // ★ 2.2.16：弹性槽位队列跨对保留未消费 mid 时，新一对生成需要另一组输出纹理，
     //   避免覆盖仍在排队的 mid（按需分配，未发生跨对 mid 时零额外显存）。
     this._rifeOutTexs2 = [];
@@ -1659,7 +1664,7 @@ class VideoRenderer {
     //   outTex 传入）。旧实现由 HdrRife 全局唯一 _midTex 复用：同一页面两个
     //   <video>（主视频 + 预览/小窗）尺寸不同时，后生成的一路把前一路仍在渲染
     //   采样的 mid 销毁，Dawn 报「Destroyed texture used in a submit」风暴。
-    // ★ 2.2.8：一次分配 4 张（最高 4× 倍率 / 上限钳制后的小数相位最坏需要 4 张），
+    // ★ 2.2.8：一次分配 _RIFE_MAX_PHASES 张（2.2.18 起 6 张，覆盖 6× 及 5.76× 的 6 相位），
     //   首张仍写 _rifeOutTex（旧口径/诊断/销毁锚点沿用），其余放 _rifeOutTexs。
     const oldOut = this._rifeOutTex;
     const oldOuts = (this._rifeOutTexs && this._rifeOutTexs.length)
@@ -1675,7 +1680,7 @@ class VideoRenderer {
         GPUTextureUsage.COPY_SRC,
     });
     this._rifeOutTexs = [this._rifeOutTex];
-    for (let i = 1; i < 4; i++) {
+    for (let i = 1; i < _RIFE_MAX_PHASES; i++) {
       this._rifeOutTexs.push(this.device.createTexture({
         size: [texW, texH, 1],
         format: 'rgba8unorm',
@@ -2166,7 +2171,7 @@ class VideoRenderer {
     while (p <= 1 + 1e-6 && guard++ < 8) {
       if (p >= 1 - 1e-6) {
         entries.push({ type: 'source' });
-      } else if (phases.length < 4) {
+      } else if (phases.length < _RIFE_MAX_PHASES) {
         entries.push({ type: 'mid', idx: phases.length, phase: p });
         phases.push(p);
       }
@@ -2550,7 +2555,7 @@ class VideoRenderer {
     }
   }
 
-  // ★ 2.2.16：按需分配第二组 mid 输出纹理（4 张，与 A 组同规格）。
+  // ★ 2.2.16：按需分配第二组 mid 输出纹理（_RIFE_MAX_PHASES 张，与 A 组同规格）。
   _ensureRifeOutSetB() {
     if (this._rifeOutTexs2 && this._rifeOutTexs2.length) return this._rifeOutTexs2;
     const texW = this._rifeTexW;
@@ -2558,7 +2563,7 @@ class VideoRenderer {
     if (!this.device || !texW || !texH) return [];
     const arr = [];
     try {
-      for (let i = 0; i < 4; i++) {
+      for (let i = 0; i < _RIFE_MAX_PHASES; i++) {
         arr.push(this.device.createTexture({
           size: [texW, texH, 1],
           format: 'rgba8unorm',
@@ -2860,7 +2865,11 @@ class VideoRenderer {
         //   之和），生成节奏仍是每源帧一对 —— 所以预算按源帧间隔口径比对，
         //   不按输出周期分摊（否则 2×/3× 会被误判超预算而错误降级）。
         const budget = 1000 / fps;      // 帧间隔（60fps ≈ 16.7ms）
-        const limit = Math.min(16, budget * 0.8);   // 留 20% 给主管线渲染
+        // ★ 2.2.18（P3-C）：预算不再封顶 16ms —— 24/30fps 源帧间隔是 33–42ms，
+        //   封顶后「余量充足」阈值 limit*0.5 被压成 8ms，慢核显/1080p 一旦降档
+        //   就很难升回、30fps 源 16–26ms 的生成也会被误判超预算。直接按
+        //   budget*0.8（留 20% 给主管线渲染）算全速上限/半速摊销/升档恢复。
+        const limit = budget * 0.8;
         if (mid > limit) {
           // ★ 半速档的预算是 2×limit：RIFE 仍每偶数帧生成一次（单次耗时不变，
           //   甚至因与主管线交错略涨），但奇数帧近乎免费 —— 摊到每帧的预算

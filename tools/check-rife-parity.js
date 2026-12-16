@@ -205,11 +205,13 @@ window.__run = async () => {
     // 3b) 多相位等价（2.2.8）：runPairMulti「一次 trunk + 每相位一个 head」的
     //     每个输出必须与单独 prepPair+runT 同相位结果一致；runPairMultiTimed
     //     （带 timestamp-query 探针）同样等价 —— 这是整数倍率插帧的数值防线。
-    const extraOuts = [0, 1, 2].map(() => device.createTexture({
+    //     ★ 2.2.18（P3-E）：相位数 3 → 6（MAXT=6），覆盖 6× 对齐 / 5.76× 分数倍率
+    //     最坏单对 6 个内部相位（filmBufs[5] / bgB6s[5] / 输出纹理第 6 张）。
+    const extraOuts = [0, 1, 2, 3, 4, 5].map(() => device.createTexture({
       size: [W, H, 1], format: 'rgba8unorm',
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
     }));
-    const PH = [0.25, 0.5, 0.75];
+    const PH = [0.15, 0.3, 0.5, 0.68, 0.84, 0.93];
     const refLums = [];
     for (const p of PH) {
       rtMain.prepPair(tA, tB); rtMain.runT(p, outTex);
@@ -227,7 +229,7 @@ window.__run = async () => {
     if (typeof rtMain.runPairMultiTimed === 'function') {
       rtMain.runPairMultiTimed(tA, tB, [0.5], [extraOuts[0]]);
       await device.queue.onSubmittedWorkDone();
-      results.multiPhaseTimed = compare(refLums[1], lum(await readTex(extraOuts[0])));
+      results.multiPhaseTimed = compare(refLums[2], lum(await readTex(extraOuts[0]))); // PH[2]=0.5
     } else {
       results.multiPhaseTimed = { max: 0, mean: 0 };
     }

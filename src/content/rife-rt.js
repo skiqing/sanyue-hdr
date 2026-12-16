@@ -1776,7 +1776,9 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     : device.createBuffer({ size: w * h * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
   if (staging) allBufs.push(staging);
   // slots for batched multi-t runs (factor N: upload once, N-1 mids in ONE submit)
-  const MAXT = 5;
+  // ★ 2.2.18（P3-E）：相位上限 5 → 6（6× 对齐；分数倍率如 5.76× 单对最坏 6 个
+  //   内部相位（≤ ceil(mEff)-1），配合视频侧 _RIFE_MAX_PHASES=6 / 输出纹理组 6 张）
+  const MAXT = 6;
   const tbufs = [], stagings = [];
   for (let i = 0; i < MAXT; i++) {
     tbufs.push(buf(1));

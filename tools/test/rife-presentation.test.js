@@ -756,7 +756,7 @@ test('2.2.15（P0）跟随刷新率：上限取实测呈现帧率，120Hz 解锁
   assert.ok(Math.abs(t24.mEff - 2.5) < 1e-9);
   assert.equal(t24.presentAligned, true);
 
-  // 24fps×3 / ×4 在 120Hz：72/96 不能整除 120 → 抬到 120（有效 5×，4 张 mid）
+  // 24fps×3 / ×4 在 120Hz：72/96 不能整除 120 → 抬到 120（有效 5×，4 张 mid；6× 上限下仍取 120）
   for (const mul of [3, 4]) {
     const s = follow(1 / 24, mul, 120);
     const t = upd.call(s);
@@ -764,7 +764,7 @@ test('2.2.15（P0）跟随刷新率：上限取实测呈现帧率，120Hz 解锁
     assert.ok(Math.abs(t.mEff - 5) < 1e-9);
     assert.equal(t.presentAligned, true);
     const p = plan.call(makeStub(R, {}), 5);
-    assert.equal(p.phases.length, 4, '5× 需 4 张 mid（未超 _rifeOutTexs 4 张）');
+    assert.equal(p.phases.length, 4, '5× 需 4 张 mid（未超 _rifeOutTexs 5 张）');
     assert.deepEqual([...p.entries.map((e) => e.type)], ['mid', 'mid', 'mid', 'mid', 'source']);
   }
 
@@ -803,6 +803,7 @@ test('2.2.15（P0）跟随刷新率：上限取实测呈现帧率，120Hz 解锁
 test('2.2.15（P1）144Hz 对齐：能整除的保持/抬分频，抬不上去的退回低分频不抖动', () => {
   const R = loadRuntime();
   const upd = R.VideoRenderer.prototype._rifeUpdateTarget;
+  const plan = R.VideoRenderer.prototype._planRifePair;
   const follow = (dt, mul, present) => makeStub(R, {
     _mediaDtMin: dt, _presentFps: present,
     settings: { frameInterpolation: 2, rifeMultiplier: mul, rifeFollowRefresh: true },
@@ -819,14 +820,21 @@ test('2.2.15（P1）144Hz 对齐：能整除的保持/抬分频，抬不上去�
   // 30×2=60 → 72（2.4×）
   const t60 = upd.call(follow(1 / 30, 2, 144));
   assert.equal(t60.out, 72);
-  // 24×4=96 需要 144（6×）超 5× 上限 → 退回 72（3×），避免 144/96=1.5 槽抖动
+  // ★ 2.2.18（P3-E）：6× 对齐解锁 —— 24×4=96 需 144（6×）不再退回 72（3×）
   const t96 = upd.call(follow(1 / 24, 4, 144));
-  assert.equal(t96.out, 72);
-  assert.ok(Math.abs(t96.mEff - 3) < 1e-9);
+  assert.equal(t96.out, 144, '144Hz 屏 24fps×4 对齐到 144（6×）');
+  assert.ok(Math.abs(t96.mEff - 6) < 1e-9);
   assert.equal(t96.presentAligned, true);
-  // 25×4=100 需要 144（5.76×）超限 → 退回 72
+  // 25×4=100 需 144（5.76×）也在 6× 内
   const t100 = upd.call(follow(1 / 25, 4, 144));
-  assert.equal(t100.out, 72);
+  assert.equal(t100.out, 144);
+  assert.ok(Math.abs(t100.mEff - 5.76) < 1e-9);
+  assert.equal(t100.presentAligned, true);
+  // 6× 的相位规划：5 张 mid + source（MAXT=6）
+  const p6 = plan.call(makeStub(R, {}), 6);
+  assert.equal(p6.phases.length, 5, '6× 整数倍率每对 5 张 mid + 源帧（6 槽）');
+  assert.deepEqual([...p6.entries.map((e) => e.type)], ['mid', 'mid', 'mid', 'mid', 'mid', 'source']);
+  assert.equal(plan.call(makeStub(R, {}), 5.76).phases.length, 5, '5.76× 亦为 5 相位');
   // 手动模式不做回退（原先手动上限 50 下 24×2 保持 48 的行为不变）
   const manual = makeStub(R, {
     _mediaDtMin: 1 / 24, _presentFps: 60,
@@ -846,7 +854,8 @@ test('2.2.15（P0）源码锚点：跟随刷新率辅助、呈现采样循环在
   const presAt = videoSrc.indexOf('_ensureRifePresenter() {');
   const presBody = videoSrc.slice(presAt, videoSrc.indexOf('\n  _stopRifePresenter()', presAt));
   assert.ok(presBody.includes('followSampling'), 'rAF 循环在上限关闭+跟随时继续采样');
-  assert.ok(videoSrc.includes('const _RIFE_ALIGN_MAX_MUL = 5;'), '对齐倍率上限 5×');
+  assert.ok(videoSrc.includes('const _RIFE_ALIGN_MAX_MUL = 6;'), '对齐倍率上限 6×');
+  assert.ok(videoSrc.includes('const _RIFE_MAX_PHASES = 6;'), '每对最多 6 相位（= MAXT）');
 });
 
 test('2.2.16 行为：弹性槽位队列 —— 待播 mid 引用 A 组时生成换用 B 组，避免覆盖在播纹理', () => {
@@ -861,7 +870,7 @@ test('2.2.16 行为：弹性槽位队列 —— 待播 mid 引用 A 组时生成
     _rifeSlotIdx: 0,
   });
   const picked = proto._pickRifeOutTexs.call(stub, 2);
-  assert.equal(stub._rifeOutTexs2.length, 4, '需要时按需分配 4 张备用输出纹理');
+  assert.equal(stub._rifeOutTexs2.length, 6, '需要时按需分配 6 张备用输出纹理（MAXT=6）');
   assert.ok(picked.every((t) => stub._rifeOutTexs2.includes(t)), '选用不含待播 mid 的 B 组');
   assert.equal(picked.length, 2);
 
@@ -874,9 +883,21 @@ test('2.2.16 行为：弹性槽位队列 —— 待播 mid 引用 A 组时生成
   assert.deepEqual(p2, A.slice(0, 2));
   assert.equal(stub2._rifeOutTexs2.length, 0, '无 mid 冲突时不额外占显存');
 
+  // n=6（MAXT）：B 组 6 张可一次给满（A 桩只有 4 张）
+  const stub5 = makeStub(R, {
+    _rifeOutTexs: A.slice(), _rifeOutTexs2: [], _rifeTexW: 1280, _rifeTexH: 720,
+    device: { createTexture: () => ({ id: 'bb' + (++bid) }) },
+    _rifeSlots: [{ kind: 'mid', tex: A[0] }, { kind: 'source', tex: { id: 's' } }],
+    _rifeSlotIdx: 0,
+  });
+  const p5 = proto._pickRifeOutTexs.call(stub5, 6);
+  assert.equal(stub5._rifeOutTexs2.length, 6);
+  assert.equal(p5.length, 6, '6 相位全部避开待播 A[mid]');
+  assert.ok(p5.every((t) => stub5._rifeOutTexs2.includes(t)));
+
   // 两组都被排队引用（严重积压）：清待播队列后复用 A，避免覆盖在播纹理
   const stub3 = makeStub(R, {
-    _rifeOutTexs: A.slice(), _rifeOutTexs2: [{ id: 'b0' }, { id: 'b1' }, { id: 'b2' }, { id: 'b3' }],
+    _rifeOutTexs: A.slice(), _rifeOutTexs2: [{ id: 'b0' }, { id: 'b1' }, { id: 'b2' }, { id: 'b3' }, { id: 'b4' }, { id: 'b5' }],
     _rifeSlots: [{ kind: 'mid', tex: A[1] }, { kind: 'mid', tex: stub2._rifeOutTexs2 ? {} : {} }, { kind: 'mid', tex: { id: 'xB' } }],
     _rifeSlotIdx: 0,
   });
@@ -915,7 +936,7 @@ test('2.2.16 行为：full 静态挂起复用槽位 —— 不生成也按相位
 test('2.2.16 源码锚点：静态挂起仅 full 显式开启；发布保留队列与备用输出组', () => {
   assert.equal((rifeSrc.match(/_noteFullStatic\(skip && _fullStaticMode\(\)\)/g) || []).length, 2,
     '默认不武装全图挂起（仅 dataset.rifeStaticSkip=full 显式开启）');
-  assert.ok(videoSrc.includes('const _RIFE_SLOT_QUEUE_MAX = 10;'), '弹性槽位队列上限常量');
+  assert.ok(videoSrc.includes('const _RIFE_SLOT_QUEUE_MAX = 12;'), '弹性槽位队列上限常量（容两对 6 相位）');
   assert.ok(videoSrc.includes('const outTexs = this._pickRifeOutTexs(plan.phases.length);'),
     '生成前按待播槽位引用选择输出纹理组');
   assert.ok(videoSrc.includes('if (this._rifeFullStaticTick % 6 !== 0 && this._reuseRifeSlotsForStatic()) return;'),
@@ -1073,4 +1094,87 @@ test('2.2.17 源码锚点：P3-A 节拍吸附与 P3-B 延后生成', () => {
   assert.ok(videoSrc.includes('dataset?.rifeGenDefer'), '延后生成逃逸阀');
   assert.ok(videoSrc.includes('if (this._rifeRafId || this._rifeLoopRunning || typeof requestAnimationFrame'),
     '呈现循环回调执行期间禁止重入起链');
+});
+
+test('2.2.18（P3-C）：tier 预算不封顶 16ms —— 低帧率源按真实帧间隔升回，60fps 口径不变', () => {
+  const R = loadRuntime();
+  const proto = R.VideoRenderer.prototype;
+  const note = (fps, midMs, extra) => {
+    const stub = makeStub(R, Object.assign({
+      _rifeGpuTimes: [], _rifeDutyAt: 0, _rifeDutyBusy: 0, _rifeDutySpan: 0, _rifeDutyPct: null,
+      _srcFps: fps, _cbFps: fps, _rifeHalfRate: false, _rifeTierIdx: 0,
+      _rifeActiveLogged: false,
+    }, extra || {}));
+    for (let i = 0; i < 4; i++) note_fn.call(stub, midMs);
+    return stub;
+  };
+  const note_fn = proto._noteRifeGpuMs;
+
+  // 30fps 源（budget 33.3 → limit 26.7，恢复阈值 13.3）：12ms 应从 tier1 升回
+  // 旧实现 limit=min(16, 26.7)=16 → 恢复阈值 8，12ms 永远卡在 tier1
+  const r30 = note(30, 12, { _rifeTierIdx: 1 });
+  assert.equal(r30._rifeTierIdx, 0, '30fps 源 12ms 余量充足升回原尺寸');
+
+  // 24fps 源（budget 41.7 → limit 33.3，恢复阈值 16.7）：15ms 也应升回
+  const r24 = note(24, 15, { _rifeTierIdx: 1 });
+  assert.equal(r24._rifeTierIdx, 0, '24fps 源 15ms 升回（旧阈值 8ms 挡死）');
+
+  // 24fps 源 30ms 装得进 41.7ms 帧间隔 → 不降档
+  const r24b = note(24, 30);
+  assert.equal(r24b._rifeTierIdx, 0, '24fps 源 30ms 在帧间隔内不降档');
+  assert.equal(r24b._rifeHalfRate, false, '低帧率源不切半速');
+
+  // 60fps 源（budget 16.7 → limit 13.3）口径不变：15ms 仍切半速
+  const r60 = note(60, 15);
+  assert.equal(r60._rifeHalfRate, true, '60fps 源 15ms 仍切半速');
+  // 60fps 源 6ms 余量充足 → 退出半速
+  const r60b = note(60, 6, { _rifeHalfRate: true });
+  assert.equal(r60b._rifeHalfRate, false, '60fps 源 6ms 恢复全速');
+
+  assert.ok(videoSrc.includes('const limit = budget * 0.8;'), '预算按帧间隔 80% 计算');
+  assert.ok(!videoSrc.includes('Math.min(16, budget * 0.8)'), '不再封顶 16ms');
+});
+
+test('2.2.18（P3-E）源码锚点与 6× 输出组：相位上限 6 / 输出纹理组 6 张', () => {
+  const R = loadRuntime();
+  const proto = R.VideoRenderer.prototype;
+  const plan = proto._planRifePair;
+  const A = [{ id: 'a0' }, { id: 'a1' }, { id: 'a2' }, { id: 'a3' }, { id: 'a4' }, { id: 'a5' }];
+  const stub = makeStub(R, { _rifeOutTexs: A.slice(), _rifeOutTexs2: [], _rifeSlotIdx: 0, _rifeSlots: [] });
+  stub._rifeSlots = [{ kind: 'source', tex: { id: 's' } }];
+  const picked = proto._pickRifeOutTexs.call(stub, 6);
+  assert.deepEqual(picked, A, 'A 组 6 张可直接服务 6×/5.76× 一对');
+  assert.equal(stub._rifeOutTexs2.length, 0, '无冲突不分配备用组');
+
+  // 5.76×（144Hz 25×4）：每对最多 5 相位，carry 跨对保证平均 5.76 槽
+  const sp = makeStub(R, {});
+  let total = 0, maxMids = 0, sawSource = false;
+  for (let i = 0; i < 25; i++) {
+    const q = plan.call(sp, 5.76);
+    total += q.entries.length;
+    maxMids = Math.max(maxMids, q.phases.length);
+    if (q.entries.some((e) => e.type === 'source')) sawSource = true;
+    sp._rifeOutCarry = q.carry;
+  }
+  assert.equal(maxMids, 6, '5.76× 每对最多 6 张 mid（≤ MAXT=6）');
+  assert.equal(total, 144, '25 对共 144 槽（25fps→144Hz）');
+  assert.ok(sawSource, '5.76× 对齐下边界源帧槽位仍会按相位落点出现');
+  // 6× 连续两对：每对都稳定 6 槽（5 mid + source），carry 相位等价于 0
+  const s = makeStub(R, { _rifeOutCarry: 0 });
+  for (let i = 0; i < 2; i++) {
+    const q = plan.call(s, 6);
+    assert.equal(q.entries.length, 6, '6× 每对 6 槽');
+    assert.equal(q.phases.length, 5, '整数 6× 每对恰好 5 张 mid');
+    assert.equal(q.entries[5].type, 'source');
+    s._rifeOutCarry = q.carry;
+  }
+
+  assert.ok(videoSrc.includes('const _RIFE_ALIGN_MAX_MUL = 6;'), '对齐倍率 6×');
+  assert.ok(videoSrc.includes('const _RIFE_MAX_PHASES = 6;'), '相位上限常量（= MAXT 6）');
+  assert.ok(rifeRtSrc.includes('const MAXT = 6;'), 'rife-rt 相位上限 6');
+  assert.ok(videoSrc.includes('} else if (phases.length < _RIFE_MAX_PHASES) {'), '相位规划放开到 5');
+  assert.ok(/for \(let i = 1; i < _RIFE_MAX_PHASES; i\+\+\) \{\s*this\._rifeOutTexs\.push/.test(videoSrc),
+    'A 组输出纹理 5 张');
+  assert.ok(/for \(let i = 0; i < _RIFE_MAX_PHASES; i\+\+\) \{\s*arr\.push\(this\.device\.createTexture/.test(videoSrc),
+    'B 组输出纹理 5 张');
 });
