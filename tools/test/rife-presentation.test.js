@@ -50,6 +50,7 @@ function loadRuntime() {
     requestAnimationFrame: () => 0,
     cancelAnimationFrame: noop,
     GPUBufferUsage: {}, GPUShaderStage: {}, GPUMapMode: {},
+    GPUTextureUsage: { TEXTURE_BINDING: 1, COPY_DST: 2, STORAGE_BINDING: 4, RENDER_ATTACHMENT: 8, COPY_SRC: 16 },
     VideoFrame: class { close() {} },
   };
   ctx.globalThis = ctx;
@@ -841,4 +842,78 @@ test('2.2.15（P0）源码锚点：跟随刷新率辅助、呈现采样循环在
   const presBody = videoSrc.slice(presAt, videoSrc.indexOf('\n  _stopRifePresenter()', presAt));
   assert.ok(presBody.includes('followSampling'), 'rAF 循环在上限关闭+跟随时继续采样');
   assert.ok(videoSrc.includes('const _RIFE_ALIGN_MAX_MUL = 5;'), '对齐倍率上限 5×');
+});
+
+test('2.2.16 行为：弹性槽位队列 —— 待播 mid 引用 A 组时生成换用 B 组，避免覆盖在播纹理', () => {
+  const R = loadRuntime();
+  const proto = R.VideoRenderer.prototype;
+  const A = [{ id: 'a0' }, { id: 'a1' }, { id: 'a2' }, { id: 'a3' }];
+  let bid = 0;
+  const stub = makeStub(R, {
+    _rifeOutTexs: A.slice(), _rifeOutTexs2: [], _rifeTexW: 1280, _rifeTexH: 720,
+    device: { createTexture: () => ({ id: 'b' + (++bid) }) },
+    _rifeSlots: [{ kind: 'mid', tex: A[0] }, { kind: 'source', tex: { id: 's' } }],
+    _rifeSlotIdx: 0,
+  });
+  const picked = proto._pickRifeOutTexs.call(stub, 2);
+  assert.equal(stub._rifeOutTexs2.length, 4, '需要时按需分配 4 张备用输出纹理');
+  assert.ok(picked.every((t) => stub._rifeOutTexs2.includes(t)), '选用不含待播 mid 的 B 组');
+  assert.equal(picked.length, 2);
+
+  // 待播只有 source（无 mid 引用）→ 继续用 A 组，不分配 B
+  const stub2 = makeStub(R, {
+    _rifeOutTexs: A.slice(), _rifeOutTexs2: [], _rifeTexW: 1280, _rifeTexH: 720,
+    _rifeSlots: [{ kind: 'source', tex: { id: 's' } }], _rifeSlotIdx: 0,
+  });
+  const p2 = proto._pickRifeOutTexs.call(stub2, 2);
+  assert.deepEqual(p2, A.slice(0, 2));
+  assert.equal(stub2._rifeOutTexs2.length, 0, '无 mid 冲突时不额外占显存');
+
+  // 两组都被排队引用（严重积压）：清待播队列后复用 A，避免覆盖在播纹理
+  const stub3 = makeStub(R, {
+    _rifeOutTexs: A.slice(), _rifeOutTexs2: [{ id: 'b0' }, { id: 'b1' }, { id: 'b2' }, { id: 'b3' }],
+    _rifeSlots: [{ kind: 'mid', tex: A[1] }, { kind: 'mid', tex: stub2._rifeOutTexs2 ? {} : {} }, { kind: 'mid', tex: { id: 'xB' } }],
+    _rifeSlotIdx: 0,
+  });
+  stub3._rifeSlots[1].tex = stub3._rifeOutTexs2[0];
+  const p3 = proto._pickRifeOutTexs.call(stub3, 1);
+  assert.deepEqual(p3, [A[0]]);
+  assert.equal(stub3._rifeSlots.length, 0, '两组都冲突时清空旧待播队列');
+});
+
+test('2.2.16 行为：full 静态挂起复用槽位 —— 不生成也按相位补发，避免回退重复源帧', () => {
+  const R = loadRuntime();
+  const proto = R.VideoRenderer.prototype;
+  const src = { id: 'src' };
+  const mids = [{ id: 'm0' }, { id: 'm1' }];
+  const stub = makeStub(R, {
+    _rifeHasPrev: true, _rifePrevTex: src, _rifeEffMul: 2.5, _rifeMidTex: mids[0],
+    _rifeMidTexs: mids, _rifeOutCarry: 0.2,
+    _rifeSlots: [{ kind: 'mid', tex: { id: 'pending' } }, { kind: 'source', tex: src }],
+    _rifeSlotIdx: 0,
+  });
+  const ok = proto._reuseRifeSlotsForStatic.call(stub);
+  assert.equal(ok, true);
+  const descs = stub._rifeSlots.filter((d) => d.kind === 'mid' && d.phase != null);
+  assert.ok(descs.length >= 1, '按相位规划补发新的 mid 槽位');
+  assert.ok(descs.every((d) => mids.includes(d.tex)), '复用上一对 mid 纹理');
+  assert.ok(stub._rifeMidPending && stub._rifePairReady);
+  assert.ok(stub._rifeSlots.some((d) => d.kind === 'source' && d.tex === src));
+
+  // 无上一对 mid（首次生成前）→ 返回 false，走正常生成
+  const empty = makeStub(R, {
+    _rifeHasPrev: true, _rifePrevTex: src, _rifeEffMul: 2.5, _rifeMidTexs: [], _rifeMidTex: null,
+  });
+  assert.equal(proto._reuseRifeSlotsForStatic.call(empty), false);
+});
+
+test('2.2.16 源码锚点：静态挂起仅 full 显式开启；发布保留队列与备用输出组', () => {
+  assert.equal((rifeSrc.match(/_noteFullStatic\(skip && _fullStaticMode\(\)\)/g) || []).length, 2,
+    '默认不武装全图挂起（仅 dataset.rifeStaticSkip=full 显式开启）');
+  assert.ok(videoSrc.includes('const _RIFE_SLOT_QUEUE_MAX = 10;'), '弹性槽位队列上限常量');
+  assert.ok(videoSrc.includes('const outTexs = this._pickRifeOutTexs(plan.phases.length);'),
+    '生成前按待播槽位引用选择输出纹理组');
+  assert.ok(videoSrc.includes('if (this._rifeFullStaticTick % 6 !== 0 && this._reuseRifeSlotsForStatic()) return;'),
+    'full 静态挂起跳过帧仍补发复用槽位');
+  assert.ok(videoSrc.includes('.concat(this._rifeOutTexs2 || [])'), '销毁时释放备用输出组');
 });

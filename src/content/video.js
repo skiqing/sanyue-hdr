@@ -82,6 +82,8 @@ const _PRESENT_RATES = [24, 25, 30, 48, 50, 60, 72, 75, 90, 100, 120, 144, 165, 
 //   24fps×2/×3/×4 → 60/120/120（≤5×）、25fps → 60/120/120（4.8×）；每对最多
 //   4 张 mid 与 `_planRifePair` 的 `phases.length < 4` / `_rifeOutTexs` 4 张一致。
 const _RIFE_ALIGN_MAX_MUL = 5;
+// ★ 2.2.16：弹性槽位队列上限（最多约两对的多相位槽位；远超正常 ±1 槽抖动缓冲）
+const _RIFE_SLOT_QUEUE_MAX = 10;
 
 class VideoRenderer {
   constructor(shared, video, settings) {
@@ -182,6 +184,9 @@ class VideoRenderer {
     this._rifeCurrTex = null;
     this._rifeOutTex = null;  // ★ 2.2.6：每渲染器自持的 mid 输出纹理（多视频并存互不销毁）
     this._rifeOutTexs = [];   // ★ 2.2.8：多相位 mid 输出纹理组（每对最多 4 张，按倍率取用）
+    // ★ 2.2.16：弹性槽位队列跨对保留未消费 mid 时，新一对生成需要另一组输出纹理，
+    //   避免覆盖仍在排队的 mid（按需分配，未发生跨对 mid 时零额外显存）。
+    this._rifeOutTexs2 = [];
     this._rifeTexW = 0;
     this._rifeTexH = 0;
     this._rifeHasPrev = false;
@@ -1649,6 +1654,9 @@ class VideoRenderer {
     const oldOut = this._rifeOutTex;
     const oldOuts = (this._rifeOutTexs && this._rifeOutTexs.length)
       ? this._rifeOutTexs.slice() : (oldOut ? [oldOut] : []);
+    if (this._rifeOutTexs2 && this._rifeOutTexs2.length) {
+      for (const t of this._rifeOutTexs2) oldOuts.push(t);
+    }
     this._rifeOutTex = this.device.createTexture({
       size: [texW, texH, 1],
       format: 'rgba8unorm',
@@ -1695,6 +1703,7 @@ class VideoRenderer {
     this._rifeNextSlotAt = 0;
     this._rifeMidPending = false;
     this._rifeMidShown = false;
+    this._rifeOutTexs2 = [];
     this._rifeTexW = texW;
     this._rifeTexH = texH;
     this._rifeHasPrev = false;   // 尺寸变化后上一帧失效
@@ -2470,6 +2479,81 @@ class VideoRenderer {
     }
   }
 
+  // ★ 2.2.16：按需分配第二组 mid 输出纹理（4 张，与 A 组同规格）。
+  _ensureRifeOutSetB() {
+    if (this._rifeOutTexs2 && this._rifeOutTexs2.length) return this._rifeOutTexs2;
+    const texW = this._rifeTexW;
+    const texH = this._rifeTexH;
+    if (!this.device || !texW || !texH) return [];
+    const arr = [];
+    try {
+      for (let i = 0; i < 4; i++) {
+        arr.push(this.device.createTexture({
+          size: [texW, texH, 1],
+          format: 'rgba8unorm',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
+            GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT |
+            GPUTextureUsage.COPY_SRC,
+        }));
+      }
+    } catch {
+      for (const t of arr) { try { t.destroy(); } catch {} }
+      return [];
+    }
+    this._rifeOutTexs2 = arr;
+    return arr;
+  }
+
+  // ★ 2.2.16：选本对生成要写入的 mid 输出组 —— 避开仍被待播槽位引用的纹理。
+  _pickRifeOutTexs(n) {
+    const A = this._rifeOutTexs || [];
+    let B = this._rifeOutTexs2 || [];
+    const inUse = new Set();
+    if (this._rifeSlotIdx < this._rifeSlots.length) {
+      for (const d of this._rifeSlots.slice(this._rifeSlotIdx)) {
+        if (d && d.kind === 'mid' && d.tex) inUse.add(d.tex);
+      }
+    }
+    const free = (arr) => arr.length >= n && !arr.some((t) => inUse.has(t));
+    if (free(A)) return A.slice(0, n);
+    if (!B.length) B = this._ensureRifeOutSetB();
+    if (free(B)) return B.slice(0, n);
+    // 两组都被排队中的槽位引用（长时间卡顿/严重积压）：丢弃旧待播队列后复用 A
+    this._rifeSlots = [];
+    this._rifeSlotIdx = 0;
+    return A.slice(0, n);
+  }
+
+  // ★ 2.2.16：全图静态挂起（dataset.rifeStaticSkip='full' 显式开启）期间复用上一对
+  //   mid / 源帧纹理按当前相位规划补发槽位，维持 60fps 槽位节奏；否则不生成会让
+  //   队列耗尽 → 每拍回退源帧（周期性顿挫）。
+  _reuseRifeSlotsForStatic() {
+    if (!this._rifeHasPrev || !this._rifePrevTex || !(this._rifeEffMul > 1.02)) return false;
+    const mids = this._rifeMidTexs || [];
+    if (!mids.length || !this._rifeMidTex) return false;
+    const plan = this._planRifePair(this._rifeEffMul);
+    if (!plan.entries.length) return false;
+    this._rifeOutCarry = plan.carry;
+    const srcTex = this._rifePrevTex;
+    const descs = plan.entries.map((e) => (e.type === 'source'
+      ? { kind: 'source', tex: srcTex }
+      : { kind: 'mid', tex: mids[e.idx % mids.length], phase: e.phase }));
+    const carrySlots = [];
+    if (this._rifeSlotIdx < this._rifeSlots.length) {
+      const rest = this._rifeSlots.slice(this._rifeSlotIdx).filter((d) => d && d.tex);
+      const keep = Math.max(0, _RIFE_SLOT_QUEUE_MAX - descs.length);
+      for (const d of rest.slice(Math.max(0, rest.length - keep))) carrySlots.push(d);
+    }
+    this._rifeSlots = carrySlots.concat(descs);
+    this._rifeSlotIdx = 0;
+    this._rifePairReady = true;
+    this._rifePairTexB = srcTex;
+    this._rifePublishedSeq = this._rifeSrcTickSeq || 0;
+    this._rifeMidPending = true;
+    this._rifeMidShown = false;
+    return true;
+  }
+
   // ★ P1-6：与取帧方式无关的中间帧生成。
   //   每轮：<video> → curr，与上一帧 prev 生成 mid；成功后 prev↔curr 乒乓。
   //   首帧只建立 prev（否则 prev 与 curr 是同一帧，插值等于不动）。
@@ -2523,7 +2607,7 @@ class VideoRenderer {
     //   进入判据（连续 10 次静态判定）在 rife.js 侧维护，退出立即。
     if (globalThis.HdrRife.isFullStatic && globalThis.HdrRife.isFullStatic()) {
       this._rifeFullStaticTick = (this._rifeFullStaticTick || 0) + 1;
-      if (this._rifeFullStaticTick % 6 !== 0) return;
+      if (this._rifeFullStaticTick % 6 !== 0 && this._reuseRifeSlotsForStatic()) return;
     }
     // ★ 2.2.4：源帧率达到 rifeMaxFps 上限时【自动关闭 RIFE 插帧】（清 mid 并
     //   退回原帧渲染；明显低于上限才恢复）—— 旧实现只 return：起播第一秒
@@ -2576,7 +2660,7 @@ class VideoRenderer {
     }
     const prevTex = this._rifePrevTex;
     const currTex = this._rifeCurrTex;
-    const outTexs = (this._rifeOutTexs || []).slice(0, plan.phases.length);
+    const outTexs = this._pickRifeOutTexs(plan.phases.length);
     if (outTexs.length < plan.phases.length) return;
     // ★ 2.2.4：捕获生成代号 —— 在途期间被关闭/重置时丢弃结果
     const rifeEpoch = this._rifeEpoch || 0;
@@ -2609,12 +2693,13 @@ class VideoRenderer {
           const descs = plan.entries.map((e) => (e.type === 'source'
             ? { kind: 'source', tex: currTex }
             : { kind: 'mid', tex: mids[e.idx] }));
+          // ★ 2.2.16：弹性槽位队列 —— 保留全部未消费槽位（含 mid），相位跨对连续、
+          //   不再因新一对发布丢弃旧 mid 导致相位跳变/槽位耗尽回退。上限保护防积压。
           const carrySlots = [];
           if (this._rifeSlotIdx < this._rifeSlots.length) {
-            for (const d of this._rifeSlots.slice(this._rifeSlotIdx)) {
-              if (d && d.kind === 'source' && d.tex === prevTex) carrySlots.push(d);
-              if (carrySlots.length >= 2) break;
-            }
+            const rest = this._rifeSlots.slice(this._rifeSlotIdx).filter((d) => d && d.tex);
+            const keep = Math.max(0, _RIFE_SLOT_QUEUE_MAX - descs.length);
+            for (const d of rest.slice(Math.max(0, rest.length - keep))) carrySlots.push(d);
           }
           this._rifeSlots = carrySlots.concat(descs);
           this._rifeSlotIdx = 0;
@@ -4486,9 +4571,11 @@ class VideoRenderer {
     this._rifeMidTex = null;
     const rifeTexs = [this._rifeOutTex, this._rifePrevTex, this._rifeCurrTex]
       .concat((this._rifeOutTexs || []).slice(1))
+      .concat(this._rifeOutTexs2 || [])
       .filter(Boolean);
     this._rifeOutTex = null;
     this._rifeOutTexs = [];
+    this._rifeOutTexs2 = [];
     this._rifePrevTex = null;
     this._rifeCurrTex = null;
     this._rifeMidTexs = [];

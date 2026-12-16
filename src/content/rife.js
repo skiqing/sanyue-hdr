@@ -552,7 +552,11 @@ async function generateMid(device, prevTex, currTex, w, h, outTex) {
               if (st !== null) {
                 const skip = st && !staticSkipDisabled();
                 rt.setStatic(skip);
-                _noteFullStatic(skip);
+                // ★ 2.2.16：全图挂起只允许 dataset.rifeStaticSkip='full' 显式开启。
+                //   旧实现无条件按 skip 武装 _fullStaticArmed，默认设置下也会在
+                //   静态/静态占比高的画面触发「每 6 帧才生成一次」，而呈现侧仍按
+                //   输出节拍抽槽 —— 槽位耗尽后回退重复源帧，真机表现为周期性顿挫。
+                _noteFullStatic(skip && _fullStaticMode());
               }
             }).catch(() => {});
           }
@@ -604,7 +608,11 @@ async function generateMids(device, prevTex, currTex, w, h, ts, outTexs) {
               if (st !== null) {
                 const skip = st && !staticSkipDisabled();
                 rt.setStatic(skip);
-                _noteFullStatic(skip);
+                // ★ 2.2.16：全图挂起只允许 dataset.rifeStaticSkip='full' 显式开启。
+                //   旧实现无条件按 skip 武装 _fullStaticArmed，默认设置下也会在
+                //   静态/静态占比高的画面触发「每 6 帧才生成一次」，而呈现侧仍按
+                //   输出节拍抽槽 —— 槽位耗尽后回退重复源帧，真机表现为周期性顿挫。
+                _noteFullStatic(skip && _fullStaticMode());
               }
             }).catch(() => {});
           }
