@@ -8,6 +8,38 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [2.2.14] — 2026-12-16
+
+RIFE 诊断补全（C3）：诊断面板「帧插值」一行现在直接给出适配器与能力、输入阶梯
+/半速、GPU 占空比、输入重采样路径与每帧耗时、submit 次数、调优命中来源，用于
+真机判断 GPU 利用率低到底卡在节拍（占空比）、输入拷贝还是调优回退。
+
+### 诊断
+
+- **设备与能力（`video.js` `readDiagnostics().rife`）**：新增 `adapter`（适配器描述，
+  缺失时拼 vendor/architecture/device/deviceType）与 `features`（`shader-f16` /
+  `subgroups` / `timestamp-query` 实际可用项）。
+- **阶梯状态**：新增 `tier`（0/1/2 输入阶梯）与 `halfRate`（半速标志），降级/预热
+  状态也带同一组补充字段。
+- **占空比 `duty`**：按窗口累计 RIFE GPU 忙时（`_noteRifeGpuMs`）/窗口墙钟跨度，
+  满 1s 输出百分比并滚动，窗口切换 >1s（暂停）自动忽略空档；换档/重置清空窗口。
+- **输入取帧 `input` / `inputMs` / `inputCpuMs`**：`input` 仍为 `ext`/`copy`；
+  `_rifeInputDraw` 每 4 帧用 timestamp-query 夹住重采样 pass 测 GPU 耗时（`inputMs`，
+  设备不支持则 null）；主线程 `_copyVideoToRifeTex` 同步提交耗时进 16 条窗口
+  （`inputCpuMs`）。探针资源 destroy 时释放。
+- **submit 计数 `submits`**：`rife-rt.js` 生产生成路径（`recordMulti` / `runPair` /
+  `runPairTimed` / `prepPair` / `runT`）累计 `{submits, pairs, phases}`，诊断给
+  `rife/pairs/phases/perPair` 与输入 `input/inputFrames`（C1 合并单 submit 后
+  `perPair` 应为 1）。
+- **调优命中 `tune`**：`rife.js` 记录 `_tuneInfo`（`cache` 命中持久化缓存 / `fresh`
+  首次调优 / `disabled` / `timeout` / `fail` / `invalid`，含参数描述与耗时），经
+  `HdrRife.getRuntimeInfo(device, w, h)` 与 rt `stats` 一起透出诊断。
+- **面板与本地化**：诊断行追加 `{mul}× → {fps}fps`、`呈现 {fps}fps`、`占空 {pct}%`、
+  `输入 {path} {ms}ms`、`提交 {n}/对`、`tier/半速`、`调优 缓存/首次/禁用/超时/失败/无效`；
+  新增 13 个键同步进 `zh_CN` / `en` locale（保留旧键与旧字段，旧内容脚本兼容）。
+
+---
+
 ## [2.2.13] — 2026-12-16
 
 RIFE 输入取帧去主线程 2D canvas（C2）：从 `<video>` 到 RIFE 输入纹理的转换改由

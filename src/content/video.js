@@ -257,6 +257,22 @@ class VideoRenderer {
     this._rifeTierIdx = 0;           // 慢 GPU 自适应阶梯（0=720p/原尺寸 1=480p 2=360p）
     this._rifeContentW = 0;         // 内容在纹理中的实际宽度（UV 修正用）
     this._rifeContentH = 0;         // 内容在纹理中的实际高度（UV 修正用）
+    // ★ 2.2.14（C3）：诊断补全 —— 输入重采样 GPU 计时探针 / CPU 开销 / submit 计数 / 占空比
+    this._rifeInTq = null;
+    this._rifeInResolve = null;
+    this._rifeInBuf = null;
+    this._rifeInProbeTried = false;
+    this._rifeInProbeOn = false;
+    this._rifeInPending = false;
+    this._rifeInDrawCount = 0;
+    this._rifeInTimes = [];         // 最近若干次输入重采样 pass 的 GPU 耗时（ms）
+    this._rifeInputFrames = 0;      // 输入取帧成功次数（含 ext / copy）
+    this._rifeInputSubmits = 0;     // 输入重采样 submit 次数（每帧 1 次）
+    this._rifeInputCpuTimes = [];   // 主线程 _copyVideoToRifeTex 耗时（ms，最近若干次）
+    this._rifeDutyAt = 0;           // 占空比窗口：上一次 pair 完成时刻
+    this._rifeDutyBusy = 0;         // 窗口内 RIFE GPU 忙时（ms）
+    this._rifeDutySpan = 0;         // 窗口墙钟跨度（ms）
+    this._rifeDutyPct = null;       // 最近一窗占空比（%）
     this._snapshotCanvas = null;
     this._snapshotCtx = null;
     this._loggedCanvasFallback = false;
@@ -1807,22 +1823,114 @@ class VideoRenderer {
   }
 
   // 一次全屏三角重采样：源 → 目标 RIFE 输入纹理
+  // ★ 2.2.14（C3）：每 4 帧用 timestamp-query 夹住重采样 pass 测 GPU 耗时
+  //   （输入取帧每帧成本）；设备不支持或探测失败静默退回无探针编码，不影响取帧。
   _rifeInputDraw(pipeline, bindGroup, view) {
     const device = this.device;
-    const encoder = device.createCommandEncoder();
-    const pass = encoder.beginRenderPass({
-      colorAttachments: [{
-        view,
-        loadOp: 'clear',
-        storeOp: 'store',
-        clearValue: { r: 0, g: 0, b: 0, a: 1 },
-      }],
-    });
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, bindGroup);
-    pass.draw(3);
-    pass.end();
+    const wantProbe = this._ensureRifeInputProbe() && !this._rifeInPending
+      && ((this._rifeInDrawCount++ & 3) === 0);
+    const encode = (withProbe) => {
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [{
+          view,
+          loadOp: 'clear',
+          storeOp: 'store',
+          clearValue: { r: 0, g: 0, b: 0, a: 1 },
+        }],
+        ...(withProbe ? {
+          timestampWrites: {
+            querySet: this._rifeInTq,
+            beginningOfPassWriteIndex: 0,
+            endOfPassWriteIndex: 1,
+          },
+        } : {}),
+      });
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bindGroup);
+      pass.draw(3);
+      pass.end();
+      if (withProbe) {
+        encoder.resolveQuerySet(this._rifeInTq, 0, 2, this._rifeInResolve, 0);
+        encoder.copyBufferToBuffer(this._rifeInResolve, 0, this._rifeInBuf, 0, 16);
+      }
+      return encoder;
+    };
+    let encoder = null;
+    let probed = false;
+    if (wantProbe) {
+      try {
+        encoder = encode(true);
+        probed = true;
+      } catch {
+        this._rifeInProbeOn = false;   // 探测失败 → 停用，不影响正常取帧
+        encoder = null;
+      }
+    }
+    if (!encoder) encoder = encode(false);
     device.queue.submit([encoder.finish()]);
+    this._rifeInputFrames = (this._rifeInputFrames || 0) + 1;
+    this._rifeInputSubmits = (this._rifeInputSubmits || 0) + 1;
+    if (probed) this._readRifeInputGpuTime();
+  }
+
+  // ★ 2.2.14（C3）：输入重采样 GPU 计时探针（同主管线 _ensureMainGpuProbe 口径）
+  _ensureRifeInputProbe() {
+    if (this._rifeInProbeOn) return true;
+    if (this._rifeInProbeTried) return false;
+    this._rifeInProbeTried = true;
+    try {
+      const dev = this.device;
+      if (!dev || !dev.features || typeof dev.features.has !== 'function'
+        || !dev.features.has('timestamp-query') || typeof dev.createQuerySet !== 'function') {
+        return false;
+      }
+      const usage = (typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage) || {};
+      this._rifeInTq = dev.createQuerySet({ type: 'timestamp', count: 2 });
+      this._rifeInResolve = dev.createBuffer({
+        size: 16,
+        usage: (usage.QUERY_RESOLVE | usage.COPY_SRC) || 0,
+      });
+      this._rifeInBuf = dev.createBuffer({
+        size: 16,
+        usage: (usage.COPY_DST | usage.MAP_READ) || 0,
+      });
+      this._rifeInProbeOn = true;
+      return true;
+    } catch { return false; }
+  }
+
+  _readRifeInputGpuTime() {
+    const buf = this._rifeInBuf;
+    if (!buf) return;
+    this._rifeInPending = true;
+    const readMode = (typeof GPUMapMode !== 'undefined' && GPUMapMode && GPUMapMode.READ)
+      ? GPUMapMode.READ : 1;
+    Promise.resolve(buf.mapAsync(readMode)).then(() => {
+      let ms = null;
+      try {
+        const ts = new BigUint64Array(buf.getMappedRange().slice(0));
+        ms = Number(ts[1] - ts[0]) / 1e6;
+      } catch { ms = null; }
+      try { buf.unmap(); } catch {}
+      if (Number.isFinite(ms) && ms >= 0 && ms < 500) {
+        const arr = this._rifeInTimes || (this._rifeInTimes = []);
+        arr.push(ms);
+        if (arr.length > 8) arr.shift();
+      }
+      this._rifeInPending = false;
+    }).catch(() => {
+      try { buf.unmap(); } catch {}
+      this._rifeInPending = false;
+    });
+  }
+
+  // 占空比窗口清零（切 tier/半速/重置后旧读数不再代表当前配置）
+  _resetRifeDuty() {
+    this._rifeDutyAt = 0;
+    this._rifeDutyBusy = 0;
+    this._rifeDutySpan = 0;
+    this._rifeDutyPct = null;
   }
 
   // copy 路径 staging 纹理（源尺寸 1:1 承接 copyExternalImageToTexture）
@@ -2368,7 +2476,12 @@ class VideoRenderer {
     // 16 对齐由 _ensureRifeTextures 补齐（1080 → 1088），不再因源高非
     // 16 倍数而静默放弃 —— 1080p 是最常见的分辨率，不该被无声吞掉。
     this._ensureRifeTextures(w, h);
-    if (!this._copyVideoToRifeTex(this._rifeCurrTex, w, h)) return;
+    // ★ 2.2.14（C3）：量主线程取帧提交耗时（import/copy + submit，窗口最近 16 次）
+    const inputT0 = performance.now();
+    const copied = this._copyVideoToRifeTex(this._rifeCurrTex, w, h);
+    if (!copied) return;
+    this._rifeInputCpuTimes.push(performance.now() - inputT0);
+    if (this._rifeInputCpuTimes.length > 16) this._rifeInputCpuTimes.shift();
     if (!this._rifeHasPrev) {
       this._swapRifeTextures();
       return;
@@ -2469,6 +2582,21 @@ class VideoRenderer {
   //   半速（仅高帧率源）→ 降级，带恢复探测。
   _noteRifeGpuMs(gpuMs) {
     if (!Number.isFinite(gpuMs) || gpuMs <= 0) return;   // 设备丢失等 → 丢弃本次读数
+    // ★ 2.2.14（C3）：占空比 = 窗口内 RIFE GPU 忙时 / 窗口墙钟（忽略 >1s 的暂停空档）
+    const dutyNow = performance.now();
+    if (this._rifeDutyAt > 0) {
+      const dt = dutyNow - this._rifeDutyAt;
+      if (dt > 0 && dt < 1000) {
+        this._rifeDutySpan = (this._rifeDutySpan || 0) + dt;
+        this._rifeDutyBusy = (this._rifeDutyBusy || 0) + gpuMs;
+        if (this._rifeDutySpan >= 1000) {
+          this._rifeDutyPct = Math.round((this._rifeDutyBusy / this._rifeDutySpan) * 1000) / 10;
+          this._rifeDutySpan = 0;
+          this._rifeDutyBusy = 0;
+        }
+      }
+    }
+    this._rifeDutyAt = dutyNow;
     this._rifeGpuTimes.push(gpuMs);
     if (this._rifeGpuTimes.length > 6) this._rifeGpuTimes.shift();
     if (this._rifeGpuTimes.length >= 4) {
@@ -2551,6 +2679,7 @@ class VideoRenderer {
     }
     this._rifeTierIdx = (this._rifeTierIdx || 0) + 1;
     this._rifeGpuTimes = [];
+    this._resetRifeDuty();       // 换档后占空比窗口重新计
     this._rifeMidTex = null;      // 旧 mid 按旧尺寸采样，必须作废
     this._rifeMidTexs = [];
     this._rifeSlots = [];
@@ -2812,13 +2941,65 @@ class VideoRenderer {
         const mode = Number(this.settings?.frameInterpolation) || 0;
         if (mode === 0) return { mode: 'off' };
         if (mode === 1) return { mode: 'blend' };
+        // ★ 2.2.14（C3）：诊断补全 —— 适配器/特性、tier、占空比、输入路径与耗时、
+        //   submit 计数、调优命中。VM 单测里 this 只有最小字段，全部防御式取值。
+        const shared = this.shared || null;
+        const dev = this.device || null;
+        const devInfo = (dev && dev.__hdrAdapterInfo) || (shared && shared.adapterInfo) || null;
+        const adapter = devInfo
+          ? (devInfo.description || [devInfo.vendor, devInfo.architecture, devInfo.device]
+            .filter(Boolean).join(' '))
+          : '';
+        const features = [];
+        try {
+          const fs = dev && dev.features;
+          if (fs && typeof fs.has === 'function') {
+            for (const name of ['shader-f16', 'subgroups', 'timestamp-query']) {
+              if (fs.has(name)) features.push(name);
+            }
+          }
+        } catch { /* ignore */ }
+        const inTimes = this._rifeInTimes || [];
+        const cpuTimes = this._rifeInputCpuTimes || [];
+        const avgOf = (arr) => arr.reduce((a, b) => a + b, 0) / arr.length;
+        const rtInfo = (() => {
+          try {
+            const R = globalThis.HdrRife;
+            if (dev && R && typeof R.getRuntimeInfo === 'function') {
+              return R.getRuntimeInfo(dev, this._rifeTexW, this._rifeTexH) || null;
+            }
+          } catch { /* ignore */ }
+          return null;
+        })();
+        const st = rtInfo && rtInfo.stats;
+        const ti = rtInfo && rtInfo.tune;
+        const extra = {
+          adapter: adapter || null,
+          features,
+          tier: this._rifeTierIdx || 0,
+          halfRate: !!this._rifeHalfRate,
+          duty: typeof this._rifeDutyPct === 'number' ? this._rifeDutyPct : null,
+          input: this._rifeInputPath || null,
+          inputMs: inTimes.length ? Math.round(avgOf(inTimes) * 100) / 100 : null,
+          inputCpuMs: cpuTimes.length ? Math.round(avgOf(cpuTimes) * 1000) / 1000 : null,
+          submits: {
+            rife: st ? st.submits : null,
+            pairs: st ? st.pairs : null,
+            phases: st ? st.phases : null,
+            perPair: st && st.pairs ? Math.round((st.submits / st.pairs) * 10) / 10 : null,
+            input: this._rifeInputSubmits || 0,
+            inputFrames: this._rifeInputFrames || 0,
+          },
+          tune: ti ? { status: ti.status, desc: ti.desc || '', ms: ti.ms == null ? null : ti.ms } : null,
+        };
         if (this._rifeDegraded) {
-          return { mode: 'rife', status: 'degraded', reason: this._rifeDegradeReason || '未知' };
+          return { mode: 'rife', status: 'degraded', reason: this._rifeDegradeReason || '未知', ...extra };
         }
         const times = this._rifeGpuTimes || [];
         return {
           mode: 'rife',
           status: times.length ? 'active' : 'warming',
+          ...extra,
           // ★ 2.1：帧率上限生效时诊断面板显示实测源帧率，便于确认跳过原因
           capped: this._rifeFpsCapped ? (this._rifeCapFps || this._srcFps) : null,
           // ★ 2.2.8：倍率 / 有效倍率 / 实际输出目标帧率 / 当前 pair 相位数 / 迟到槽
@@ -2834,8 +3015,6 @@ class VideoRenderer {
           paused: !!this._rifePresentPaused,
           // ★ 2.1：降采样生效时诊断面板标注输入分辨率，便于确认开关真的作用了
           downscale: this._rifeDownscaleFactor < 1 ? '720p' : null,
-          // ★ 2.2.13（C2）：最近一次 RIFE 输入取帧路径（ext=external 零拷贝重采样 / copy=staging 兜底）
-          input: this._rifeInputPath || null,
           gpuMs: times.length ? Math.round((times.reduce((a, b) => a + b, 0) / times.length) * 10) / 10 : null,
           gpuMsMax: times.length ? Math.round(Math.max(...times) * 10) / 10 : null,
           samples: times.length,
@@ -3357,6 +3536,12 @@ class VideoRenderer {
     //    content/源映射键控，重置时清键强制下一帧重写；无其它需作废的像素资源。
     this._rifeInUboKey = '';
     this._rifeInputPath = '';
+    // ★ 2.2.14（C3）：诊断计数/占空比随状态重置（探针对象保留，避免在途 mapAsync 冲突）
+    this._rifeInTimes = [];
+    this._rifeInputFrames = 0;
+    this._rifeInputSubmits = 0;
+    this._rifeInputCpuTimes = [];
+    this._resetRifeDuty();
   }
 
   // ★ 阶段 2：重置降档（换源 / 设置更新时调用）。恢复原值 + 清零计数。
@@ -4231,6 +4416,15 @@ class VideoRenderer {
     this._rifeStageBind = null;
     this._rifeStageBindTex = null;
     this._rifeInputViews = null;
+    // ★ 2.2.14（C3）：输入计时探针资源
+    try { this._rifeInTq?.destroy(); } catch {}
+    try { this._rifeInResolve?.destroy(); } catch {}
+    try { this._rifeInBuf?.destroy(); } catch {}
+    this._rifeInTq = null;
+    this._rifeInResolve = null;
+    this._rifeInBuf = null;
+    this._rifeInProbeOn = false;
+    this._rifeInTimes = [];
     const releaseRifeTexs = () => {
       for (const t of rifeTexs) { try { t.destroy(); } catch {} }
     };

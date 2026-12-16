@@ -62,7 +62,17 @@ const CONV_TUNE_MAX_ENTRIES = 8;      // 持久化条目上限（超出按时间
 let _tuneStore = null;                // { entries: { [key]: { tune, at, ms } } }
 let _tuneStoreLoading = null;
 const _tuneMem = new Map();           // key → convTune（null = 本会话已放弃/失败）
+// ★ 2.2.14（C3）：调优来源/参数记录（诊断面板展示：缓存命中/首次/禁用/超时/失败）
+const _tuneInfo = new Map();          // key → { status, desc, ms }
 let _tuneDisabledLogged = false;
+
+function noteTuneInfo(key, status, desc, ms) {
+  _tuneInfo.set(key, {
+    status,
+    desc: desc || '',
+    ms: ms == null ? null : Math.round(ms),
+  });
+}
 
 function convTuneDatasetFlag() {
   try {
@@ -253,6 +263,7 @@ async function ensureConvTune(device, w, h, manifest) {
       _tuneDisabledLogged = true;
       console.info('[HDR Vision] RIFE 卷积内核调优已禁用（dataset.rifeTune=0），使用默认内核');
     }
+    noteTuneInfo(key, 'disabled', '', 0);
     _tuneMem.set(key, null);
     return null;
   }
@@ -263,6 +274,7 @@ async function ensureConvTune(device, w, h, manifest) {
     const cached = sanitizeConvTune(hit.tune, co, hasSg);
     if (cached) {
       _tuneMem.set(key, cached);
+      noteTuneInfo(key, 'cache', describeConvTune(cached), 0);
       console.info('[HDR Vision] RIFE 卷积内核命中缓存（' + w16 + '×' + h16 + ' 网格）：'
         + describeConvTune(cached));
       return cached;
@@ -275,6 +287,7 @@ async function ensureConvTune(device, w, h, manifest) {
     + (hasSg ? 'subgroups 可用' : '无 subgroups') + ' · 约数秒，仅首次）…');
   const t0 = performance.now();
   let timedOut = false;
+  let tuneFailed = false;
   let timer = 0;
   let best = null;
   try {
@@ -296,17 +309,20 @@ async function ensureConvTune(device, w, h, manifest) {
     }
   } catch (e) {
     clearTimeout(timer);
+    tuneFailed = true;
     best = null;
     console.warn('[HDR Vision] RIFE 卷积内核调优失败，使用默认内核:',
       e && e.message ? e.message : String(e));
   }
   const tune = sanitizeConvTune(best, co, hasSg);
   if (!tune) {
+    noteTuneInfo(key, timedOut ? 'timeout' : (tuneFailed ? 'fail' : 'invalid'), '', null);
     _tuneMem.set(key, null);
     return null;
   }
   const elapsed = performance.now() - t0;
   _tuneMem.set(key, tune);
+  noteTuneInfo(key, 'fresh', describeConvTune(tune), elapsed);
   console.info('[HDR Vision] RIFE 卷积内核已调优（' + Math.round(elapsed) + 'ms）：'
     + describeConvTune(tune) + '，已缓存');
   saveTuneEntry(key, tune, elapsed).catch(() => {});
@@ -635,7 +651,40 @@ function destroy() {
 function isF16Supported() { return _f16Supported; }
 function isFullStatic() { return _fullStaticArmed; }
 
+// ★ 2.2.14（C3）：诊断用运行时信息（调优来源/参数 + submit 计数）。
+//   tune 按 (适配器, 网格) 在 _tuneInfo 里找最近记录；stats 来自当前 (device, w×h)
+//   的 RT 实例（rt.stats）。任何缺失/异常都返回 null 字段，不影响诊断其余部分。
+function getRuntimeInfo(device, w, h) {
+  try {
+    let tune = null;
+    const w16 = w / 16, h16 = h / 16;
+    if (device && Number.isInteger(w16) && Number.isInteger(h16)) {
+      const prefix = adapterTuneKey(device) + '|';
+      const suffix = '|' + w16 + 'x' + h16;
+      for (const [k, ti] of _tuneInfo) {
+        if (k.startsWith(prefix) && k.endsWith(suffix)) {
+          tune = { status: ti.status, desc: ti.desc, ms: ti.ms };
+          break;
+        }
+      }
+    }
+    let rt = null;
+    const key = w + 'x' + h;
+    if (_rt && _rtDevice === device && _rtKey === key) rt = _rt;
+    if (!rt) {
+      for (const e of _rtCache) {
+        if (e.device === device && e.key === key) { rt = e.rt; break; }
+      }
+    }
+    const st = rt && rt.stats;
+    const stats = st
+      ? { submits: st.submits || 0, pairs: st.pairs || 0, phases: st.phases || 0 }
+      : null;
+    return { tune, stats };
+  } catch { return { tune: null, stats: null }; }
+}
+
 // 暴露到全局（content script 非模块环境）
 if (typeof globalThis !== 'undefined') {
-  globalThis.HdrRife = { ensureRT, generateMid, generateMids, destroy, isF16Supported, ensureMidTex, isFullStatic };
+  globalThis.HdrRife = { ensureRT, generateMid, generateMids, destroy, isF16Supported, ensureMidTex, isFullStatic, getRuntimeInfo };
 }

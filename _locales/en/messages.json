@@ -655,6 +655,58 @@
       "description": "Diagnostics (2.1)",
       "message": "Skipped: source {fps}fps ≥ cap"
    },
+   "diagRifeOut": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "{mul}× → {fps}fps"
+   },
+   "diagRifePresentFps": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "present {fps}fps"
+   },
+   "diagRifeDuty": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "duty {pct}%"
+   },
+   "diagRifeInput": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "input {path}{ms}"
+   },
+   "diagRifeSubmits": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "submit {n}/pair"
+   },
+   "diagRifeTier": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "tier {n}"
+   },
+   "diagRifeHalf": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "half-rate"
+   },
+   "diagRifeTuneCache": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "tune cached"
+   },
+   "diagRifeTuneFresh": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "tune fresh"
+   },
+   "diagRifeTuneDisabled": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "tune disabled"
+   },
+   "diagRifeTuneTimeout": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "tune timeout"
+   },
+   "diagRifeTuneFail": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "tune failed"
+   },
+   "diagRifeTuneInvalid": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "tune invalid"
+   },
    "diagGpu": {
       "description": "Diagnostics (2.1)",
       "message": "GPU"

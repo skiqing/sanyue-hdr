@@ -1614,6 +1614,10 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
   const Z0A = C1 % 4 === 0 ? C1 / 4 : C1; // conv0a kernel packs 4 channels only when C1 is /4
 
   const allBufs = []; // everything bufBytes made - destroy() releases the lot
+  // ★ 2.2.14（C3）：submit 计数（诊断面板核对合并提交是否生效：pairs 对 / submits 次）
+  //   只统计生产生成路径（recordMulti / runPair / runT / prepPair），不含初始化权重转换、
+  //   调优与 profile 探针。timed 变体与普通变体共用同一 submit，不会重复计数。
+  const stats = { submits: 0, pairs: 0, phases: 0 };
   const bufBytes = (bytes, usage = GPUBufferUsage.STORAGE) => {
     const b = device.createBuffer({
       size: Math.ceil(bytes / 4) * 4,
@@ -2314,6 +2318,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
   function prepPair(a, b) {
     const enc = device.createCommandEncoder();
     recordTrunk(a, b, enc);
+    stats.submits++; stats.pairs++;
     device.queue.submit([enc.finish()]);
   }
   // head recording (no submit): the per-mid FiLM + convblocks 6,7 + deconv +
@@ -2405,6 +2410,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
   function runT(t, outTex) {
     const enc = device.createCommandEncoder();
     recordHead(t, outTex, enc);
+    stats.submits++; stats.phases++;
     device.queue.submit([enc.finish()]);
   }
   // half-speed path: prep pair + run ONE mid in a SINGLE submit (trunk + head
@@ -2417,6 +2423,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     const enc = device.createCommandEncoder();
     recordTrunk(a, b, enc);
     recordHead(t, outTex, enc);
+    stats.submits++; stats.pairs++; stats.phases++;
     device.queue.submit([enc.finish()]);
   }
 
@@ -2446,6 +2453,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
       recordHead(t, outTex, enc, { querySet: tqSet, idx: 1 });
       enc.resolveQuerySet(tqSet, 0, 2, tqResolve, 0);
       enc.copyBufferToBuffer(tqResolve, 0, slot.buf, 0, 16);
+      stats.submits++; stats.pairs++; stats.phases++;
       device.queue.submit([enc.finish()]);
     } catch (e) {
       slot.busy = false;   // 编码/提交同步抛错时释放槽位（否则 4 次后永久退回非计时路径）
@@ -2487,6 +2495,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
       enc.resolveQuerySet(tqSet, 0, 2, tqResolve, 0);
       enc.copyBufferToBuffer(tqResolve, 0, timedSlot.buf, 0, 16);
     }
+    stats.submits++; stats.pairs++; stats.phases += ts.length;
     device.queue.submit([enc.finish()]);
   }
 
@@ -2585,7 +2594,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
 
   return { run, runMulti, prepPair, runT, runPair, runPairTimed,
     runPairMulti, runPairMultiTimed, profile, profileT, destroy, w, h,
-    setStatic, pollStatic, pollStaticRaw };
+    setStatic, pollStatic, pollStaticRaw, stats };
 }
 
 

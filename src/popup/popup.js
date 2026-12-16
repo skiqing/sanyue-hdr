@@ -2496,6 +2496,41 @@
       if (rf.capped) {
         rifeText = diagFill(tr('diagRifeCapped', '跳过：源 {fps}fps ≥ 上限'), { fps: rf.capped });
       }
+      // ★ 2.2.14（C3）：诊断补全 —— 倍率/输出/呈现、占空比、输入路径与耗时、
+      //   submit/对、tier/半速、调优命中（rife 模式各状态共用）
+      if (rifeText && rf.mode === 'rife') {
+        if (rf.effMul && rf.outFps) {
+          rifeText += ' · ' + diagFill(tr('diagRifeOut', '{mul}× → {fps}fps'),
+            { mul: rf.effMul, fps: rf.outFps });
+        }
+        if (rf.presentFps) {
+          rifeText += ' · ' + diagFill(tr('diagRifePresentFps', '呈现 {fps}fps'),
+            { fps: rf.presentFps });
+        }
+        if (rf.duty !== null && rf.duty !== undefined) {
+          rifeText += ' · ' + diagFill(tr('diagRifeDuty', '占空 {pct}%'), { pct: rf.duty });
+        }
+        if (rf.input) {
+          const ims = (typeof rf.inputMs === 'number') ? ' ' + rf.inputMs + 'ms' : '';
+          rifeText += ' · ' + diagFill(tr('diagRifeInput', '输入 {path}{ms}'),
+            { path: rf.input, ms: ims });
+        }
+        const sb = rf.submits;
+        if (sb && sb.perPair !== null && sb.perPair !== undefined) {
+          rifeText += ' · ' + diagFill(tr('diagRifeSubmits', '提交 {n}/对'), { n: sb.perPair });
+        }
+        if (rf.tier > 0 || rf.halfRate) {
+          rifeText += ' · ' + diagFill(tr('diagRifeTier', 'tier {n}'), { n: rf.tier || 0 })
+            + (rf.halfRate ? ' ' + tr('diagRifeHalf', '半速') : '');
+        }
+        const ts = rf.tune && rf.tune.status;
+        if (ts === 'cache') rifeText += ' · ' + tr('diagRifeTuneCache', '调优 缓存');
+        else if (ts === 'fresh') rifeText += ' · ' + tr('diagRifeTuneFresh', '调优 首次');
+        else if (ts === 'disabled') rifeText += ' · ' + tr('diagRifeTuneDisabled', '调优 禁用');
+        else if (ts === 'timeout') rifeText += ' · ' + tr('diagRifeTuneTimeout', '调优 超时');
+        else if (ts === 'fail') rifeText += ' · ' + tr('diagRifeTuneFail', '调优 失败');
+        else if (ts === 'invalid') rifeText += ' · ' + tr('diagRifeTuneInvalid', '调优 无效');
+      }
       if (rf.downscale && rifeText) rifeText += ' · ' + rf.downscale;
     }
     add('diagRife', tr('diagRife', '帧插值'), rifeText, { hideIfEmpty: false });

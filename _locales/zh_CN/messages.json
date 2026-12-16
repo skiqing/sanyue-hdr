@@ -655,6 +655,58 @@
       "description": "Diagnostics (2.1)",
       "message": "跳过：源 {fps}fps ≥ 上限"
    },
+   "diagRifeOut": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "{mul}× → {fps}fps"
+   },
+   "diagRifePresentFps": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "呈现 {fps}fps"
+   },
+   "diagRifeDuty": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "占空 {pct}%"
+   },
+   "diagRifeInput": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "输入 {path}{ms}"
+   },
+   "diagRifeSubmits": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "提交 {n}/对"
+   },
+   "diagRifeTier": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "tier {n}"
+   },
+   "diagRifeHalf": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "半速"
+   },
+   "diagRifeTuneCache": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "调优 缓存"
+   },
+   "diagRifeTuneFresh": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "调优 首次"
+   },
+   "diagRifeTuneDisabled": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "调优 禁用"
+   },
+   "diagRifeTuneTimeout": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "调优 超时"
+   },
+   "diagRifeTuneFail": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "调优 失败"
+   },
+   "diagRifeTuneInvalid": {
+      "description": "Diagnostics (2.2.14 C3)",
+      "message": "调优 无效"
+   },
    "diagGpu": {
       "description": "Diagnostics (2.1)",
       "message": "GPU"
