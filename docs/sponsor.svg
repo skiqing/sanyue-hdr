@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="180" height="44" viewBox="0 0 180 44" role="img" aria-label="Sponsor · 赞赏">
+  <defs>
+    <linearGradient id="sg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fb7185"/>
+      <stop offset="1" stop-color="#e11d48"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="178" height="42" rx="21" fill="url(#sg)" stroke="#ffffff" stroke-opacity=".3" stroke-width="1"/>
+  <rect x="5" y="4" width="170" height="17" rx="8.5" fill="#ffffff" fill-opacity=".12"/>
+  <path d="M25 30.4C21.1 28 14.6 23.7 14.6 18.9C14.6 16.2 16.6 14.3 19.3 14.3C21.3 14.3 23.4 15.6 25 17.8C26.6 15.6 28.7 14.3 30.7 14.3C33.4 14.3 35.4 16.2 35.4 18.9C35.4 23.7 28.9 28 25 30.4Z" fill="#ffffff"/>
+  <text x="44" y="28" font-family="-apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="17" font-weight="700" fill="#ffffff">Sponsor</text>
+  <text x="117" y="27.5" font-family="-apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="600" fill="#ffffff" fill-opacity=".92">· 赞赏</text>
+</svg>

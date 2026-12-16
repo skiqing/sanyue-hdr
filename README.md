@@ -1,4 +1,4 @@
-# 卅月 HDR
+<h1 align="left">卅月 HDR <a href="#赞助"><img align="right" src="docs/sponsor.svg" alt="Sponsor · 赞赏" height="30"></a></h1>
 
 > Unleash Double HDR in Your Browser. / Perfect HDR, Awakened in Your Browser.
 
@@ -145,6 +145,14 @@ npm run rife:tune      # RIFE 卷积内核自动调优门禁（首次调优/缓�
 ## 隐私
 
 完全本地运行，不收集、不上传任何数据。详见 [隐私政策](https://skiqing.github.io/sanyue-hdr/privacy-policy.html)。
+
+## 赞助
+
+如果这个扩展让你看到了更舒服的 HDR 画面，欢迎扫码赞赏支持开发。金额随意，感谢每一份支持。
+
+<img src="docs/sponsor/alipay.png" alt="支付宝赞赏码" width="260">
+
+支付宝「扫一扫」扫码 · 完全自愿，不影响任何功能
 
 ## 许可
 

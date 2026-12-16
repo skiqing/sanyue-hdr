@@ -81,11 +81,53 @@
     a { color: var(--accent); text-decoration: none; }
     a:hover { text-decoration: underline; }
     .center { text-align: center; }
+
+    /* Sponsor badge & modal */
+    header .wrap { position: relative; }
+    .sponsor-badge {
+      position: absolute; top: -42px; right: 24px; display: block; line-height: 0;
+      border-radius: 999px; transition: transform .16s ease, filter .16s ease;
+    }
+    .sponsor-badge img { width: 180px; height: auto; display: block; }
+    .sponsor-badge:hover { transform: translateY(-1px); filter: brightness(1.06); text-decoration: none; }
+    .sponsor-badge:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    .modal {
+      position: fixed; inset: 0; z-index: 50; display: none;
+      align-items: center; justify-content: center; padding: 24px;
+      background: rgba(4, 7, 12, .74); backdrop-filter: blur(6px);
+    }
+    .modal.open { display: flex; }
+    .modal-card {
+      position: relative; width: min(380px, 100%); max-height: 92vh; overflow: auto;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 20px;
+      padding: 26px 24px 22px; text-align: center;
+      box-shadow: 0 24px 70px rgba(0, 0, 0, .5);
+    }
+    .modal-card h2 { margin-bottom: 8px; font-size: 20px; }
+    .modal-card p { color: var(--muted); font-size: 13.5px; }
+    .modal-qr {
+      display: block; width: min(264px, 70vw); height: auto; margin: 16px auto 12px;
+      border-radius: 12px; border: 1px solid var(--border);
+    }
+    .modal-hint { font-size: 12.5px; }
+    .modal-close {
+      position: absolute; top: 12px; right: 12px; width: 32px; height: 32px;
+      border: 1px solid var(--border); border-radius: 50%; cursor: pointer;
+      background: var(--card); color: var(--muted); font-size: 18px; line-height: 1;
+    }
+    .modal-close:hover { color: var(--text); border-color: var(--accent-dim); }
+    @media (max-width: 560px) {
+      .sponsor-badge { top: -40px; right: 8px; }
+      .sponsor-badge img { width: 136px; }
+    }
   </style>
 </head>
 <body>
   <header>
     <div class="wrap">
+      <a class="sponsor-badge" id="sponsorOpen" href="sponsor/alipay.png" aria-haspopup="dialog" aria-controls="sponsorModal" title="赞助支持">
+        <img src="sponsor.svg" alt="Sponsor · 赞赏" width="180" height="44">
+      </a>
       <img src="icon128.png" alt="卅月 HDR" class="logo">
       <h1>卅月 HDR</h1>
       <p class="tagline">Perfect HDR, Awakened in Your Browser.</p>
@@ -157,10 +199,48 @@
     </div>
   </section>
 
+  <div class="modal" id="sponsorModal" role="dialog" aria-modal="true" aria-labelledby="sponsorTitle" aria-hidden="true">
+    <div class="modal-card" role="document">
+      <button class="modal-close" id="sponsorClose" type="button" aria-label="关闭">×</button>
+      <h2 id="sponsorTitle">赞助支持</h2>
+      <p>如果这个扩展对你有帮助，欢迎用支付宝扫码赞赏，金额随意。</p>
+      <img class="modal-qr" src="sponsor/alipay.png" alt="支付宝赞赏码">
+      <p class="modal-hint">打开支付宝「扫一扫」→ 扫码 → 输入任意金额</p>
+    </div>
+  </div>
+
   <footer>
     <div class="wrap">
       © 2026 卅月 · MIT License · 完全本地处理，不收集任何数据
     </div>
   </footer>
+  <script>
+    (function () {
+      var open = document.getElementById('sponsorOpen');
+      var modal = document.getElementById('sponsorModal');
+      var close = document.getElementById('sponsorClose');
+      if (!open || !modal) return;
+      function show(e) {
+        if (e) e.preventDefault();
+        modal.classList.add('open');
+        modal.setAttribute('aria-hidden', 'false');
+        document.body.style.overflow = 'hidden';
+        close.focus();
+      }
+      function hide() {
+        modal.classList.remove('open');
+        modal.setAttribute('aria-hidden', 'true');
+        document.body.style.overflow = '';
+        open.focus();
+      }
+      open.addEventListener('click', show);
+      close.addEventListener('click', hide);
+      modal.addEventListener('click', function (e) { if (e.target === modal) hide(); });
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && modal.classList.contains('open')) hide();
+      });
+      if (location.hash === '#sponsor') show();
+    })();
+  </script>
 </body>
 </html>
