@@ -78,6 +78,10 @@ function _gpuErrorStorm(device) {
 // ★ 2.2.9：常见标称呈现帧率 —— rAF 中位间隔换算后吸附到标称值（如 60Hz 屏
 //   实测 59.9fps → 60），避免 mEff 落在整数边缘（1.997×）让相位规划漂出多余相位。
 const _PRESENT_RATES = [24, 25, 30, 48, 50, 60, 72, 75, 90, 100, 120, 144, 165, 240];
+// ★ 2.2.15（P1）：对齐抬升允许的最大有效倍率（= 4 张 mid + 源帧）。120Hz 屏
+//   24fps×2/×3/×4 → 60/120/120（≤5×）、25fps → 60/120/120（4.8×）；每对最多
+//   4 张 mid 与 `_planRifePair` 的 `phases.length < 4` / `_rifeOutTexs` 4 张一致。
+const _RIFE_ALIGN_MAX_MUL = 5;
 
 class VideoRenderer {
   constructor(shared, video, settings) {
@@ -191,6 +195,8 @@ class VideoRenderer {
     this._rifeCapFps = 0;             // 触发关闭时的实测源帧率（诊断用）
     this._rifeEpoch = 0;              // 生成代号：关闭/重置使在途 generateMid 结果作废
     this._rifeCapLowSince = 0;        // 关闭态下窗口帧率持续偏低的起始时刻（恢复迟滞）
+    this._rifeCapLimit = 0;           // ★ 2.2.15：关闭时的有效上限（跟随刷新率后上限变化可立即恢复）
+    this._rifeFollowWaitAt = 0;       // ★ 2.2.15：跟随刷新率等待实测呈现帧率的起始时刻
     // ★ 2.2.7：60fps 呈现调度 —— 源帧 tick 画延迟一帧的源帧，rAF 在源帧中点画 mid。
     //   旧实现只在 rVFC 回调里画，30fps 源只能输出 30 次/秒（且每次都画上一对 mid，
     //   真实源帧反而被跳过）。现在两拍交替，30fps 源可真正输出 60 次/秒。
@@ -1990,8 +1996,7 @@ class VideoRenderer {
   _rifeUpdateTarget() {
     const rawMul = Number(this.settings?.rifeMultiplier);
     const mul = Number.isFinite(rawMul) && rawMul >= 1 ? Math.min(4, rawMul) : 2;
-    const rawLimit = Number(this.settings?.rifeMaxFps);
-    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 0;
+    const limit = this._rifeEffectiveMaxFps();
     const src = this._estimateSrcFps() || 0;
     let out = src > 0 ? src * mul : 0;
     if (limit > 0 && out > limit) out = limit;
@@ -2012,8 +2017,12 @@ class VideoRenderer {
     // ★ 2.2.10：低于呈现帧率且不能整除呈现帧率的输出会在屏幕刷新上周期性重复
     //   （24fps×2=48、25fps×2=50 在 60Hz 上每 4/5 帧顿一下：3:2 抖动）。这里把
     //   目标抬到「≤ 上限且能整除呈现帧率」的最小整数分频（24×2 → 60fps/mEff=2.5，
-    //   25×2 → 60fps/mEff=2.4），只做额外相位生成、不超 4× 上限；受限上限或 4×
-    //   不够时保持原目标。逃逸阀与高侧钳制共用 dataset.rifePresentClamp='0'。
+    //   25×2 → 60fps/mEff=2.4）；受上限或倍率上限限制抬不上去时保持原目标。
+    //   ★ 2.2.15（P1）：倍率上限 4× → 5×（120Hz 上 24×3/×4 → 120，25×3/×4 → 120
+    //   需 4.8×），每对最多 4 张 mid 与现有 `_planRifePair`/`_rifeOutTexs` 一致；
+    //   跟随刷新率且抬不上去（如 144Hz 上 24×4=96 需 6×）时退回不高于原目标、
+    //   能整除呈现的最大分频（96 → 72），消除 1.25/1.5 槽抖动。
+    //   逃逸阀与高侧钳制共用 dataset.rifePresentClamp='0'。
     if (!clampOff && present >= 24 && src > 0 && out > 0 && !presentClamped) {
       const cap = limit > 0 ? Math.min(limit, present) : present;
       if (cap > out + 0.01) {
@@ -2026,10 +2035,24 @@ class VideoRenderer {
             const cand = present / k;
             if (cand < out - 1e-6) break;
             if (cand > cap + 1e-6) continue;
-            if (cand / src > 4 + 1e-6) continue;
+            if (cand / src > _RIFE_ALIGN_MAX_MUL + 1e-6) continue;
             pick = cand;
           }
-          if (pick > 0) { out = pick; presentAligned = true; }
+          if (pick > 0) {
+            out = pick;
+            presentAligned = true;
+          } else if (this._rifeFollowRefresh()) {
+            let fall = 0;
+            for (let k = 1; k <= 30; k++) {
+              const cand = present / k;
+              if (cand > out + 1e-6) continue;
+              if (cand <= src * 1.02 + 1e-6) break;
+              if (cand / src > _RIFE_ALIGN_MAX_MUL + 1e-6) continue;
+              fall = cand;
+              break;
+            }
+            if (fall > 0) { out = fall; presentAligned = true; }
+          }
         }
       }
     }
@@ -2147,6 +2170,8 @@ class VideoRenderer {
     this._rifeGpuTimes = [];
     this._rifeHalfRate = false;
     this._rifeCapLowSince = 0;
+    this._rifeCapLimit = 0;
+    this._rifeFollowWaitAt = 0;
     // ★ 2.2.7：呈现调度与延迟源帧绑定组一并清掉（不能停在旧 prev/旧 mid 上）
     // ★ 2.2.8：多相位队列/纹理/相位余数/输出槽时钟一并作废
     this._rifeMidPending = false;
@@ -2184,8 +2209,44 @@ class VideoRenderer {
     this._rifeFpsCappedLogged = false;
     this._rifeCapFps = 0;
     this._rifeCapLowSince = 0;
+    this._rifeCapLimit = 0;
+    this._rifeFollowWaitAt = 0;
     console.info('[HDR Vision] RIFE 恢复插帧：源帧率 ' + (fps || '未知')
       + 'fps' + (limit > 0 ? ' 低于上限 ' + limit + 'fps' : '（上限设置无效）'));
+  }
+
+  // ★ 2.2.15（P0）：是否跟随实测呈现帧率作为 RIFE 上限/输出口径
+  _rifeFollowRefresh() {
+    return this.settings?.rifeFollowRefresh === true;
+  }
+
+  // 跟随刷新率但还没测到呈现帧率（rAF 采样不足 5 个间隔）：暂不能判定上限
+  _rifeFollowPending() {
+    return this._rifeFollowRefresh() && !((this._presentFps || 0) >= 24);
+  }
+
+  // 跟随刷新率且仍在等首次呈现采样（超过 1.2s 仍无 rAF 采样则放弃等待，
+  //   退回手动上限兜底，避免后台标签页等无 rAF 场景永久不插帧）
+  _rifeFollowWaiting() {
+    if (!this._rifeFollowPending()) {
+      this._rifeFollowWaitAt = 0;
+      return false;
+    }
+    const now = performance.now();
+    if (!this._rifeFollowWaitAt) this._rifeFollowWaitAt = now;
+    return (now - this._rifeFollowWaitAt) < 1200;
+  }
+
+  // ★ 2.2.15（P0）：有效帧率上限。跟随刷新率取实测呈现帧率（采样未就绪时
+  //   退回手动值兜底）；手动模式用 rifeMaxFps（缺失/非法 = 不限制）。
+  _rifeEffectiveMaxFps() {
+    const raw = Number(this.settings?.rifeMaxFps);
+    const manual = Number.isFinite(raw) && raw > 0 ? raw : 0;
+    if (this._rifeFollowRefresh()) {
+      const present = this._presentFps || 0;
+      if (present >= 24) return Math.min(240, present);
+    }
+    return manual;
   }
 
   // ★ 2.2.4：RIFE 帧率上限闸门 —— 源帧率达到「RIFE 最高帧率」（默认 60fps）
@@ -2193,16 +2254,25 @@ class VideoRenderer {
   //   进入用 _estimateSrcFps() 早判（起播几帧即可判 60fps）；恢复只用 1s 窗口
   //   实测的 _srcFps —— 窗口内 min dt 可能先因隔帧偏低、随后又收敛到 60，
   //   拿它判恢复会让 60fps 源在十几毫秒内「恢复→再关闭」抖动。
+  //   ★ 2.2.15（P0）：上限改走 _rifeEffectiveMaxFps()（跟随刷新率/手动）；
+  //   跟随采样未就绪时不判定；上限因呈现刷新率抬高时立即恢复。
   //   返回 true = 本帧禁止插帧（capped）。
   _rifeFpsCapGate() {
-    const raw = Number(this.settings?.rifeMaxFps);
-    const limit = Number.isFinite(raw) && raw > 0 ? raw : 0;
+    if (this._rifeFollowWaiting()) return false;
+    const limit = this._rifeEffectiveMaxFps();
     if (this._rifeFpsCapped) {
       if (limit <= 0) { // 上限设置缺失/非法 → 不限制，立即恢复
         this._resumeRifeFromFpsCap(0, 0);
         return false;
       }
       const stable = this._srcFps || 0;
+      // ★ 2.2.15：跟随刷新率时上限随呈现变化（移到 120Hz 屏/切显示模式）。
+      //   上限抬高且实测源帧率已明显低于新上限 → 立即恢复，不等 2s 迟滞。
+      if (this._rifeCapLimit > 0 && limit > this._rifeCapLimit
+        && stable > 0 && stable <= limit - 5) {
+        this._resumeRifeFromFpsCap(stable, limit);
+        return false;
+      }
       if (stable > 0 && stable <= limit - 5) {
         const now = performance.now();
         if (!this._rifeCapLowSince) this._rifeCapLowSince = now;
@@ -2221,6 +2291,7 @@ class VideoRenderer {
       this._rifeCapFps = est;
       this._rifeFpsCapped = true;
       this._closeRifeForFpsCap();
+      this._rifeCapLimit = limit;
       if (!this._rifeFpsCappedLogged) {
         this._rifeFpsCappedLogged = true;
         console.info('[HDR Vision] RIFE 已自动关闭：源帧率 ' + est
@@ -2261,7 +2332,15 @@ class VideoRenderer {
   //   推进源帧序号、刷新有效输出目标（倍率 × 源帧率，受最高帧率上限钳制）、
   //   确保呈现循环在跑；相位规划与 mid 生成由随后的 _maybeGenerateRifeMid 完成。
   _rifeOnSourceTick(now) {
-    if (!this._rifePresentActive()) return;
+    if (!this._rifePresentActive()) {
+      // ★ 2.2.15（P0）：跟随刷新率时即使 RIFE 因上限关闭也保持 rAF 采样 ——
+      //   呈现刷新率变化（如窗口移到 120Hz 屏）时由 _rifeFpsCapGate 立即恢复
+      if (this._rifeFpsCapped && this._rifeFollowRefresh()
+        && Number(this.settings?.frameInterpolation) === 2) {
+        this._ensureRifePresenter();
+      }
+      return;
+    }
     const t = (typeof now === 'number' && now > 0) ? now : performance.now();
     const prevAt = this._rifeSrcTickAt;
     if (prevAt > 0 && t > prevAt && t - prevAt > 250) {
@@ -2297,8 +2376,11 @@ class VideoRenderer {
       const now = (typeof ts === 'number') ? ts : performance.now();
       this._notePresentTick(now);   // ★ 2.2.9：每拍采样呈现节奏（rAF 间隔）
       this._rifePresentTick(now);
-      // 暂挂期间循环继续跑：只采样、不画，用来探测呈现节奏恢复
-      if ((this._rifePresentActive() || this._rifePresentPaused)
+      // 暂挂期间循环继续跑：只采样、不画，用来探测呈现节奏恢复；
+      // ★ 2.2.15：跟随刷新率且因上限关闭时也继续采样（刷新率变化检测/自动恢复）
+      const followSampling = this._rifeFpsCapped && this._rifeFollowRefresh()
+        && Number(this.settings?.frameInterpolation) === 2;
+      if ((this._rifePresentActive() || this._rifePresentPaused || followSampling)
         && !(this.video && this.video.paused)) {
         this._rifeRafId = requestAnimationFrame(loop);
       }
@@ -2447,6 +2529,12 @@ class VideoRenderer {
     //   退回原帧渲染；明显低于上限才恢复）—— 旧实现只 return：起播第一秒
     //   _srcFps 为 0 仍会先生成一帧 mid，命中上限后 mid 又残留在渲染路径里
     //   继续被当插值帧用（画面冻结），在途生成回来还会写回。
+    // ★ 2.2.15（P0）：跟随刷新率需先测到呈现帧率（rAF 5 个采样），未测到前
+    //   不启动生成（避免按兜底上限误关 120Hz 上的 60fps 源或误触发首次调优）
+    if (this._rifeFollowWaiting()) {
+      this._ensureRifePresenter();
+      return;
+    }
     if (this._rifeFpsCapGate()) return;
     // ★ 2.2.4：起播先攒够 3 个 media 差值样本再启动 RIFE。首两帧若正好隔帧
     //   回调（接管瞬间/预热期常见），最小差值会成 1/30 而把 60fps 源误判成
@@ -3517,6 +3605,8 @@ class VideoRenderer {
     this._rifeFpsCappedLogged = false;
     this._rifeCapFps = 0;
     this._rifeCapLowSince = 0;
+    this._rifeCapLimit = 0;
+    this._rifeFollowWaitAt = 0;
     // ★ 2.2.4：代号递增，作废在途 generateMid（旧 mid 尺寸/含义已变）
     this._rifeEpoch = (this._rifeEpoch || 0) + 1;
     this._rifeHalfRate = false;

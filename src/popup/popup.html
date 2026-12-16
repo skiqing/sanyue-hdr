@@ -129,10 +129,15 @@
         <p class="setting-desc" data-i18n="rifeMultiplierDesc">仅 rife 模式生效：每对源帧按倍率生成中间帧（2× / 3× / 4×）；最终输出帧率还要受下面的最高帧率限制，取两者较小值</p>
         <input type="range" id="rife-multiplier" value="2" data-range="rifeMultiplier" style="width:100%;">
         <div class="setting-header" style="margin-top:8px;">
-          <label for="rife-max-fps" data-i18n="rifeMaxFpsLabel">RIFE 最高帧率</label>
+          <label for="rife-follow-refresh" data-i18n="rifeFollowRefreshLabel">跟随屏幕刷新率</label>
+          <input type="checkbox" id="rife-follow-refresh" style="width:auto;">
+        </div>
+        <p class="setting-desc" data-i18n="rifeFollowRefreshDesc">推荐开启：按实测屏幕刷新率决定输出上限（60Hz 屏仍为 60fps；120/144Hz 屏可到 120/144fps，并按能整除刷新率的整数分频对齐）；源帧率×倍率不足时不会凭空加帧。关闭后用下方手动上限</p>
+        <div class="setting-header" style="margin-top:8px;">
+          <label for="rife-max-fps" data-i18n="rifeMaxFpsLabel">RIFE 最高帧率（手动）</label>
           <span class="setting-value" id="rife-max-fps-value">60 fps</span>
         </div>
-        <p class="setting-desc" data-i18n="rifeMaxFpsDesc">仅 rife 模式生效：插帧输出帧率上限（输出 = min(源帧率×倍率, 该值)）；源帧率达到该值后不再插帧</p>
+        <p class="setting-desc" data-i18n="rifeMaxFpsDesc">仅关闭「跟随屏幕刷新率」时生效：插帧输出帧率上限（输出 = min(源帧率×倍率, 该值)）；源帧率达到该值后不再插帧</p>
         <input type="range" id="rife-max-fps" value="60" data-range="rifeMaxFps" style="width:100%;">
         <p class="setting-desc hidden" id="frame-interp-status" data-i18n="frameInterpStatus" data-i18n-empty="true"></p>
       </div>

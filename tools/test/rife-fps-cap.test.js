@@ -41,7 +41,9 @@ function extractMethod(src, name) {
   return src.slice(at + 1, end);
 }
 
-const methodDefs = ['_rifeFpsCapGate', '_closeRifeForFpsCap', '_resumeRifeFromFpsCap', '_estimateSrcFps']
+const methodDefs = ['_rifeFpsCapGate', '_closeRifeForFpsCap', '_resumeRifeFromFpsCap', '_estimateSrcFps',
+  // ★ 2.2.15（P0）：跟随刷新率上限辅助
+  '_rifeFollowRefresh', '_rifeFollowPending', '_rifeFollowWaiting', '_rifeEffectiveMaxFps']
   .map((n) => extractMethod(videoSrc, n))
   .join(',\n');
 
@@ -73,6 +75,9 @@ function makeSelf(overrides, logs) {
     _rifeFpsCappedLogged: false,
     _rifeCapFps: 0,
     _rifeCapLowSince: 0,
+    _rifeCapLimit: 0,
+    _rifeFollowWaitAt: 0,
+    _presentFps: 0,
     _rifeEpoch: 0,
     _rifeMidTex: 'mid-tex',
     _rifeMidW: 1280,
@@ -317,4 +322,39 @@ test('行为：_closeRifeForFpsCap 只清运行时状态，不碰纹理对象本
   // 重复调用递增代号（幂等清理）
   self._closeRifeForFpsCap();
   assert.equal(self._rifeEpoch, before + 2);
+});
+
+test('2.2.15（P0）跟随刷新率：60fps 源在 120Hz 不关、在 60Hz 关；上限抬高立即恢复', () => {
+  const logs = [];
+  // 120Hz 屏 + 跟随：60fps 源 2× 可到 120 → 不关闭
+  const s120 = makeSelf({ settings: { rifeMaxFps: 60, rifeFollowRefresh: true }, _mediaDtMin: 1 / 60, _presentFps: 120 }, logs);
+  assert.equal(runGate(s120), false, '120Hz 跟随：上限 120 > 源 60 → 不关');
+  assert.equal(s120._rifeFpsCapped, false);
+  // 60Hz 屏 + 跟随：上限 60 → 60fps 源关闭
+  const s60 = makeSelf({ settings: { rifeMaxFps: 60, rifeFollowRefresh: true }, _mediaDtMin: 1 / 60, _presentFps: 60 }, logs);
+  assert.equal(runGate(s60), true, '60Hz 跟随：上限 60 ≤ 源 60 → 关闭');
+  assert.equal(s60._rifeCapLimit, 60);
+  // 窗口移到 120Hz 屏：上限抬到 120，源 60 明显低于 120-5 → 立即恢复（不等 2s）
+  s60._srcFps = 60;
+  s60._presentFps = 120;
+  assert.equal(runGate(s60), false, '上限抬高后立即恢复');
+  assert.equal(s60._rifeFpsCapped, false);
+  assert.equal(s60._rifeCapLimit, 0);
+  assert.match(logs[logs.length - 1], /低于上限 120fps/);
+});
+
+test('2.2.15（P0）跟随刷新率：呈现采样未就绪时暂不判定，超 1.2s 退回手动上限', () => {
+  const logs = [];
+  const s = makeSelf({ settings: { rifeMaxFps: 60, rifeFollowRefresh: true }, _mediaDtMin: 1 / 60, _presentFps: 0 }, logs);
+  assert.equal(runGate(s), false, '尚未测到呈现帧率 → 不按手动 60 误关');
+  assert.equal(s._rifeFpsCapped, false);
+  s.__clock.t += 1300;
+  assert.equal(runGate(s), true, '超时仍无采样 → 退回手动上限 60 → 关闭');
+  assert.equal(s._rifeFpsCapped, true);
+});
+
+test('2.2.15（P0）手动模式（跟随关闭）行为不变：120Hz 屏 60fps 源仍按手动 60 关闭', () => {
+  const self = makeSelf({ settings: { rifeMaxFps: 60, rifeFollowRefresh: false }, _mediaDtMin: 1 / 60, _presentFps: 120 });
+  assert.equal(runGate(self), true);
+  assert.equal(self._rifeCapLimit, 60);
 });

@@ -301,11 +301,23 @@
    },
    "rifeMaxFpsLabel": {
       "description": "Quality (2.1 Stage 4) — rifeMaxFpsLabel",
-      "message": "RIFE max FPS"
+      "message": "RIFE max FPS (manual)"
    },
    "rifeMaxFpsDesc": {
       "description": "Quality (2.1 Stage 4) — rifeMaxFpsDesc",
-      "message": "RIFE mode only: output frame-rate cap (output = min(source FPS × multiplier, this value)); interpolation stops once the source reaches this FPS"
+      "message": "Only used when “Follow display refresh rate” is off: output frame-rate cap (output = min(source FPS × multiplier, this value)); interpolation stops once the source reaches this FPS"
+   },
+   "rifeFollowRefreshLabel": {
+      "description": "Quality (2.2.15 Stage 4) — rifeFollowRefreshLabel",
+      "message": "Follow display refresh rate"
+   },
+   "rifeFollowRefreshDesc": {
+      "description": "Quality (2.2.15 Stage 4) — rifeFollowRefreshDesc",
+      "message": "Recommended: cap output at the measured display refresh rate (60Hz screens stay at 60fps; 120/144Hz screens can reach 120/144fps, aligned to an integer divisor of the refresh rate). Multiplier × source FPS still sets the target, so frames are never invented. Turn off to use the manual cap below"
+   },
+   "rifeFollowAutoValue": {
+      "description": "Quality (2.2.15 Stage 4) — rifeFollowAutoValue",
+      "message": "Auto (follow refresh rate)"
    },
    "rifeMultiplierLabel": {
       "description": "Quality (2.2.8 Stage 4) — rifeMultiplierLabel",

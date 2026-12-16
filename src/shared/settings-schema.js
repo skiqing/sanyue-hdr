@@ -179,8 +179,8 @@
     gamutMapping: { min: 0, max: GAMUT_MAPPINGS.length - 1, step: 1 },
     // ★ 阶段 4：帧插值（off → blend → rife）
     frameInterpolation: { min: 0, max: FRAME_INTERPOLATION_MODES.length - 1, step: 1 },
-    // ★ 2.1：RIFE 最高帧率（30–120，步长 5）。低于该值的源才插帧
-    rifeMaxFps: { min: 30, max: 120, step: 5 },
+    // ★ 2.2.15（P0）：手动上限扩到 240（覆盖 144/165/240Hz 屏；跟随刷新率开启时不读）
+    rifeMaxFps: { min: 30, max: 240, step: 5 },
     // ★ 2.2.8：RIFE 整数插帧倍率（2×/3×/4×）；有效输出 = min(源×倍率, 最高帧率)
     rifeMultiplier: { min: 2, max: 4, step: 1 },
   };
@@ -1144,8 +1144,12 @@
     //   只降 RIFE 输入纹理，主管线仍按源 UV 采样，代价是 RIFE 生效时
     //   画面细节略软（720p 纹理上采样到画布）。
     rifeDownscale: true,
-    // ★ 2.1：RIFE 最高帧率。源帧率达到该值后不再插帧 —— 60fps 源插成
-    //   120fps 无意义还白烧算力（插值只在源帧率低于上限时才有收益）。
+    // ★ 2.2.15（P0）：跟随屏幕刷新率。默认开启，有效上限取实测呈现帧率
+    //   （60Hz 屏仍为 60fps；120/144Hz 屏不再被固定 60 压死）；关闭后用手动
+    //   rifeMaxFps 上限（30–240）。
+    rifeFollowRefresh: true,
+    // ★ 2.1：RIFE 最高帧率（手动上限，仅 rifeFollowRefresh=false 时生效）。
+    //   源帧率达到该值后不再插帧 —— 60fps 源插成 120fps 无意义还白烧算力。
     // ★ 2.2.8：同时作为插帧输出帧率上限：输出 = min(源帧率×倍率, 该值)
     rifeMaxFps: 60,
     // ★ 2.2.8：RIFE 插帧倍率（整数 2×/3×/4×）。每对源帧生成 (倍率-1) 张
@@ -1578,11 +1582,13 @@
       }
       // ★ 2.1：RIFE 降采样开关 —— 布尔白名单（与 enhanceImages 同口径）
       if (typeof raw.rifeDownscale === 'boolean') merged.rifeDownscale = raw.rifeDownscale;
-      // ★ 2.1：RIFE 最高帧率 —— 整数夹紧（步长 5 由 popup 滑杆保证，storage
-      //   侧只保证落在 RANGES 内，避免导入快照的任意值穿透到渲染判定）
-      if (raw.rifeMaxFps !== undefined) {
-        merged.rifeMaxFps = Math.round(clampField('rifeMaxFps', raw.rifeMaxFps, merged.rifeMaxFps));
-      }
+    // ★ 2.2.15（P0）：跟随屏幕刷新率（布尔白名单）
+    if (typeof raw.rifeFollowRefresh === 'boolean') merged.rifeFollowRefresh = raw.rifeFollowRefresh;
+    // ★ 2.1：RIFE 最高帧率 —— 整数夹紧（步长 5 由 popup 滑杆保证，storage
+    //   侧只保证落在 RANGES 内，避免导入快照的任意值穿透到渲染判定）
+    if (raw.rifeMaxFps !== undefined) {
+      merged.rifeMaxFps = Math.round(clampField('rifeMaxFps', raw.rifeMaxFps, merged.rifeMaxFps));
+    }
       // ★ 2.2.8：RIFE 插帧倍率 —— 整数 2/3/4 夹紧
       if (raw.rifeMultiplier !== undefined) {
         merged.rifeMultiplier = Math.round(clampField('rifeMultiplier', raw.rifeMultiplier, merged.rifeMultiplier));

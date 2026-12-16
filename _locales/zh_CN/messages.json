@@ -301,11 +301,23 @@
    },
    "rifeMaxFpsLabel": {
       "description": "Quality (2.1 Stage 4) \u2014 rifeMaxFpsLabel",
-      "message": "RIFE 最高帧率"
+      "message": "RIFE 最高帧率（手动）"
    },
    "rifeMaxFpsDesc": {
       "description": "Quality (2.1 Stage 4) \u2014 rifeMaxFpsDesc",
-      "message": "仅 rife 模式生效：插帧输出帧率上限（输出 = min(源帧率×倍率, 该值)）；源帧率达到该值后不再插帧"
+      "message": "仅关闭「跟随屏幕刷新率」时生效：插帧输出帧率上限（输出 = min(源帧率×倍率, 该值)）；源帧率达到该值后不再插帧"
+   },
+   "rifeFollowRefreshLabel": {
+      "description": "Quality (2.2.15 Stage 4) \u2014 rifeFollowRefreshLabel",
+      "message": "跟随屏幕刷新率"
+   },
+   "rifeFollowRefreshDesc": {
+      "description": "Quality (2.2.15 Stage 4) \u2014 rifeFollowRefreshDesc",
+      "message": "推荐开启：按实测屏幕刷新率决定输出上限（60Hz 屏仍为 60fps；120/144Hz 屏可到 120/144fps，并按能整除刷新率的整数分频对齐）；源帧率×倍率不足时不会凭空加帧。关闭后用下方手动上限"
+   },
+   "rifeFollowAutoValue": {
+      "description": "Quality (2.2.15 Stage 4) \u2014 rifeFollowAutoValue",
+      "message": "自动（跟随刷新率）"
    },
    "rifeMultiplierLabel": {
       "description": "Quality (2.2.8 Stage 4) \u2014 rifeMultiplierLabel",

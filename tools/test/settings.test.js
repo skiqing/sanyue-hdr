@@ -7272,8 +7272,15 @@ test('2.1 P0-2：缩放/色域/帧插值默认值为下标 0，normalize 只接�
   assert.equal(S.RANGES.gamutMapping.max, S.GAMUT_MAPPINGS.length - 1);
   assert.equal(S.RANGES.frameInterpolation.max, S.FRAME_INTERPOLATION_MODES.length - 1);
   assert.equal(S.RANGES.rifeMaxFps.min, 30);
-  assert.equal(S.RANGES.rifeMaxFps.max, 120);
+  assert.equal(S.RANGES.rifeMaxFps.max, 240, '2.2.15：手动上限扩到 240（覆盖 144/165/240Hz）');
   assert.equal(S.RANGES.rifeMaxFps.step, 5);
+  assert.equal(S.DEFAULT_SETTINGS.rifeFollowRefresh, true, '2.2.15：默认跟随屏幕刷新率');
+  assert.equal(S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
+    rifeFollowRefresh: false,
+  })).rifeFollowRefresh, false, '布尔白名单保留 false');
+  assert.equal(S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
+    rifeFollowRefresh: 'yes',
+  })).rifeFollowRefresh, true, '非布尔值回落默认 true');
 
   // 合法下标必须保留 —— 此前 popup 写入字符串，被 normalize 丢弃导致功能不可达
   let n = S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
@@ -7288,7 +7295,7 @@ test('2.1 P0-2：缩放/色域/帧插值默认值为下标 0，normalize 只接�
   n = S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
     rifeMaxFps: 500,
   }));
-  assert.equal(n.rifeMaxFps, 120, 'rifeMaxFps 超上界夹到 120');
+  assert.equal(n.rifeMaxFps, 240, 'rifeMaxFps 超上界夹到 240');
   n = S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
     rifeMaxFps: 10,
   }));

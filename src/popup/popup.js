@@ -185,6 +185,7 @@
     rifeDownscale: document.getElementById('rife-downscale'),
     rifeMultiplier: document.getElementById('rife-multiplier'),
     rifeMultiplierValue: document.getElementById('rife-multiplier-value'),
+    rifeFollowRefresh: document.getElementById('rife-follow-refresh'),
     rifeMaxFps: document.getElementById('rife-max-fps'),
     rifeMaxFpsValue: document.getElementById('rife-max-fps-value'),
 
@@ -1089,10 +1090,16 @@
     el.rifeMultiplier.value = settings.rifeMultiplier;
     el.rifeMultiplierValue.textContent = settings.rifeMultiplier + '×';
     el.rifeMultiplier.disabled = settings.frameInterpolation < 2;
+    // ★ 2.2.15：跟随屏幕刷新率（默认开；关闭后用手动上限 rifeMaxFps）
+    const followRife = settings.rifeFollowRefresh === true;
+    el.rifeFollowRefresh.checked = followRife;
+    el.rifeFollowRefresh.disabled = settings.frameInterpolation < 2;
     // ★ 2.1：RIFE 最高帧率（rifeMaxFps）—— 同样仅 rife 模式有意义
     el.rifeMaxFps.value = settings.rifeMaxFps;
-    el.rifeMaxFpsValue.textContent = settings.rifeMaxFps + ' fps';
-    el.rifeMaxFps.disabled = settings.frameInterpolation < 2;
+    el.rifeMaxFpsValue.textContent = followRife
+      ? t('rifeFollowAutoValue', '自动（跟随刷新率）')
+      : settings.rifeMaxFps + ' fps';
+    el.rifeMaxFps.disabled = settings.frameInterpolation < 2 || followRife;
 
     // 1.3.29：HDR 源路径的说明。1.3.28 及之前这两个开关在 HDR 源上完全不执行，
     // 界面也不说 —— 用户会以为「开了没用是 bug」。现在生效了，但作用在解码前的
@@ -1661,7 +1668,8 @@
       settings.frameInterpolation = enumIndex(HDRSettings.FRAME_INTERPOLATION_MODES, el.frameInterpolation.value);
       el.rifeDownscale.disabled = settings.frameInterpolation < 2;
       el.rifeMultiplier.disabled = settings.frameInterpolation < 2;
-      el.rifeMaxFps.disabled = settings.frameInterpolation < 2;
+      el.rifeFollowRefresh.disabled = settings.frameInterpolation < 2;
+      el.rifeMaxFps.disabled = settings.frameInterpolation < 2 || settings.rifeFollowRefresh === true;
       markDirty();
     });
 
@@ -1669,6 +1677,16 @@
     el.rifeMultiplier.addEventListener('input', () => {
       settings.rifeMultiplier = Math.round(parseFloat(el.rifeMultiplier.value));
       el.rifeMultiplierValue.textContent = settings.rifeMultiplier + '×';
+      markDirty();
+    });
+
+    // ★ 2.2.15：跟随屏幕刷新率开关（开启时手动上限禁用）
+    el.rifeFollowRefresh.addEventListener('change', () => {
+      settings.rifeFollowRefresh = el.rifeFollowRefresh.checked;
+      el.rifeMaxFps.disabled = settings.frameInterpolation < 2 || settings.rifeFollowRefresh === true;
+      el.rifeMaxFpsValue.textContent = settings.rifeFollowRefresh === true
+        ? t('rifeFollowAutoValue', '自动（跟随刷新率）')
+        : settings.rifeMaxFps + ' fps';
       markDirty();
     });
 

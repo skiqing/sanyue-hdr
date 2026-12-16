@@ -724,3 +724,121 @@ test('2.2.9 源码锚点：呈现循环采样节奏、目标按呈现帧率钳�
   assert.ok(videoSrc.includes('mainGpuMs: (this._mainGpuTimes && this._mainGpuTimes.length)'));
   assert.ok(/try \{ this\._mainGpuTq\?\.destroy\(\); \} catch \{\}/.test(videoSrc));
 });
+
+test('2.2.15（P0）跟随刷新率：上限取实测呈现帧率，120Hz 解锁 120fps，手动模式不受影响', () => {
+  const R = loadRuntime();
+  const upd = R.VideoRenderer.prototype._rifeUpdateTarget;
+  const plan = R.VideoRenderer.prototype._planRifePair;
+  const follow = (dt, mul, present, extra) => makeStub(R, Object.assign({
+    _mediaDtMin: dt,
+    _presentFps: present,
+    settings: { frameInterpolation: 2, rifeMultiplier: mul, rifeFollowRefresh: true },
+  }, extra || {}));
+
+  // 60fps 源 + 120Hz 屏：跟随刷新率不再被旧默认上限 60 关掉，2× → 120fps
+  const s60 = follow(1 / 60, 2, 120);
+  const t60 = upd.call(s60);
+  assert.equal(t60.out, 120);
+  assert.equal(t60.mEff, 2);
+  assert.equal(t60.presentClamped, false);
+  assert.equal(t60.presentAligned, false);
+
+  // 24fps×2 在 120Hz：48 → 最小整数分频 60fps（2.5×）
+  const s24 = follow(1 / 24, 2, 120);
+  const t24 = upd.call(s24);
+  assert.equal(t24.out, 60);
+  assert.ok(Math.abs(t24.mEff - 2.5) < 1e-9);
+  assert.equal(t24.presentAligned, true);
+
+  // 24fps×3 / ×4 在 120Hz：72/96 不能整除 120 → 抬到 120（有效 5×，4 张 mid）
+  for (const mul of [3, 4]) {
+    const s = follow(1 / 24, mul, 120);
+    const t = upd.call(s);
+    assert.equal(t.out, 120, `24fps×${mul} 在 120Hz 应到 120`);
+    assert.ok(Math.abs(t.mEff - 5) < 1e-9);
+    assert.equal(t.presentAligned, true);
+    const p = plan.call(makeStub(R, {}), 5);
+    assert.equal(p.phases.length, 4, '5× 需 4 张 mid（未超 _rifeOutTexs 4 张）');
+    assert.deepEqual([...p.entries.map((e) => e.type)], ['mid', 'mid', 'mid', 'mid', 'source']);
+  }
+
+  // 25fps×2 / ×3 / ×4 在 120Hz：50/75/100 → 60 / 120 / 120（4.8×）
+  const n25a = upd.call(follow(1 / 25, 2, 120));
+  assert.equal(n25a.out, 60);
+  assert.ok(Math.abs(n25a.mEff - 2.4) < 1e-9);
+  const n25b = upd.call(follow(1 / 25, 3, 120));
+  assert.equal(n25b.out, 120);
+  assert.ok(Math.abs(n25b.mEff - 4.8) < 1e-9);
+  const n25c = upd.call(follow(1 / 25, 4, 120));
+  assert.equal(n25c.out, 120);
+  assert.ok(Math.abs(n25c.mEff - 4.8) < 1e-9);
+
+  // 60Hz 屏跟随：24fps×2 → 60（2.5×），与手动 60 一致
+  const s60hz = follow(1 / 24, 2, 60);
+  const t60hz = upd.call(s60hz);
+  assert.equal(t60hz.out, 60);
+  assert.equal(t60hz.presentAligned, true);
+
+  // 跟随采样未就绪（呈现 0）→ 退回手动上限兜底（24×3 被 60 上限压到 60）
+  const pending = follow(1 / 24, 3, 0, { settings: { frameInterpolation: 2, rifeMultiplier: 3, rifeMaxFps: 60, rifeFollowRefresh: true } });
+  const tp = upd.call(pending);
+  assert.equal(tp.out, 60, '呈现帧率未知时用手动上限兜底');
+
+  // 手动模式（跟随关闭）保持旧语义：120Hz 屏 + 手动 60 → 仍 60
+  const manual = makeStub(R, {
+    _mediaDtMin: 1 / 24, _presentFps: 120,
+    settings: { frameInterpolation: 2, rifeMultiplier: 3, rifeMaxFps: 60, rifeFollowRefresh: false },
+  });
+  const tm = upd.call(manual);
+  assert.equal(tm.out, 60);
+  assert.equal(tm.presentClamped, false);
+});
+
+test('2.2.15（P1）144Hz 对齐：能整除的保持/抬分频，抬不上去的退回低分频不抖动', () => {
+  const R = loadRuntime();
+  const upd = R.VideoRenderer.prototype._rifeUpdateTarget;
+  const follow = (dt, mul, present) => makeStub(R, {
+    _mediaDtMin: dt, _presentFps: present,
+    settings: { frameInterpolation: 2, rifeMultiplier: mul, rifeFollowRefresh: true },
+  });
+
+  // 24×2=48 本就整除 144（3 槽）→ 不抬
+  const t48 = upd.call(follow(1 / 24, 2, 144));
+  assert.equal(t48.out, 48);
+  assert.equal(t48.presentAligned, false);
+  // 25×2=50 → 72（2.88×，144/2）；分配对 72 非整数倍但 72 整除 144 即每 2 刷新 1 槽
+  const t50 = upd.call(follow(1 / 25, 2, 144));
+  assert.equal(t50.out, 72);
+  assert.equal(t50.presentAligned, true);
+  // 30×2=60 → 72（2.4×）
+  const t60 = upd.call(follow(1 / 30, 2, 144));
+  assert.equal(t60.out, 72);
+  // 24×4=96 需要 144（6×）超 5× 上限 → 退回 72（3×），避免 144/96=1.5 槽抖动
+  const t96 = upd.call(follow(1 / 24, 4, 144));
+  assert.equal(t96.out, 72);
+  assert.ok(Math.abs(t96.mEff - 3) < 1e-9);
+  assert.equal(t96.presentAligned, true);
+  // 25×4=100 需要 144（5.76×）超限 → 退回 72
+  const t100 = upd.call(follow(1 / 25, 4, 144));
+  assert.equal(t100.out, 72);
+  // 手动模式不做回退（原先手动上限 50 下 24×2 保持 48 的行为不变）
+  const manual = makeStub(R, {
+    _mediaDtMin: 1 / 24, _presentFps: 60,
+    settings: { frameInterpolation: 2, rifeMultiplier: 2, rifeMaxFps: 50 },
+  });
+  assert.equal(upd.call(manual).out, 48);
+});
+
+test('2.2.15（P0）源码锚点：跟随刷新率辅助、呈现采样循环在上限关闭时保持', () => {
+  const m = videoSrc.indexOf('_rifeEffectiveMaxFps() {');
+  assert.ok(m > 0, '有效上限辅助存在');
+  assert.ok(videoSrc.includes('if (this._rifeFollowWaiting()) {'), '采样未就绪时等待/退回手动');
+  assert.ok(videoSrc.includes('if (this._rifeCapLimit > 0 && limit > this._rifeCapLimit'), '上限抬高立即恢复');
+  const tickAt = videoSrc.indexOf('_rifeOnSourceTick(now) {');
+  const tickHead = videoSrc.slice(tickAt, tickAt + 700);
+  assert.ok(tickHead.includes('this._rifeFpsCapped && this._rifeFollowRefresh()'), '上限关闭时仍拉起呈现采样');
+  const presAt = videoSrc.indexOf('_ensureRifePresenter() {');
+  const presBody = videoSrc.slice(presAt, videoSrc.indexOf('\n  _stopRifePresenter()', presAt));
+  assert.ok(presBody.includes('followSampling'), 'rAF 循环在上限关闭+跟随时继续采样');
+  assert.ok(videoSrc.includes('const _RIFE_ALIGN_MAX_MUL = 5;'), '对齐倍率上限 5×');
+});
