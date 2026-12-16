@@ -229,6 +229,7 @@ class VideoRenderer {
     this._presentDts = [];            // 最近若干 rAF 间隔（ms）
     this._presentFps = 0;             // 实测呈现帧率（0=未知）
     this._rifePresentClamped = false; // 有效输出被呈现帧率钳制（诊断）
+    this._rifePresentAligned = false; // 有效输出抬高到呈现帧率分频以消除抖动（诊断）
     this._rifePresentPaused = false;  // 呈现帧率不足以插帧 → 暂挂 RIFE 呈现
     // ★ 2.2.9：HDR 主管线 pass 级 GPU 计时（诊断归因 HDR 效果 vs RIFE 各占多少）
     this._mainGpuTq = null;
@@ -1796,13 +1797,36 @@ class VideoRenderer {
     //   把输出钳到呈现帧率，mEff 随之重算 —— 相位规划只保留能被呈现的槽位。
     //   dataset.rifePresentClamp='0' 是运行时逃逸阀（真机 A/B 对照用）。
     let presentClamped = false;
+    let presentAligned = false;
     const present = this._presentFps || 0;
-    if (present >= 24 && out > present * 1.03 + 0.5) {
-      let clampOff = false;
-      try { clampOff = (document?.documentElement?.dataset?.rifePresentClamp || '') === '0'; } catch {}
-      if (!clampOff) {
-        out = present;
-        presentClamped = true;
+    let clampOff = false;
+    try { clampOff = (document?.documentElement?.dataset?.rifePresentClamp || '') === '0'; } catch {}
+    if (present >= 24 && out > present * 1.03 + 0.5 && !clampOff) {
+      out = present;
+      presentClamped = true;
+    }
+    // ★ 2.2.10：低于呈现帧率且不能整除呈现帧率的输出会在屏幕刷新上周期性重复
+    //   （24fps×2=48、25fps×2=50 在 60Hz 上每 4/5 帧顿一下：3:2 抖动）。这里把
+    //   目标抬到「≤ 上限且能整除呈现帧率」的最小整数分频（24×2 → 60fps/mEff=2.5，
+    //   25×2 → 60fps/mEff=2.4），只做额外相位生成、不超 4× 上限；受限上限或 4×
+    //   不够时保持原目标。逃逸阀与高侧钳制共用 dataset.rifePresentClamp='0'。
+    if (!clampOff && present >= 24 && src > 0 && out > 0 && !presentClamped) {
+      const cap = limit > 0 ? Math.min(limit, present) : present;
+      if (cap > out + 0.01) {
+        const ratio = present / out;
+        const rk = Math.round(ratio);
+        const even = rk >= 1 && Math.abs(ratio - rk) <= Math.max(0.02 * rk, 1e-3);
+        if (!even) {
+          let pick = 0;
+          for (let k = 1; k <= 30; k++) {
+            const cand = present / k;
+            if (cand < out - 1e-6) break;
+            if (cand > cap + 1e-6) continue;
+            if (cand / src > 4 + 1e-6) continue;
+            pick = cand;
+          }
+          if (pick > 0) { out = pick; presentAligned = true; }
+        }
       }
     }
     const mEff = src > 0 ? out / src : 0;
@@ -1811,6 +1835,7 @@ class VideoRenderer {
       this._rifeOutPeriod = 0;
       this._rifeEffMul = 1;
       this._rifePresentClamped = presentClamped;
+      this._rifePresentAligned = false;
       // 呈现帧率不高于源帧率（后台节流/低刷屏）：插帧没有可显示的槽位，
       //   暂挂 RIFE 呈现、退回实时源帧；呈现节奏恢复后下一轮自动解除。
       if (presentClamped) this._pauseRifeForPresent();
@@ -1827,7 +1852,8 @@ class VideoRenderer {
     this._rifeOutPeriod = 1000 / out;
     this._rifeEffMul = mEff;
     this._rifePresentClamped = presentClamped;
-    return { src, out, mEff, period: 1000 / out, mul, limit, presentFps: present, presentClamped };
+    this._rifePresentAligned = presentAligned;
+    return { src, out, mEff, period: 1000 / out, mul, limit, presentFps: present, presentClamped, presentAligned };
   }
 
   // ★ 2.2.9：实测呈现节奏（rAF 间隔中位数 → 帧率）。呈现循环每拍调用；长间隔
@@ -1860,6 +1886,7 @@ class VideoRenderer {
     if (this._rifePresentPaused) return;
     this._rifePresentPaused = true;
     this._rifePresentClamped = true;
+    this._rifePresentAligned = false;
     this._rifeMidTex = null;
     this._rifeMidTexs = [];
     this._rifeSlots = [];
@@ -1938,6 +1965,7 @@ class VideoRenderer {
     this._rifeOutPeriod = 0;
     this._rifeEffMul = 1;
     this._rifePresentClamped = false;
+    this._rifePresentAligned = false;
     this._rifePresentPaused = false;
     this._rifeBgCache = [];
     if (typeof this._stopRifePresenter === 'function') this._stopRifePresenter();
@@ -2105,6 +2133,7 @@ class VideoRenderer {
     this._rifeOutPeriod = 0;
     this._rifeEffMul = 1;
     this._rifePresentClamped = false;
+    this._rifePresentAligned = false;
     this._rifePresentPaused = false;
     this._rifeBgCache = [];
     this._stopRifePresenter();
@@ -2701,6 +2730,7 @@ class VideoRenderer {
           // ★ 2.2.9：实测呈现帧率 / 输出是否被呈现帧率钳制 / 暂挂状态
           presentFps: this._presentFps ? Math.round(this._presentFps * 10) / 10 : null,
           clamped: !!this._rifePresentClamped,
+          aligned: !!this._rifePresentAligned,
           paused: !!this._rifePresentPaused,
           // ★ 2.1：降采样生效时诊断面板标注输入分辨率，便于确认开关真的作用了
           downscale: this._rifeDownscaleFactor < 1 ? '720p' : null,
@@ -3991,6 +4021,7 @@ class VideoRenderer {
     this._rifeOutCarry = 0;
     this._rifePresentPaused = false;
     this._rifePresentClamped = false;
+    this._rifePresentAligned = false;
     this._presentDts = [];
     this._presentTickAt = 0;
     this._stopCanvasWatch();

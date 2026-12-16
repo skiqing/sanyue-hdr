@@ -539,6 +539,112 @@ test('2.2.9 行为：输出高于实测呈现帧率时钳到呈现帧率（60Hz 
   }
 });
 
+test('2.2.10 目标：低于呈现帧率且不能整除时抬到最小分频（消除 24/25fps 2× 在 60Hz 上的抖动）', () => {
+  const R = loadRuntime();
+  const upd = R.VideoRenderer.prototype._rifeUpdateTarget;
+  const plan = R.VideoRenderer.prototype._planRifePair;
+
+  // 24fps × 2 × 上限 60，60Hz：48 不能整除 60 → 抬到 60（mEff=2.5）
+  const s24 = makeStub(R, {
+    _mediaDtMin: 1 / 24, _presentFps: 60,
+    settings: { frameInterpolation: 2, rifeMultiplier: 2, rifeMaxFps: 60 },
+  });
+  const t24 = upd.call(s24);
+  assert.ok(t24);
+  assert.equal(t24.out, 60);
+  assert.ok(Math.abs(t24.mEff - 2.5) < 1e-9);
+  assert.equal(t24.presentAligned, true);
+  assert.equal(s24._rifePresentAligned, true);
+  assert.equal(s24._rifePresentClamped, false, '抬升不是高侧钳制');
+  // 2.5× 仍是每对 2 张 mid，交替 2/3 槽，2 对共 5 槽 = 60fps
+  const seq = [];
+  const s25 = makeStub(R, {});
+  for (let i = 0; i < 2; i++) {
+    const p = plan.call(s25, 2.5);
+    seq.push([...p.entries.map((e) => (e.type === 'source' ? 'S' : Math.round(e.phase * 10) / 10))]);
+    s25._rifeOutCarry = p.carry;
+  }
+  assert.deepEqual(seq[0], [0.4, 0.8]);
+  assert.deepEqual(seq[1], [0.2, 0.6, 'S']);
+
+  // 25fps × 2 × 上限 60，60Hz：50 → 60（mEff=2.4）
+  const s25f = makeStub(R, {
+    _mediaDtMin: 1 / 25, _presentFps: 60,
+    settings: { frameInterpolation: 2, rifeMultiplier: 2, rifeMaxFps: 60 },
+  });
+  const t25 = upd.call(s25f);
+  assert.equal(t25.out, 60);
+  assert.ok(Math.abs(t25.mEff - 2.4) < 1e-9);
+  assert.equal(t25.presentAligned, true);
+
+  // 已经能整除呈现帧率：30fps×2=60、24fps×2 上限 30 → 不抬
+  const s30 = makeStub(R, {
+    _mediaDtMin: 1 / 30, _presentFps: 60,
+    settings: { frameInterpolation: 2, rifeMultiplier: 2, rifeMaxFps: 60 },
+  });
+  const t30 = upd.call(s30);
+  assert.equal(t30.out, 60);
+  assert.equal(t30.presentAligned, false);
+  const s24cap30 = makeStub(R, {
+    _mediaDtMin: 1 / 24, _presentFps: 60,
+    settings: { frameInterpolation: 2, rifeMultiplier: 2, rifeMaxFps: 30 },
+  });
+  const tc30 = upd.call(s24cap30);
+  assert.equal(tc30.out, 30);
+  assert.ok(Math.abs(tc30.mEff - 1.25) < 1e-9);
+  assert.equal(tc30.presentAligned, false);
+
+  // 上限卡在 48 以下/附近：60 超过上限 → 保持 48（由上限优先）
+  const s24cap50 = makeStub(R, {
+    _mediaDtMin: 1 / 24, _presentFps: 60,
+    settings: { frameInterpolation: 2, rifeMultiplier: 2, rifeMaxFps: 50 },
+  });
+  const t50 = upd.call(s24cap50);
+  assert.equal(t50.out, 48);
+  assert.equal(t50.presentAligned, false);
+
+  // 120Hz 屏：24fps×2 上限 60 → 最小分频 60（120/2，mEff 2.5）；30fps×2=60 本身整除
+  const s120a = makeStub(R, {
+    _mediaDtMin: 1 / 24, _presentFps: 120,
+    settings: { frameInterpolation: 2, rifeMultiplier: 2, rifeMaxFps: 60 },
+  });
+  const t120a = upd.call(s120a);
+  assert.equal(t120a.out, 60);
+  assert.equal(t120a.presentAligned, true);
+  const s120b = makeStub(R, {
+    _mediaDtMin: 1 / 30, _presentFps: 120,
+    settings: { frameInterpolation: 2, rifeMultiplier: 2, rifeMaxFps: 60 },
+  });
+  const t120b = upd.call(s120b);
+  assert.equal(t120b.out, 60);
+  assert.equal(t120b.presentAligned, false, '120/60=2 已均匀');
+
+  // 抬升受 4× 上限约束：12fps×2=24 不能抬到 60（5×），只能抬到 30（2.5×）
+  const s12 = makeStub(R, {
+    _mediaDtMin: 1 / 12, _presentFps: 60,
+    settings: { frameInterpolation: 2, rifeMultiplier: 2, rifeMaxFps: 60 },
+  });
+  const t12 = upd.call(s12);
+  assert.equal(t12.out, 30);
+  assert.ok(Math.abs(t12.mEff - 2.5) < 1e-9);
+  assert.equal(t12.presentAligned, true);
+
+  // 逃逸阀 dataset.rifePresentClamp='0'：关闭抬升（真机 A/B 对照保持原 48fps）
+  const ctx = R.ctx;
+  ctx.document.documentElement = { dataset: { rifePresentClamp: '0' } };
+  try {
+    const sOff = makeStub(R, {
+      _mediaDtMin: 1 / 24, _presentFps: 60,
+      settings: { frameInterpolation: 2, rifeMultiplier: 2, rifeMaxFps: 60 },
+    });
+    const tOff = upd.call(sOff);
+    assert.equal(tOff.out, 48);
+    assert.equal(tOff.presentAligned, false);
+  } finally {
+    ctx.document.documentElement = null;
+  }
+});
+
 test('2.2.9 行为：呈现帧率不高于源帧率时暂挂 RIFE 呈现，节奏恢复后自动解除', () => {
   const R = loadRuntime();
   const upd = R.VideoRenderer.prototype._rifeUpdateTarget;

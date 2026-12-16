@@ -313,7 +313,7 @@
    },
    "rifeMultiplierDesc": {
       "description": "Quality (2.2.8 Stage 4) \u2014 rifeMultiplierDesc",
-      "message": "仅 rife 模式生效：每对源帧按倍率生成中间帧（2× / 3× / 4×）；最终输出帧率还要受下面的最高帧率限制，取两者较小值"
+      "message": "仅 rife 模式生效：每对源帧按倍率生成中间帧（2× / 3× / 4×），并受最高帧率上限约束；输出低于屏幕呈现帧率且不能整除时自动抬到不超上限的最小整数分频（如 24fps×2 在 60Hz 屏上按 60fps 输出）"
    },
    "shaderInitFailed": {
       "description": "Localized UI text (Stage 4 / P3-5)",

@@ -313,7 +313,7 @@
    },
    "rifeMultiplierDesc": {
       "description": "Quality (2.2.8 Stage 4) — rifeMultiplierDesc",
-      "message": "RIFE mode only: generate mid frames per source pair by this multiplier (2× / 3× / 4×); the final output rate is also capped by the max FPS setting below (smaller of the two wins)"
+      "message": "RIFE mode only: generate mid frames per source pair by this multiplier (2× / 3× / 4×), still capped by max FPS; if the result is below the measured display rate and does not divide it evenly, it is lifted to the smallest even divisor under the cap (e.g. 24fps×2 → 60fps on 60Hz)"
    },
    "shaderInitFailed": {
       "description": "Localized UI text (Stage 4 / P3-5)",
