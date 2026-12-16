@@ -212,6 +212,7 @@ class VideoRenderer {
     this._rifeMidPending = false;     // 本轮 mid 已生成、待呈现
     this._rifeMidShown = false;       // 本轮 mid 是否已呈现
     this._rifeRafId = 0;              // 60Hz 呈现循环句柄
+    this._rifeLoopRunning = false;    // ★ 2.2.17：循环回调执行中（防止重入重复起链）
     this._rifeSrcBindGroup = null;    // 延迟源帧（prevTex）绑定组独立缓存
     this._rifeSrcBindGroupTex = null;
     this._rifeSrcBindGroupW = 0;
@@ -230,6 +231,8 @@ class VideoRenderer {
     this._rifeMidTexs = [];           // 当前 pair 的各相位 mid 纹理
     this._rifeDrawTex = null;         // 本次 _drawOnce 实际绑定的 RIFE 纹理
     this._rifeNextSlotAt = 0;         // 下一个输出槽位的时刻（rAF ts 时基，ms）
+    this._rifeSnapLastAt = 0;         // ★ 2.2.17：整数拍（snap）模式上次呈现时刻
+    this._rifeGenPending = false;     // ★ 2.2.17：rVFC 记下的延后生成请求（P3-B）
     this._rifeLateSlots = 0;          // 迟到/回退槽位计数（诊断）
     this._rifePublishedSeq = 0;       // 已发布 pair 对应的源帧序号
     this._rifeBgCache = [];           // copy 布局绑定组小缓存（源/mid 纹理交替绑定）
@@ -1491,7 +1494,14 @@ class VideoRenderer {
         //   未激活时保持旧路径，本次回调直接画一帧。
         this._rifeOnSourceTick(now);
         if (this._rifePresentActive()) {
-          this._maybeGenerateRifeMid();
+          // ★ 2.2.17（P3-B）：生成提交延后到 rAF 循环本拍呈现绘制之后 ——
+          //   rVFC 里同步 submit 的 trunk+heads（5–9ms GPU）会排在随后 rAF 的
+          //   呈现 blit 前，偶发拖长一帧；dataset.rifeGenDefer='0' 回退直接提交。
+          if (this._rifeGenDeferEnabled() && typeof requestAnimationFrame === 'function') {
+            this._rifeGenPending = true;
+          } else {
+            this._maybeGenerateRifeMid();
+          }
         } else {
           this._drawOnce(true);
           this._maybeGenerateRifeMid();
@@ -1701,6 +1711,8 @@ class VideoRenderer {
     this._rifeDrawTex = null;
     this._rifeOutCarry = 0;
     this._rifeNextSlotAt = 0;
+    this._rifeSnapLastAt = 0;
+    this._rifeGenPending = false;
     this._rifeMidPending = false;
     this._rifeMidShown = false;
     this._rifeOutTexs2 = [];
@@ -2134,6 +2146,8 @@ class VideoRenderer {
     this._rifeHasPrev = false;      // 恢复后重新建立 prev，避免跨暂停重影
     this._rifeSrcTickAt = 0;
     this._rifeNextSlotAt = 0;
+    this._rifeSnapLastAt = 0;
+    this._rifeGenPending = false;
     this._rifeEpoch = (this._rifeEpoch || 0) + 1;
   }
 
@@ -2199,6 +2213,8 @@ class VideoRenderer {
     this._rifeDrawTex = null;
     this._rifeOutCarry = 0;
     this._rifeNextSlotAt = 0;
+    this._rifeSnapLastAt = 0;
+    this._rifeGenPending = false;
     this._rifeOutFps = 0;
     this._rifeOutPeriod = 0;
     this._rifeEffMul = 1;
@@ -2366,6 +2382,8 @@ class VideoRenderer {
       this._rifeMidShown = false;
       this._rifeOutCarry = 0;
       this._rifeNextSlotAt = 0;
+      this._rifeSnapLastAt = 0;
+      this._rifeGenPending = false;
       this._rifeEpoch = (this._rifeEpoch || 0) + 1;
     }
     this._rifeSrcTickAt = t;
@@ -2378,20 +2396,30 @@ class VideoRenderer {
   }
 
   _ensureRifePresenter() {
-    if (this._rifeRafId || typeof requestAnimationFrame !== 'function') return;
+    if (this._rifeRafId || this._rifeLoopRunning || typeof requestAnimationFrame !== 'function') return;
     const loop = (ts) => {
       this._rifeRafId = 0;
       if (this.destroyed || !this.isRendering) return;
-      const now = (typeof ts === 'number') ? ts : performance.now();
-      this._notePresentTick(now);   // ★ 2.2.9：每拍采样呈现节奏（rAF 间隔）
-      this._rifePresentTick(now);
-      // 暂挂期间循环继续跑：只采样、不画，用来探测呈现节奏恢复；
-      // ★ 2.2.15：跟随刷新率且因上限关闭时也继续采样（刷新率变化检测/自动恢复）
-      const followSampling = this._rifeFpsCapped && this._rifeFollowRefresh()
-        && Number(this.settings?.frameInterpolation) === 2;
-      if ((this._rifePresentActive() || this._rifePresentPaused || followSampling)
-        && !(this.video && this.video.paused)) {
-        this._rifeRafId = requestAnimationFrame(loop);
+      // ★ 2.2.17（P3-B）：回调执行期间 _rifeRafId 为 0，内部若再调
+      //   _ensureRifePresenter（如 _maybeGenerateRifeMid 跟随等待分支）会重复起链
+      //   → 每帧多拍抽槽；用 _rifeLoopRunning 阻止重入，链只由本回调续订。
+      this._rifeLoopRunning = true;
+      try {
+        const now = (typeof ts === 'number') ? ts : performance.now();
+        this._notePresentTick(now);   // ★ 2.2.9：每拍采样呈现节奏（rAF 间隔）
+        this._rifePresentTick(now);
+        // ★ 2.2.17（P3-B）：本拍呈现提交已入队，再提交延后的生成（避免生成阻塞 blit）
+        this._flushRifeGenPending();
+        // 暂挂期间循环继续跑：只采样、不画，用来探测呈现节奏恢复；
+        // ★ 2.2.15：跟随刷新率且因上限关闭时也继续采样（刷新率变化检测/自动恢复）
+        const followSampling = this._rifeFpsCapped && this._rifeFollowRefresh()
+          && Number(this.settings?.frameInterpolation) === 2;
+        if ((this._rifePresentActive() || this._rifePresentPaused || followSampling)
+          && !(this.video && this.video.paused)) {
+          this._rifeRafId = requestAnimationFrame(loop);
+        }
+      } finally {
+        this._rifeLoopRunning = false;
       }
     };
     this._rifeRafId = requestAnimationFrame(loop);
@@ -2402,6 +2430,23 @@ class VideoRenderer {
       try { cancelAnimationFrame(this._rifeRafId); } catch {}
     }
     this._rifeRafId = 0;
+  }
+
+  // ★ 2.2.17（P3-A/P3-B）真机 A/B 逃逸阀：显式 '0' 回退 2.2.16 旧行为
+  _rifeTickSnapEnabled() {
+    try { return (document?.documentElement?.dataset?.rifeTickSnap || '') !== '0'; } catch { return true; }
+  }
+  _rifeGenDeferEnabled() {
+    try { return (document?.documentElement?.dataset?.rifeGenDefer || '') !== '0'; } catch { return true; }
+  }
+
+  // ★ 2.2.17（P3-B）：消费 rVFC 记下的延后生成请求。生成在途时与旧行为一致
+  //   丢弃本次（不排队陈旧画面）；非 RIFE 状态直接清请求。
+  _flushRifeGenPending() {
+    if (!this._rifeGenPending) return;
+    this._rifeGenPending = false;
+    if (this._rifeBusy || !this._rifePresentActive()) return;
+    this._maybeGenerateRifeMid();
   }
 
   // ★ 2.2.8：呈现调度与绑定组一起作废（开关切换 / 降级 / 换源 / 关闭）
@@ -2424,6 +2469,8 @@ class VideoRenderer {
     this._rifeDrawTex = null;
     this._rifeOutCarry = 0;
     this._rifeNextSlotAt = 0;
+    this._rifeSnapLastAt = 0;
+    this._rifeGenPending = false;
     this._rifeOutFps = 0;
     this._rifeOutPeriod = 0;
     this._rifeEffMul = 1;
@@ -2447,14 +2494,38 @@ class VideoRenderer {
       this._rifeDrawSlot({ kind: 'source', tex: null });
       return;
     }
-    if (!this._rifeNextSlotAt) this._rifeNextSlotAt = now;
-    if (now + 0.5 < this._rifeNextSlotAt) return;
-    if (now - this._rifeNextSlotAt > period * 1.5) {
-      // 落后超过一个槽位（后台节流/卡顿恢复）：对齐当前槽，不补画积压
-      this._rifeNextSlotAt = now;
-      this._rifeLateSlots = (this._rifeLateSlots || 0) + 1;
+    // ★ 2.2.17（P3-A）：呈现节拍吸附。rAF 时间戳常见 ±1–3ms 抖动，旧判定只留
+    //   0.5ms 提前量 —— 提前到达的拍会整拍跳过，形成 33ms 长间隔 + 紧接 16.7ms
+    //   的微顿。输出周期≈实测呈现周期时按「一拍一槽」整数节拍推进（不看绝对毫秒
+    //   格点）；不同频时提前容差放宽到 0.45 周期（仍保证两次绘制至少隔一个 rAF
+    //   步长，不会双画）。dataset.rifeTickSnap='0' 可回退旧判定。
+    const snapOn = (typeof this._rifeTickSnapEnabled === 'function') ? this._rifeTickSnapEnabled() : true;
+    const pf = this._presentFps || 0;
+    const presentPeriod = pf >= 24 ? 1000 / pf : 0;
+    const snap = snapOn && presentPeriod > 0
+      && Math.abs(period - presentPeriod) <= Math.max(1, presentPeriod * 0.08);
+    if (snap) {
+      const last = this._rifeSnapLastAt || 0;
+      if (!last) {
+        this._rifeSnapLastAt = now;
+      } else if (now - last > period * 1.5) {
+        // 呈现掉拍（后台节流/长卡顿）：只记迟到，不补画积压
+        this._rifeLateSlots = (this._rifeLateSlots || 0) + 1;
+      }
+      this._rifeSnapLastAt = now;
+      this._rifeNextSlotAt = now + period;
+    } else {
+      this._rifeSnapLastAt = 0;
+      if (!this._rifeNextSlotAt) this._rifeNextSlotAt = now;
+      const tol = snapOn ? Math.max(0.5, period * 0.45) : 0.5;
+      if (now + tol < this._rifeNextSlotAt) return;
+      if (now - this._rifeNextSlotAt > period * 1.5) {
+        // 落后超过一个槽位（后台节流/卡顿恢复）：对齐当前槽，不补画积压
+        this._rifeNextSlotAt = now;
+        this._rifeLateSlots = (this._rifeLateSlots || 0) + 1;
+      }
+      this._rifeNextSlotAt += period;
     }
-    this._rifeNextSlotAt += period;
     const desc = (this._rifeSlotIdx < this._rifeSlots.length)
       ? this._rifeSlots[this._rifeSlotIdx++] : null;
     if (desc && desc.tex) {
@@ -4479,6 +4550,8 @@ class VideoRenderer {
     this._rifePairReady = false;
     this._rifeMidTexs = [];
     this._rifeNextSlotAt = 0;
+    this._rifeSnapLastAt = 0;
+    this._rifeGenPending = false;
     this._rifeOutCarry = 0;
     this._rifePresentPaused = false;
     this._rifePresentClamped = false;

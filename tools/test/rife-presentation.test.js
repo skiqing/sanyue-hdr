@@ -387,6 +387,7 @@ test('2.2.8 行为：重置呈现状态清空调度字段并停止 rAF、作废�
     _rifeSrcBindGroupW: 640, _rifeSrcBindGroupH: 360,
     _rifeSlots: [{ kind: 'source' }], _rifeSlotIdx: 1, _rifePairReady: true,
     _rifePairTexB: {}, _rifeMidTexs: [{}], _rifeOutCarry: 0.3, _rifeNextSlotAt: 777,
+    _rifeSnapLastAt: 99, _rifeGenPending: true,
     _rifeOutFps: 60, _rifeOutPeriod: 16.7, _rifeEffMul: 2, _rifeBgCache: [{}],
   });
   let stopped = 0;
@@ -408,6 +409,8 @@ test('2.2.8 行为：重置呈现状态清空调度字段并停止 rAF、作废�
   assert.equal(stub._rifeMidTexs.length, 0);
   assert.equal(stub._rifeOutCarry, 0);
   assert.equal(stub._rifeNextSlotAt, 0);
+  assert.equal(stub._rifeSnapLastAt, 0, '2.2.17：整数拍上次呈现时刻一并清零');
+  assert.equal(stub._rifeGenPending, false, '2.2.17：延后生成请求一并作废');
   assert.equal(stub._rifeOutPeriod, 0);
   assert.equal(stub._rifeEffMul, 1);
   assert.equal(stub._rifeBgCache.length, 0);
@@ -448,8 +451,10 @@ test('2.2.8 源码锚点：rVFC 取帧+生成，呈现走按输出周期抽槽�
   assert.ok(presentAt > 0);
   const presentBody = videoSrc.slice(presentAt, videoSrc.indexOf('\n  _rifeDrawSlot(', presentAt));
   assert.ok(presentBody.includes('const period = this._rifeOutPeriod;'), '按输出周期抽槽');
-  assert.ok(presentBody.includes('if (now + 0.5 < this._rifeNextSlotAt) return;'), '未到槽位跳过提交');
-  assert.ok(presentBody.includes('this._rifeNextSlotAt += period;'));
+  assert.ok(presentBody.includes('const snap = snapOn && presentPeriod > 0'), '2.2.17：同频整数拍推进');
+  assert.ok(presentBody.includes('const tol = snapOn ? Math.max(0.5, period * 0.45) : 0.5;'),
+    '2.2.17：异频提前容差 0.45 周期（旧为 0.5ms）');
+  assert.ok(presentBody.includes('this._rifeNextSlotAt += period;'), '异频仍按输出周期格点推进');
 
   // 生成：多相位 generating + epoch/seq 过期丢弃 + 槽位发布
   assert.ok(videoSrc.includes('const rifeEpoch = this._rifeEpoch || 0;'));
@@ -916,4 +921,156 @@ test('2.2.16 源码锚点：静态挂起仅 full 显式开启；发布保留队�
   assert.ok(videoSrc.includes('if (this._rifeFullStaticTick % 6 !== 0 && this._reuseRifeSlotsForStatic()) return;'),
     'full 静态挂起跳过帧仍补发复用槽位');
   assert.ok(videoSrc.includes('.concat(this._rifeOutTexs2 || [])'), '销毁时释放备用输出组');
+});
+
+test('2.2.17（P3-A）：呈现节拍吸附 —— 同频整数拍不因 rAF 抖动丢拍，异频保留容差', () => {
+  const R = loadRuntime();
+  const present = R.VideoRenderer.prototype._rifePresentTick;
+  const mid = { id: 'm0' }, src = { id: 's0' };
+  const stub = makeStub(R, {
+    _rifeOutPeriod: 1000 / 60, _presentFps: 60,
+    _rifeSlots: [{ kind: 'mid', tex: mid }, { kind: 'source', tex: src }], _rifeSlotIdx: 0,
+  });
+  present.call(stub, 100);
+  present.call(stub, 114.2); // 提前 2.5ms 到达：旧 0.5ms 判定会整拍跳过
+  assert.equal(stub.draws.length, 2, '同频模式每个 rAF 拍消费一个槽位');
+  assert.equal(stub.draws[1].kind, 'source');
+  assert.equal(stub._rifeLateSlots, 0);
+
+  // 逃逸阀：dataset.rifeTickSnap='0' 回退旧 0.5ms 判定
+  const ctx = R.ctx;
+  ctx.document.documentElement = { dataset: { rifeTickSnap: '0' } };
+  const off = makeStub(R, {
+    _rifeOutPeriod: 1000 / 60, _presentFps: 60,
+    _rifeSlots: [{ kind: 'mid', tex: mid }, { kind: 'source', tex: src }], _rifeSlotIdx: 0,
+  });
+  present.call(off, 100);
+  present.call(off, 114.2);
+  assert.equal(off.draws.length, 1, '逃逸阀下提前拍仍跳过（2.2.16 旧行为）');
+  present.call(off, 117);
+  assert.equal(off.draws.length, 2);
+  ctx.document.documentElement = null;
+
+  // 异频：60fps 输出跑 120Hz rAF —— 容差 0.45 周期仍保证隔拍抽 1 个槽，不双画
+  const hi = makeStub(R, {
+    _rifeOutPeriod: 1000 / 60, _presentFps: 120,
+    _rifeSlots: [{ kind: 'mid', tex: { id: 'a' } }, { kind: 'source', tex: { id: 'b' } }, { kind: 'mid', tex: { id: 'c' } }],
+    _rifeSlotIdx: 0,
+  });
+  present.call(hi, 100);
+  present.call(hi, 108.33);
+  present.call(hi, 116.67);
+  assert.equal(hi.draws.length, 2, '120Hz 呈现上 60fps 输出隔拍画一帧');
+  present.call(hi, 125);
+  present.call(hi, 133.33);
+  assert.equal(hi.draws.length, 3);
+
+  // 同频长间隔（后台节流）：记迟到，仍只消费一个槽
+  const late = makeStub(R, {
+    _rifeOutPeriod: 1000 / 60, _presentFps: 60,
+    _rifePrevTex: { id: 'prev' }, _rifeHasPrev: true,
+    _rifeSlots: [{ kind: 'mid', tex: mid }, { kind: 'source', tex: src }],
+  });
+  present.call(late, 100);
+  present.call(late, 300);
+  assert.equal(late.draws.length, 2, '长间隔恢复后只画一帧（不补画积压）');
+  assert.equal(late._rifeLateSlots, 1);
+});
+
+test('2.2.17（P3-B）：延后生成请求在呈现拍之后提交，busy/非活跃丢弃', () => {
+  const R = loadRuntime();
+  const proto = R.VideoRenderer.prototype;
+  let gen = 0;
+  const stub = makeStub(R, {
+    _rifeGenPending: true,
+    _maybeGenerateRifeMid() { gen++; },
+  });
+  proto._flushRifeGenPending.call(stub);
+  assert.equal(gen, 1);
+  assert.equal(stub._rifeGenPending, false, '请求消费后清标志');
+  proto._flushRifeGenPending.call(stub);
+  assert.equal(gen, 1, '无请求时不重复生成');
+
+  // 生成在途（_rifeBusy）：同旧行为丢弃本次请求
+  const busy = makeStub(R, { _rifeGenPending: true, _rifeBusy: true, _maybeGenerateRifeMid() { gen++; } });
+  proto._flushRifeGenPending.call(busy);
+  assert.equal(busy._rifeGenPending, false);
+  assert.equal(gen, 1, 'busy 时不再提交新生成');
+
+  // 非 RIFE 呈现状态（降级）：丢弃
+  const degraded = makeStub(R, { _rifeGenPending: true, _rifeDegraded: true, _maybeGenerateRifeMid() { gen++; } });
+  proto._flushRifeGenPending.call(degraded);
+  assert.equal(degraded._rifeGenPending, false);
+  assert.equal(gen, 1);
+
+  // 逃逸阀 helper
+  const ctx = R.ctx;
+  ctx.document.documentElement = { dataset: { rifeGenDefer: '0', rifeTickSnap: '0' } };
+  assert.equal(proto._rifeGenDeferEnabled.call(stub), false);
+  assert.equal(proto._rifeTickSnapEnabled.call(stub), false);
+  ctx.document.documentElement = null;
+  assert.equal(proto._rifeGenDeferEnabled.call(stub), true);
+  assert.equal(proto._rifeTickSnapEnabled.call(stub), true);
+});
+
+test('2.2.17（P3-B）行为：rAF 循环先提交呈现绘制，再消费延后生成请求', () => {
+  const R = loadRuntime();
+  const ctx = R.ctx;
+  const queue = [];
+  ctx.requestAnimationFrame = (fn) => { queue.push(fn); return 1; };
+  const stub = makeStub(R, {
+    order: [],
+    _rifeOutPeriod: 0,
+    _rifeGenPending: true,
+    _drawOnce() { this.order.push('draw'); },
+    _maybeGenerateRifeMid() { this.order.push('gen'); },
+  });
+  R.VideoRenderer.prototype._ensureRifePresenter.call(stub);
+  const step = queue.shift();
+  stub._rifeRafId = 0;
+  step(100);
+  assert.deepEqual(stub.order, ['draw', 'gen'], '呈现 blit 先入队，生成提交在其后');
+  assert.equal(stub._rifeGenPending, false);
+});
+
+test('2.2.17（P3-B）行为：回调执行期间重入 _ensureRifePresenter 不得重复起链', () => {
+  const R = loadRuntime();
+  const ctx = R.ctx;
+  const queue = [];
+  ctx.requestAnimationFrame = (fn) => { queue.push(fn); return 1; };
+  const proto = R.VideoRenderer.prototype;
+  let nested = 0;
+  const stub = makeStub(R, {
+    _rifePresentTick() {
+      nested++;
+      proto._ensureRifePresenter.call(this); // 模拟 _maybeGenerateRifeMid 跟随等待分支
+    },
+  });
+  proto._ensureRifePresenter.call(stub);
+  assert.equal(queue.length, 1);
+  const step = queue.shift();
+  stub._rifeRafId = 0;
+  step(100);
+  assert.equal(nested, 1);
+  assert.equal(queue.length, 1, '循环内重入不新增 rAF 链（否则每帧多拍抽槽）');
+  assert.ok(!stub._rifeLoopRunning, '回调结束复位重入标志');
+});
+
+test('2.2.17 源码锚点：P3-A 节拍吸附与 P3-B 延后生成', () => {
+  const presAt = videoSrc.indexOf('_rifePresentTick(ts) {');
+  const presBody = videoSrc.slice(presAt, videoSrc.indexOf('\n  _rifeDrawSlot(', presAt));
+  assert.ok(presBody.includes('const snap = snapOn && presentPeriod > 0'), '同频整数拍判定');
+  assert.ok(presBody.includes('Math.abs(period - presentPeriod) <= Math.max(1, presentPeriod * 0.08)'));
+  assert.ok(presBody.includes('const tol = snapOn ? Math.max(0.5, period * 0.45) : 0.5;'), '异频提前容差');
+  assert.ok(presBody.includes('this._rifeSnapLastAt = now;'));
+  assert.ok(videoSrc.includes('this._rifeGenPending = true;'), 'rVFC 记延后生成请求');
+  assert.ok(videoSrc.includes('this._flushRifeGenPending();'), 'rAF 循环消费请求');
+  const presLoopAt = videoSrc.indexOf('_ensureRifePresenter() {');
+  const loopSlice = videoSrc.slice(presLoopAt, presLoopAt + 1600);
+  assert.ok(loopSlice.indexOf('this._flushRifeGenPending();') > loopSlice.indexOf('this._rifePresentTick(now);'),
+    '延后生成必须排在呈现绘制之后');
+  assert.ok(videoSrc.includes('dataset?.rifeTickSnap'), '节拍吸附逃逸阀');
+  assert.ok(videoSrc.includes('dataset?.rifeGenDefer'), '延后生成逃逸阀');
+  assert.ok(videoSrc.includes('if (this._rifeRafId || this._rifeLoopRunning || typeof requestAnimationFrame'),
+    '呈现循环回调执行期间禁止重入起链');
 });
