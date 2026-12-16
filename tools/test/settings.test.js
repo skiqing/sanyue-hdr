@@ -3727,11 +3727,17 @@ test('护栏③状态诊断：字段齐全且 GET_STATUS 带回 diag', () => {
       '诊断字段缺失: ' + field);
   }
 
-  // popup 端：5 行节点 + 渲染函数 + fetchStatus 接收 diag
-  for (const id of ['diag-toggle', 'diag-body', 'diag-source', 'diag-path', 'diag-padded',
-                    'diag-green', 'diag-hdr', 'diag-counts', 'diag-error', 'diag-error-row',
-                    'diag-copy', 'diag-save']) {
+  // popup 端：核心行节点（2.2.21 精简后）+ 渲染函数 + fetchStatus 接收 diag
+  for (const id of ['diag-toggle', 'diag-body', 'diag-source', 'diag-gpu',
+                    'diag-error', 'diag-error-row', 'diag-chain', 'diag-path',
+                    'diag-size', 'diag-edge', 'diag-hdr', 'diag-curve',
+                    'diag-pace', 'diag-skip', 'diag-rife', 'diag-copy']) {
     assert.ok(popupHtml.includes('id="' + id + '"'), 'popup.html 缺少诊断节点: ' + id);
+  }
+  // 2.2.21：冗余/无关行已移除，不再回到弹窗里
+  for (const id of ['diag-ui-version', 'diag-tab', 'diag-counts', 'diag-save',
+                    'diag-layers', 'diag-padded', 'diag-green']) {
+    assert.ok(!popupHtml.includes('id="' + id + '"'), 'popup.html 不应再有冗余诊断节点: ' + id);
   }
   assert.match(popup, /function renderDiagnostics\(\)/);
   assert.match(popup, /lastDiag = response\?\.diag \|\| null/);
@@ -3824,11 +3830,11 @@ test('诊断块空态自证：连接状态逐种情况给出原因，而不是�
     return map;
   };
 
-  // 1) 还没查询：连接状态显示未知，「最近保存」有明确文案而不是「—」
+  // 1) 还没查询：连接状态显示未知，其他行留空（2.2.21：最近保存行已移除）
   let r = rows();
   assert.equal(r.diagSource.value, '—');
   assert.equal(r.diagPath.value, '');
-  assert.equal(r.diagSave.value, '本次未保存');
+  assert.equal(r.diagSave, undefined, '最近保存不属于诊断信息，已移除');
   assert.equal(r.diagError.value, '', '管线错误为空时不得占位');
 
   // 2) 内容脚本孤儿 / 超时
@@ -3865,10 +3871,11 @@ test('诊断块空态自证：连接状态逐种情况给出原因，而不是�
   };
   r = rows();
   assert.match(r.diagSource.value, /脚本 1\.2\.39/);
-  assert.match(r.diagPath.value, /snapshot · padded/);
+  // 2.2.21：path / reason 代码翻译成人话
+  assert.match(r.diagPath.value, /2D 快照（解码补齐）/);
   assert.match(r.diagPath.value, /第 2\/3 个视频/);
-  assert.match(r.diagPadded.value, /1920x1088 → 1920x1080/);
-  assert.match(r.diagCounts.value, /视频 3 · HDR 1/);
+  assert.match(r.diagEdge.value, /1920x1088 → 1920x1080/);
+  assert.equal(r.diagCounts, undefined, '页面计数不属于核心诊断字段，已移除');
   assert.equal(r.diagError.value, '');
 
   // 7) 管线错误出现时必须占位且有值
@@ -3928,27 +3935,28 @@ test('生效环节必须用实测 hdrMode，而不是 hdrSourceMode 设置', () 
   assert.match(r.diagChain.value, /逆色调映射/, 'hdrMode 0 时必须是逆色调映射');
   assert.ok(!/解码（PQ\/HLG）/.test(r.diagChain.value), 'hdrMode 0 时不得声称在做 PQ/HLG 解码');
   assert.ok(!/分层合成未执行/.test(r.diagChain.value), 'hdrMode 0 时分层是执行了的');
-  assert.match(r.diagLayers.value, /2 层 · base\/detail/);
+  // 2.2.21：分层合成行已并入「生效环节」，链里必须能看出实际层数
+  assert.match(r.diagChain.value, /分层合成 2 层/);
 
   // 实测 HDR（hdrMode 1）：解码后直接 return，分层不执行
   ctx.lastDiag.video.hdrMode = 1;
   r = map();
   assert.match(r.diagChain.value, /解码（PQ\/HLG）/);
   assert.match(r.diagChain.value, /分层合成未执行/);
-  assert.match(r.diagLayers.value, /未执行（HDR 源接管）/, '两行必须同一口径，不能一边说未执行一边说 2 层');
+  assert.ok(!/分层合成 2 层/.test(r.diagChain.value), 'HDR 接管时链里不得再声称在跑分层');
 
   // 显式「强制 SDR」不能被刚改设置前的 hdrMode=1 拉回 HDR 口径
   ctx.settings.hdrSourceMode = 'sdr';
   r = map();
   assert.match(r.diagChain.value, /逆色调映射/);
   assert.ok(!/分层合成未执行/.test(r.diagChain.value));
-  assert.match(r.diagLayers.value, /2 层 · base\/detail/);
+  assert.match(r.diagChain.value, /分层合成 2 层/);
   // 显式 PQ 反过来不需要诊断：hdrMode=0 也要按接管显示
   ctx.settings.hdrSourceMode = 'pq';
   ctx.lastDiag.video.hdrMode = 0;
   r = map();
   assert.match(r.diagChain.value, /解码（PQ\/HLG）/);
-  assert.match(r.diagLayers.value, /未执行（HDR 源接管）/);
+  assert.match(r.diagChain.value, /分层合成未执行/);
   ctx.settings.hdrSourceMode = 'auto';
   ctx.lastDiag.video.hdrMode = 1;
 
@@ -3993,17 +4001,17 @@ test('绿边检测行：快照/直拷路径不适用，external 未检出只代�
         hdrMode: 0, canvas: 'rgba16float',
       }, video),
     };
-    return ctx.fn().find((r) => r.id === 'diagGreen').value;
+    return ctx.fn().find((r) => r.id === 'diagEdge').value;
   };
 
-  // 快照/直拷：根本不存在填充行，不能显示「未检出」
-  assert.match(green({ path: 'snapshot' }), /不适用/);
-  assert.match(green({ path: 'copy' }), /不适用/);
+  // 快照/直拷：根本不存在填充行，不能显示成「查过、没问题」
+  assert.match(green({ path: 'snapshot' }), /无填充行/);
+  assert.match(green({ path: 'copy' }), /无填充行/);
 
   // external：未检测 / 未检出（仅可见区）/ 检出
   assert.match(green({ path: 'external', greenRows: null }), /未检测/);
   assert.match(green({ path: 'external', greenRows: 0 }), /仅可见区/);
-  assert.match(green({ path: 'external', greenRows: 8 }), /检出 8px/);
+  assert.match(green({ path: 'external', greenRows: 8 }), /检出绿边 8px/);
 
   // 用户手裁优先于路径判断
   assert.match(green({ path: 'snapshot', manualCrop: 16 }), /手工裁切 16px/);
@@ -5486,17 +5494,17 @@ test('1.2.64 契约：探针走共享离屏通路、有重试与不裁兜底，�
   const popup = read('src/popup/popup.js');
   assert.match(popup, /diagPaddedProbing/);
   assert.match(popup, /diagPaddedProbeFail/);
-  // 绿边的说明必须排在「未检出 · 仅可见区」之前
-  assert.ok(popup.indexOf('diagGreenTrimmed') < popup.indexOf('diagGreenVisibleOnly'));
+  // 检出绿边的说明必须排在「无填充行 / 仅可见区」之前
+  assert.ok(popup.indexOf('diagGreenFound') < popup.indexOf('diagEdgeMoot'));
 
   const zh = JSON.parse(read('_locales/zh_CN/messages.json'));
   const en = JSON.parse(read('_locales/en/messages.json'));
   assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
-  for (const k of ['diagPaddedModel', 'diagPaddedModelBottom', 'diagPaddedProbing',
-    'diagPaddedProbeFail', 'diagGreenTrimmed', 'diagPaddedNoCropPath']) {
+  for (const k of ['diagEdgeTop', 'diagEdgeBottom', 'diagPaddedProbing',
+    'diagPaddedProbeFail', 'diagGreenFound', 'diagPaddedNoCropPath']) {
     assert.ok(zh[k] && en[k], '语言包缺少 ' + k);
   }
-  assert.match(zh.diagPaddedModel.message, /GPU 实测/);
+  assert.match(zh.diagEdgeTop.message, /GPU 实测/);
 });
 
 test('诊断面板：有补齐但探针没跑时，不能显示成「否」', () => {
@@ -5520,7 +5528,7 @@ test('诊断面板：有补齐但探针没跑时，不能显示成「否」', ()
   const row = () => {
     const m = {};
     for (const r of ctx.fn()) m[r.id] = r;
-    return m.diagPadded.value;
+    return m.diagEdge.value;
   };
 
   const base = {
@@ -5548,7 +5556,7 @@ test('诊断面板：有补齐但探针没跑时，不能显示成「否」', ()
 
   // 没有补齐的源（4K / 720p）必须老实说「否」
   ctx.lastDiag = { video: { ...base, padded: false, coded: '3840x2160', visible: '3840x2160', padProbe: 'skip' } };
-  assert.equal(row(), '否');
+  assert.match(row(), /^否/, '没有补齐必须明确以「否」开头');
 });
 
 test('缺陷审查修复：枚举白名单、诊断不谎报实测、按需启动不误报 WebGPU', () => {
@@ -5559,8 +5567,8 @@ test('缺陷审查修复：枚举白名单、诊断不谎报实测、按需启�
 
   const popup = read('src/popup/popup.js');
   assert.match(popup, /v\.padded && v\.padProbe === 'done'/);
-  // 检出绿边后会切到快照路径，「检出」必须排在「不适用」之前
-  assert.ok(popup.indexOf('diagGreenFound') < popup.indexOf('diagGreenMoot'));
+  // 检出绿边后会切到快照路径，「检出绿边」必须排在「无填充行」之前
+  assert.ok(popup.indexOf('diagGreenFound') < popup.indexOf('diagEdgeMoot'));
   assert.match(popup, /if \(timedOut\) updateStatus\(status\);/);
 
   const controller = read('src/content/controller.js');
@@ -5654,11 +5662,14 @@ test('1.3.1：N 层合成的默认、范围、旧配置兼容与 uniform 映射'
   assert.ok(!/getPyramidPipeline|getPyramidLayout/.test(sharedRes));
   // 1.3.32：占位槽 5/6/7 与 dummy 纹理一起删除（金字塔 1.3.6 就没了，没人读它们）
   assert.ok(!/pyramid/i.test(sharedRes), 'shared 不应再残留金字塔占位');
-  // 诊断必须能看出「配置层数」与「生效层数」
+  // 诊断必须能看出分层是否生效（2.2.21 起并入「生效环节」行）
   assert.match(renderers, /layersActive:/);
   const html = read('src/popup/popup.html');
   assert.equal((html.match(/id="dual-layer-count"/g) || []).length, 1);
-  assert.equal((html.match(/id="diag-layers"/g) || []).length, 1);
+  assert.equal((html.match(/id="diag-chain"/g) || []).length, 1, '生效环节行必须有 DOM 节点');
+  assert.match(read('src/popup/popup.js'),
+    /tr\('diagStageLayers', '分层合成 \{n\} 层'\), \{ n: cfg\.dualLayer\.layers \}/,
+    '生效环节必须按配置层数报出分层合成');
 });
 
 test('回归：高级设置保存条吸顶，裁切框输入立即置脏', () => {
@@ -5794,11 +5805,13 @@ test('回归 1.3.12：popup 初始化不会因 sendMessage 挂起而整页失效
   // ③ 写盘护栏初值为 true：加载完成前不许写盘，防止默认值覆盖真实配置
   assert.match(src, /let settingsLoadFailed = true;/, '加载未完成时必须默认禁止写盘');
 
-  // ④ 诊断里能看到 popup 自身版本，用于区分「代码没生效」和「功能有问题」
-  assert.match(src, /diagUiVersion: document\.getElementById\('diag-ui-version'\)/);
-  assert.match(src, /add\('diagUiVersion'/);
+  // ④ popup 自身版本显示在页脚（vX），用于区分「代码没生效」和「功能有问题」；
+  //    2.2.21 精简诊断后不再单列「界面版本」行
+  assert.match(src, /footerVersion: document\.getElementById\('footer-version'\)/);
+  assert.match(src, /el\.footerVersion\.textContent = EXT_VERSION \? 'v' \+ EXT_VERSION : '';/);
   const html = read('src/popup/popup.html');
-  assert.match(html, /id="diag-ui-version"/, '诊断行必须有对应 DOM 节点');
+  assert.match(html, /id="footer-version"/, '页脚必须有版本号节点');
+  assert.ok(!html.includes('diag-ui-version'), '界面版本行已移除');
 
   // ⑤ 加载期间锁交互：否则加载结果会覆盖用户刚拖的值（拖了又弹回）
   assert.match(src, /document\.body\.classList\.add\('booting'\)/);

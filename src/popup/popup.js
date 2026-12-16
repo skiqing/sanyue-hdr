@@ -41,28 +41,24 @@
     statusText: document.getElementById('status-text'),
     diagToggle: document.getElementById('diag-toggle'),
     diagBody: document.getElementById('diag-body'),
-    diagPath: document.getElementById('diag-path'),
-    diagSize: document.getElementById('diag-size'),
-    diagPace: document.getElementById('diag-pace'),
-    diagSkip: document.getElementById('diag-skip'),
-    diagPadded: document.getElementById('diag-padded'),
-    diagGreen: document.getElementById('diag-green'),
-    diagLayers: document.getElementById('diag-layers'),
-    diagHdr: document.getElementById('diag-hdr'),
-    diagCurve: document.getElementById('diag-curve'),
+    // ★ 2.2.21：诊断块只保留核心字段，分组顺序与 buildDiagRows()/popup.html 一致
     diagSource: document.getElementById('diag-source'),
     diagGpu: document.getElementById('diag-gpu'),
-    diagUiVersion: document.getElementById('diag-ui-version'),
-    diagTab: document.getElementById('diag-tab'),
-    diagCounts: document.getElementById('diag-counts'),
     diagError: document.getElementById('diag-error'),
     diagErrorRow: document.getElementById('diag-error-row'),
-    diagCopy: document.getElementById('diag-copy'),
-    diagSave: document.getElementById('diag-save'),
+    diagChain: document.getElementById('diag-chain'),
+    diagPath: document.getElementById('diag-path'),
+    diagSize: document.getElementById('diag-size'),
+    diagEdge: document.getElementById('diag-edge'),
+    diagHdr: document.getElementById('diag-hdr'),
+    diagCurve: document.getElementById('diag-curve'),
+    diagPace: document.getElementById('diag-pace'),
+    diagSkip: document.getElementById('diag-skip'),
+    diagRife: document.getElementById('diag-rife'),
     autoTuneToggle: document.getElementById('auto-tune-toggle'),
     diagAutoTune: document.getElementById('diag-auto-tune'),
     diagAutoTuneUndo: document.getElementById('diag-auto-tune-undo'),
-    diagRife: document.getElementById('diag-rife'),
+    diagCopy: document.getElementById('diag-copy'),
     hdrToggle: document.getElementById('hdr-toggle'),
     modeCards: document.querySelectorAll('.mode-card'),
     presetList: document.getElementById('preset-list'),
@@ -234,14 +230,10 @@
 
   let settings = HDRSettings.deepClone(DEFAULT_SETTINGS);
   let advancedDirty = false;  // 高级设置是否有未保存改动
-  // 1.2.38：诊断快照。lastDiag 来自内容脚本，lastSave 来自 popup 本地保存状态机。
+  // 1.2.38：诊断快照。lastDiag 来自内容脚本（连接/GPU/管线/帧时序/帧插值等）。
   let lastDiag = null;
-  // 诊断对象标签页：popup 只诊断 currentWindow 的活动标签，视频在别的窗口/
-  // 别的标签时，「本页无视频」其实是「诊断错了页」。把 URL/标题摆出来自证。
-  let lastTabInfo = null;
   // 1.2.39：state = idle | ok | timeout | no_receiver | unsupported
   let lastConn = { state: 'idle', version: '' };
-  let lastSave = { state: 'idle', text: '' };
   // 自动调参：最近一次写入的账本（撤销按钮的数据源，随 GET_STATUS 刷新）
   let lastAutoTuneApplied = null;
   // P0-4：读取失败时禁止写盘，避免覆盖用户配置。
@@ -1997,27 +1989,20 @@
   // 关键：只有收到 service worker 的 { success: true } 才算成功，超时/异常都保留脏标记。
   function setSaveState(state, message) {
     if (!el.advancedSaveBar || !el.advancedSaveHint || !el.advancedSave) return;
-    const tr = (key, fallback) => (typeof t === 'function' ? t(key, fallback) : fallback);
     el.advancedSaveBar.classList.remove('dirty', 'saved', 'error');
-    let diagText = '';
     if (state === 'saved') {
       el.advancedSaveBar.classList.add('saved');
       el.advancedSaveHint.textContent = '已保存';
       el.advancedSave.disabled = true;
-      const time = typeof fmtTime === 'function' ? fmtTime(Date.now()) : '';
-      diagText = tr('diagSaveOk', '成功 · {time}').replace('{time}', time);
     } else if (state === 'error') {
       el.advancedSaveBar.classList.add('error');
       el.advancedSaveHint.textContent = message || '保存失败';
       el.advancedSave.disabled = false;
-      diagText = tr('diagSaveFail', '失败 · {reason}').replace('{reason}', message || '保存失败');
     } else {
       el.advancedSaveBar.classList.add('dirty');
       el.advancedSaveHint.textContent = '有未保存的改动 · 点「保存设置」生效';
       el.advancedSave.disabled = false;
-      diagText = tr('diagSaveDirty', '有未保存改动');
     }
-    if (typeof setDiagSave === 'function') setDiagSave(state, diagText);
   }
 
   // P2-8：所有写盘入口（保存按钮 / pagehide / visibilitychange）共用一条队列。
@@ -2132,12 +2117,24 @@
 
   // ★ 1.2.38：诊断块。每行都是真机问题出现时可直接截图给出的字段。
   //   lastDiag 为 null 表示内容脚本未回诊断（旧版脚本 / 无视频 / 未激活）。
-  // 1.2.39：诊断块的取值集中到一处，渲染与复制共用，避免以后加字段
-  //   出现「界面有、复制没有」。第一行「连接状态」专门解释「其余行为什么是空的」，
-  //   这是 1.2.38 最大的缺口：孤儿脚本和「页面没视频」在界面上长得一模一样。
+  // ★ 2.2.21：诊断块精简并按「运行环境 / 渲染管线 / 帧率与性能 / 自动调参」分组：
+  //   - 只保留排障必需的核心字段；移除界面版本、诊断页面、页面计数、最近保存，
+  //     以及和「生效环节」重复的分层合成行；解码补齐与绿边检测合并为一行；
+  //   - 界面与「复制诊断」共用同一份行数据与同一分组顺序（屏幕上有的，复制里也有）；
+  //   - 取值用可读词代替裸枚举（hdrMode 数字、path/reason 代码）。
   function diagFill(text, vars) {
     return String(text).replace(/\{(\w+)\}/g,
       (m, k) => (vars && vars[k] !== undefined ? String(vars[k]) : m));
+  }
+
+  function diagGroupLabels() {
+    const tr = (key, fallback) => (typeof t === 'function' ? t(key, fallback) : fallback);
+    return {
+      env: tr('diagGroupEnv', '运行环境'),
+      pipeline: tr('diagGroupPipeline', '渲染管线'),
+      perf: tr('diagGroupPerf', '帧率与性能'),
+      autotune: tr('diagGroupAutoTune', '自动调参'),
+    };
   }
 
   function buildDiagRows() {
@@ -2151,15 +2148,16 @@
         id,
         label,
         value: value || '',
+        group: (opts && opts.group) || '',
         hideIfEmpty: !!(opts && opts.hideIfEmpty),
         rowId: (opts && opts.rowId) || '',
       });
     };
 
-    // ① 连接状态
+    // ==================== 运行环境 ====================
+    // ① 连接状态：专门解释「其余行为什么是空的」。
     // P4-2：依赖缺失优先显示。content 端 assertContentDependencies 的结果
-    // 现在会随 GET_STATUS 回来，缺文件/改 manifest 顺序时直接点名，
-    // 不必等首帧黑屏再去翻控制台。正常时 diag.depsMissing 为 null，走原分支。
+    // 现在会随 GET_STATUS 回来，缺文件/改 manifest 顺序时直接点名。
     let source = unknown;
     if (diag && Array.isArray(diag.depsMissing) && diag.depsMissing.length) {
       source = diagFill(tr('diagSourceDepsMissing', '依赖缺失 · {list}（检查 manifest 顺序）'),
@@ -2173,13 +2171,10 @@
         source = diagFill(tr('diagSourceStale', '脚本 {v} · 扩展 {cur} · 请刷新页面'),
           { v: lastConn.version, cur: EXT_VERSION });
       } else if (!v) {
-        // ★ GPU 未就绪时点名真实原因：「本页无有效视频」与「GPU 初始化失败」
-        //   此前同形，用户只能盲猜。管线错误/设备丢失优先报，其余仍按无视频报。
-        const g = diag && diag.gpu;
-        // 有视频元素却 GPU 未就绪才是故障；本页没媒体时懒加载未申请 GPU 属正常，
-        // 不追加「GPU 未就绪」以免把正常状态误报成错误。
-        const gpuWhy = g && g.hasVideoElement
-          ? (g.pipelineError || (g.lost ? 'device lost' : !g.initialized ? '未初始化' : ''))
+        const g0 = diag && diag.gpu;
+        // 有视频元素却 GPU 未就绪才是故障；本页没媒体时懒加载未申请 GPU 属正常。
+        const gpuWhy = g0 && g0.hasVideoElement
+          ? (g0.pipelineError || (g0.lost ? 'device lost' : !g0.initialized ? '未初始化' : ''))
           : '';
         source = gpuWhy
           ? diagFill(tr('diagSourceNoVideoGpu', '脚本 {v} · 本页无有效视频（GPU 未就绪：{why}）'),
@@ -2192,10 +2187,9 @@
     } else if (lastConn.state === 'timeout' || lastConn.state === 'no_receiver') {
       source = tr('diagSourceNoReceiver', '内容脚本未响应 · 刷新页面后重试');
     }
-    add('diagSource', tr('diagSource', '连接状态'), source);
+    add('diagSource', tr('diagSource', '连接状态'), source, { group: 'env' });
 
-    // ①-a GPU 就绪明细：adapter 描述 + 初始化状态。「接管失败但诊断说没视频」
-    //   的问题靠这一行自证 —— adapter 为空说明 requestAdapter 就没拿到东西。
+    // ② GPU 就绪明细：adapter 描述 + 初始化状态。
     const g = diag && diag.gpu;
     add('diagGpu', tr('diagGpu', 'GPU'),
       g ? diagFill(tr('diagGpuValue', '{adapter} · {state}'), {
@@ -2203,105 +2197,173 @@
         state: g.pipelineError ? tr('diagGpuPipelineErr', '管线错误')
           : g.initialized ? tr('diagGpuReady', '已初始化')
           : (g.hasVideoElement ? tr('diagGpuNotReady', '未初始化') : tr('diagGpuIdle', '未申请（本页无媒体）')),
-      }) : '', { hideIfEmpty: false });
+      }) : '', { group: 'env', hideIfEmpty: false });
 
-    // ①-b 界面版本（1.3.12）
-    // 「连接状态」里的版本号来自内容脚本，只能证明页面里的脚本；用户重载扩展后
-    // 如果 popup 仍是旧版，那一行会照旧显示旧号，看不出差别。这里直接把 popup
-    // 自身的 manifest 版本摆出来：它和刚重载的版本不一致，就说明界面没换新。
-    add('diagUiVersion', tr('diagUiVersion', '界面版本'),
-      EXT_VERSION ? diagFill(tr('diagUiVersionValue', '{v}（popup 自身）'), { v: EXT_VERSION }) : '');
+    // ③ 管线错误：非空才显示（建不起来 / 渲染循环里被 catch 救下的异常）。
+    add('diagError', tr('diagPipeline', '管线错误'),
+      (diag && (diag.pipelineError || diag.renderError)) || '',
+      { group: 'env', hideIfEmpty: true, rowId: 'diagErrorRow' });
 
-    // ①-d 诊断对象：popup 只诊断活动标签，视频在别的标签/窗口时，
-    //   「本页无视频」其实是「诊断错了页」。标题 + URL 自证诊断的是哪一页。
-    //   typeof 守卫：诊断块被测试沙箱单独抽取执行时外层变量不存在。
-    const tab = (typeof lastTabInfo !== 'undefined' && lastTabInfo) || null;
-    add('diagTab', tr('diagTab', '诊断页面'),
-      tab ? (tab.title || '(untitled)') + (tab.url ? ' · ' + tab.url : '') : '',
-      { hideIfEmpty: false });
-
-    // ①-c 实际生效的渲染环节（1.3.29）
-    //   设置面板里有 5 个开关，但 HDR 源接管时分层的整段不执行 —— 只报「双层已开」
-    //   会误导用户去调一个没作用的滑块。这里按真实路径列出，越往后越难看出来。
-    //   cfg 兜底：buildDiagRows 在测试沙箱里被单独调用，闭包外的 settings 不存在。
+    // ==================== 渲染管线 ====================
+    // ④ 生效环节：按真实路径列出，HDR 源接管时分层整段不执行。
+    //   与控件置灰共用同一个判据（auto 看实测 hdrMode，显式模式看设置）。
     const cfg = typeof settings === 'undefined' ? null : settings;
-    // ★ 面板口径：与控件置灰共用同一个判据（auto 看实测 hdrMode，显式模式看设置）。
-    //   hdrSourceMode='auto' 恒不等于 'off'，但 auto 可能把片源判成 SDR（hdrMode 0）——
-    //   那时跑的是逆色调映射、分层合成照常执行。用设置判断会让这一行与下面的
-    //   「HDR 路径」「分层合成」互相否定。
     const hdrActive = resolveHdrSource(diag, cfg);
-    // L-空态推断：没有视频诊断时「生效环节」无从谈起 —— 原先按默认 auto
-    // 推断出「解码（PQ/HLG）· 分层合成未执行」，与上一行「本页无有效视频」
-    // /「未响应」自相矛盾。没有 v 就明说没有正在增强的画面，不猜渲染路径。
     if (!v) {
       add('diagChain', tr('diagChain', '生效环节'),
-        tr('diagChainNoVideo', '无 —— 本页没有正在增强的视频'));
+        tr('diagChainNoVideo', '无 —— 本页没有正在增强的视频'), { group: 'pipeline' });
     } else {
-      const chain = [hdrActive ? '解码（PQ/HLG）' : '逆色调映射'];
-      if (cfg && cfg.deband?.enabled) chain.push('去色带');
-      if (cfg && cfg.sharpen?.enabled) chain.push('锐化');
+      // 2.2.21：环节名同样走文案表，英文界面不再夹中文
+      const chain = [hdrActive
+        ? tr('diagStageDecode', '解码（PQ/HLG）')
+        : tr('diagStageInverse', '逆色调映射')];
+      if (cfg && cfg.deband?.enabled) chain.push(tr('diagStageDeband', '去色带'));
+      if (cfg && cfg.sharpen?.enabled) chain.push(tr('diagStageSharpen', '锐化'));
       if (!hdrActive && cfg && (cfg.dualLayer?.layers || 1) > 1) {
-        chain.push('分层合成 ' + cfg.dualLayer.layers + ' 层');
+        chain.push(diagFill(tr('diagStageLayers', '分层合成 {n} 层'), { n: cfg.dualLayer.layers }));
       }
-      chain.push(hdrActive ? '峰值软肩' : '画布软膝');
-      add('diagChain', tr('diagChain', '生效环节'), chain.join(' → ') + (hdrActive ? '（分层合成未执行）' : ''));
+      chain.push(hdrActive ? tr('diagStageShoulder', '峰值软肩') : tr('diagStageKnee', '画布软膝'));
+      add('diagChain', tr('diagChain', '生效环节'),
+        chain.join(' → ') + (hdrActive ? tr('diagStageLayersSkipped', '（分层合成未执行）') : ''),
+        { group: 'pipeline' });
     }
 
-    // ② 取帧路径（多视频页面标明是第几个，避免截图指向别的渲染器）
+    // ⑤ 取帧路径：把 path / reason 代码翻译成人话，并标明多视频页面里的序号。
     let pathText = '';
     if (v && v.path) {
-      pathText = diagFill(tr('diagPathValue', '{path} · {reason}'),
-        { path: v.path, reason: v.reason || '' });
+      const pathNames = {
+        external: tr('diagPathExternal', '零拷贝'),
+        copy: tr('diagPathCopy', 'GPU 直拷'),
+        snapshot: tr('diagPathSnapshot', '2D 快照'),
+      };
+      const reasonNames = {
+        'zero-copy': '',
+        user: tr('diagReasonUser', '手动设置'),
+        padded: tr('diagReasonPadded', '解码补齐'),
+        'green-band': tr('diagReasonGreen', '检测到绿边'),
+        'manual-crop': tr('diagReasonManualCrop', '手工裁切'),
+        fallback: tr('diagReasonFallback', '自动回退'),
+      };
+      const pathLabel = pathNames[v.path] || v.path;
+      const reasonLabel = Object.prototype.hasOwnProperty.call(reasonNames, v.reason)
+        ? reasonNames[v.reason] : (v.reason || '');
+      pathText = reasonLabel
+        ? diagFill(tr('diagPathValue', '{path}（{reason}）'), { path: pathLabel, reason: reasonLabel })
+        : pathLabel;
       if (diag.videoTotal > 1) {
         pathText += ' ' + diagFill(tr('diagVideoIndex', '（第 {i}/{n} 个视频）'),
           { i: diag.videoIndex || 1, n: diag.videoTotal });
       }
-      // ★ 1.2.59：路径名看不出成本，这个数可以。4K 下 copy 传源尺寸（66MB/帧），
-      //   snapshot 传画布尺寸（24MB/帧），external 传 0 —— 选哪条一目了然。
+      // 每帧上传量：external 0、snapshot 画布尺寸、copy 源尺寸 —— 路径成本一目了然。
       if (v.uploadMB > 0) {
         pathText += ' ' + diagFill(tr('diagPathUpload', '· 上传 {mb}MB/帧'), { mb: v.uploadMB });
       }
-      // ★ 1.2.53：降级不是永久状态了，把回切倒计时报出来（否则会被当成一直坏了）
+      // 降级不是永久状态：把回切倒计时报出来。
       if (v.retryInSec > 0) {
         pathText += ' ' + diagFill(tr('diagExternalRetry', '· 降级中，{sec}s 后重试零拷贝'),
           { sec: v.retryInSec });
       }
     }
-    add('diagPath', tr('diagPath', '取帧路径'), pathText);
+    add('diagPath', tr('diagPath', '取帧路径'), pathText, { group: 'pipeline' });
 
-    // ③ 画布尺寸：1.2.51 画布会收敛到「显示尺寸 × DPR」。只报一个 canvasSize
-    //   看不出是「没生效」还是「本来就没有可省的」——所以这里直接给结论。
+    // ⑥ 画布尺寸：画布 ≈ 显示 × DPR；只在真的收敛过时追加百分比。
     let sizeText = '';
     if (v && v.canvasSize) {
       const dpr = v.dpr || 1;
-      const pct = typeof v.sizeCap === 'number' ? Math.round(v.sizeCap * 100) : 100;
-      const capText = !v.displaySize
-        ? tr('diagSizeNoMeasure', '显示尺寸未测')
-        : (pct < 100
-          ? diagFill(tr('diagSizeCapped', '已收敛 {pct}%'), { pct: pct })
-          : tr('diagSizeNoCap', '无需收敛'));
-      sizeText = diagFill(tr('diagSizeValue', '{canvas} · 源 {src} · 显示 {display}@{dpr}x · {cap}'),
-        { canvas: v.canvasSize, src: v.srcSize || '?', display: v.displaySize || '?', dpr: dpr, cap: capText });
+      if (v.displaySize) {
+        sizeText = diagFill(tr('diagSizeValue', '{canvas} · 源 {src} · 显示 {display}@{dpr}x'),
+          { canvas: v.canvasSize, src: v.srcSize || '?', display: v.displaySize, dpr: dpr });
+        const pct = typeof v.sizeCap === 'number' ? Math.round(v.sizeCap * 100) : 100;
+        if (pct < 100) {
+          sizeText += ' ' + diagFill(tr('diagSizeCapped', '· 收敛 {pct}%'), { pct: pct });
+        }
+      } else {
+        sizeText = diagFill(tr('diagSizeNoMeasureValue', '{canvas} · 源 {src} · 显示尺寸未测'),
+          { canvas: v.canvasSize, src: v.srcSize || '?' });
+      }
     }
-    add('diagSize', tr('diagSize', '画布尺寸'), sizeText);
+    add('diagSize', tr('diagSize', '画布尺寸'), sizeText, { group: 'pipeline' });
 
-    // ④ 帧时序（1.2.53）：drawn 与 presented 的差才是「我们少画了几帧」。
-    //   只看 fps 分不清是解码没给帧，还是我们没画 —— 这两个数放一起才能分清。
+    // ⑦ 补齐 / 绿边（合并原「解码补齐」与「绿边检测」）：
+    //   两者回答同一件事——边缘多出来的填充行有没有、有没有被裁掉 / 检出绿边。
+    let edgeText = '';
+    if (v) {
+      const coded = v.coded || '?';
+      const visible = v.visible || '?';
+      if (v.manualCrop > 0) {
+        edgeText = diagFill(tr('diagGreenManual', '手工裁切 {n}px'), { n: v.manualCrop });
+      } else if (v.greenRows > 0) {
+        edgeText = diagFill(tr('diagGreenFound', '检出绿边 {n}px'), { n: v.greenRows });
+      } else if (v.extPadTop > 0) {
+        edgeText = diagFill(tr('diagEdgeTop', '补齐 · 顶部裁 {n} 行（GPU 实测）'), { n: v.extPadTop });
+      } else if (v.extPadBottom > 0) {
+        edgeText = diagFill(tr('diagEdgeBottom', '补齐 · 底部裁 {n} 行（GPU 实测）'), { n: v.extPadBottom });
+      } else if (v.padProbe === 'running') {
+        edgeText = tr('diagPaddedProbing', '测量中…');
+      } else if (v.padProbe === 'failed') {
+        edgeText = tr('diagPaddedProbeFail', '未测到 · 未裁（保留原样）');
+      } else if (v.padded && v.padProbe === 'done') {
+        // 只有探针真的跑完才敢说「实测无需裁」。
+        edgeText = diagFill(tr('diagPaddedNoCrop', '是 · {coded} → {visible} · 实测无需裁'),
+          { coded: coded, visible: visible });
+      } else if (v.padded) {
+        // 有补齐但当前路径不裁（快照路径不跑补齐探针）——不能显示成「否」。
+        edgeText = diagFill(tr('diagPaddedNoCropPath', '是 · {coded} → {visible} · 当前路径不做裁切'),
+          { coded: coded, visible: visible });
+      } else if (v.path !== 'external') {
+        edgeText = tr('diagEdgeMoot', '否 · 当前路径无填充行');
+      } else if (v.greenRows === null) {
+        edgeText = tr('diagEdgePending', '否 · 绿边未检测');
+      } else {
+        edgeText = tr('diagGreenVisibleOnly', '否 · 绿边未检出（仅可见区）');
+      }
+    }
+    add('diagEdge', tr('diagEdge', '补齐 / 绿边'), edgeText, { group: 'pipeline' });
+
+    // ⑧ HDR 路径：hdrMode 0/1/2 与画布格式都用可读词展示，不甩裸数字。
+    let hdrText = '';
+    if (v) {
+      const modeLabel = v.hdrMode === 1 ? tr('diagHdrPq', 'HDR 源（PQ）')
+        : v.hdrMode === 2 ? tr('diagHdrHlg', 'HDR 源（HLG）')
+        : tr('diagHdrSdr', 'SDR · 逆色调映射');
+      const rawCanvas = v.canvas || '';
+      const canvasLabel = /rgba16float/i.test(rawCanvas) ? tr('diagCanvasHdr', '16bit HDR 画布')
+        : /rgba8unorm/i.test(rawCanvas) ? tr('diagCanvasSdr', '8bit SDR 画布')
+        : rawCanvas;
+      hdrText = canvasLabel
+        ? diagFill(tr('diagHdrValue', '{mode} · {canvas}'), { mode: modeLabel, canvas: canvasLabel })
+        : modeLabel;
+    }
+    add('diagHdr', tr('diagHdr', 'HDR 路径'), hdrText, { group: 'pipeline' });
+
+    // ⑨ 映射曲线：显示实际收敛后的参数而不是用户设定的目标值。
+    let curveText = '';
+    const cur = (typeof settings !== 'undefined' && settings) ? settings : null;
+    if (cur && cur.mappingMode !== 'bt2446a') {
+      curveText = tr('diagCurvePower', '幂函数（无 LUT 曲线）');
+    } else if (cur && typeof HdrToneMath !== 'undefined' && HdrToneMath) {
+      const hdrCanvas = v ? /rgba16float/i.test(v.canvas || '') : false;
+      const tgt = HdrToneMath.resolveTargets(cur.bt2446a || {}, hdrCanvas);
+      curveText = diagFill(tr('diagCurveValue', '白点 {white} · 中调 {mid} · 抬升 {lift}'), {
+        white: tgt.white.toFixed(2),
+        mid: tgt.mid.toFixed(2),
+        lift: tgt.lift.toFixed(2),
+      });
+    }
+    add('diagCurve', tr('diagCurve', '映射曲线'), curveText, { group: 'pipeline' });
+
+    // ==================== 帧率与性能 ====================
+    // ⑩ 帧时序：只报结论（倍速/帧率/单帧耗时/掉队）与异常归因，不堆累计计数。
     let paceText = '';
     if (v) {
       const drawn = v.framesDrawn || 0;
-      // ★ 1.2.55：回调率（机会）与实画率（结果）分开报。
-      //   只报一个 fps 时，看不出「源只给 15 帧」和「给了 30 帧我们只画了 15 帧」。
+      // 回调率（机会）与实画率（结果）分开报。
       const cbFps = v.cbFps || v.drawFps || 0;
       const drawFps = v.cbFps ? (v.drawFps || 0) : 0;
       if (v.paused) {
         paceText = diagFill(tr('diagPacePaused', '暂停 · 已画 {drawn} 帧'), { drawn: drawn });
       } else if (!drawn && !(v.cbFrames || 0)) {
-        // ★ 1.2.58：「未出帧」三个字什么都没说清 —— 零回调时先回答两个问题：
-        //   解码器还在出帧吗（liveDecoded），视频准备到哪一步了（readyState）。
-        //   - 解码在涨、回调零 → 帧解出来了没上屏（合成器/GPU 堵塞）
-        //   - 解码不涨、就绪 <2 → 解码器还没出首帧（片源太大 / 编码不支持硬解）
-        //   - 就绪 4、当前时间在走、解码在涨、回调仍零 → rVFC 链断了（1.2.58 已修）
+        // 零回调时回答：解码器还在出帧吗、视频准备到哪一步了。
         paceText = tr('diagPaceIdle', '等首帧');
         if (v.isRendering === false) paceText += ' ' + tr('diagPaceIdleStopped', '· 未启动');
         if (v.readyState > 0) {
@@ -2314,13 +2376,13 @@
         paceText += ' ' + diagFill(tr('diagPaceIdleDecoded', '· 解码 {n} 帧'),
           { n: v.liveDecoded || 0 });
       } else if (!drawn) {
-        // 回调来了但一帧没画出来：原因一定在「跳帧原因」那一行，这里只报事实
+        // 回调来了但一帧没画出来：原因在「跳帧原因」那一行。
         paceText = diagFill(tr('diagPaceZeroDrawn', '回调 {cb} · 已画 0'), { cb: v.cbFrames || 0 });
         if (v.cbErrors > 0) {
           paceText += ' ' + diagFill(tr('diagPaceCbErrors', '· 回调异常 {n}'), { n: v.cbErrors });
         }
       } else {
-        // ★ 1.2.56：倍速先报。45fps 在 1.5× 下正好是 30fps 源，不报倍速就会被当成掉帧。
+        // 倍速先报：45fps 在 1.5× 下正好是 30fps 源，不报倍速会被当成掉帧。
         const rate = v.playbackRate || 1;
         if (rate >= 1.05 || rate <= 0.95) {
           paceText += diagFill(tr('diagPaceSpeed', '{rate}×'), { rate: rate }) + ' · ';
@@ -2329,28 +2391,20 @@
           ? diagFill(tr('diagPaceRate', '{fps} fps'), { fps: cbFps.toFixed(1) })
           : diagFill(tr('diagPaceRates', '回调 {cb} · 实画 {draw}'),
             { cb: cbFps.toFixed(1), draw: drawFps.toFixed(1) });
-        // 源帧率：有了它，「应到帧率」= 源 × 倍速，可直接看出回调是否已丢
         if (v.srcFps > 0) {
           paceText += diagFill(tr('diagPaceSrcFps', '（源 {src}）'), { src: v.srcFps });
         }
-        paceText += ' ' + diagFill(tr('diagPaceDrawn', '· 已画 {drawn}'), { drawn: drawn });
-        // ★ 1.2.57：浏览器侧丢帧。rVFC 只对上了屏的帧回调，被丢的帧不进回调，
-        //   所以「少掉的那部分」必须由浏览器自己的计数器解释，不能算进跳帧原因。
+        // 浏览器侧丢帧：rVFC 只对上了屏的帧回调，被丢的帧不进回调。
         if (v.dropFps >= 1) {
           paceText += ' ' + diagFill(tr('diagPaceDrop', '· 浏览器丢 {n} 帧/秒'),
             { n: v.dropFps.toFixed(1) });
         } else if (v.decodedFps > 0 && v.srcFps > 0 && (v.playbackRate || 1) > 1.05 &&
           v.decodedFps < v.srcFps * (v.playbackRate || 1) * 0.85) {
-          // dropFps 为 0 但解码产出不足：解码器在倍速下自己跳帧（省 CPU），
-          // 这里只报事实，不下「不足」的结论 —— 源可能是变帧率的。
+          // dropFps 为 0 但解码产出不足：解码器在倍速下自己跳帧，只报事实。
           paceText += ' ' + diagFill(tr('diagPaceDecode', '· 解码 {n} 帧/秒'),
             { n: v.decodedFps.toFixed(1) });
         }
-        // presented 只作对照：它可能包含同一帧的重复上屏，和回调数不必相等
-        if (v.presentedFrames > 0 && Math.abs(v.presentedFrames - drawn) > 2) {
-          paceText += ' ' + diagFill(tr('diagPacePresented', '· 呈现 {n}'), { n: v.presentedFrames });
-        }
-        // ★ 1.2.54：先看「还在不在掉队」，再看累计漏画多少。
+        // 先看「还在不在掉队」，再看累计漏画多少。
         const drift = v.paceDrift || 0;
         const gap = Math.max(0, v.paceGap || 0);
         if (drift >= 0.5) {
@@ -2360,8 +2414,7 @@
           paceText += ' ' + diagFill(tr('diagPaceGap', '· 漏画 {n} 帧（已跟上）'), { n: gap });
         }
       }
-      // ★ 1.2.56：单帧提交耗时 ÷ 帧间隔 = 余量。这是唯一能回答「再快还行不行」的数：
-      //   管线 48ms 只说明有 2 帧在途，单帧 9.8/22.2ms 才说明我们只用了 44%。
+      // 单帧提交耗时 ÷ 帧间隔 = 余量，回答「再快还行不行」。
       if (!v.paused && v.renderMs > 0 && v.frameBudgetMs > 0) {
         paceText += ' ' + diagFill(tr('diagPaceRender', '· 单帧 {ms}/{budget}ms'),
           { ms: v.renderMs, budget: v.frameBudgetMs });
@@ -2369,26 +2422,23 @@
           paceText += ' ' + tr('diagPaceRenderHot', '· 到顶');
         }
       }
-      // 管线放在最后：它是媒体侧延迟，不是我们的开销，先看自己的数再看它
+      // 媒体侧管线延迟放在最后：不是我们的开销，先看自己的数再看它。
       if (!v.paused && v.procMs > 0) {
         paceText += ' ' + diagFill(tr('diagPaceProc', '· 管线 {ms}ms（媒体侧）'), { ms: v.procMs });
-        // ★ 1.2.61：窗口峰值远高于均值 = 这段时间里发生过一次长等待（起播、
-        //   卡顿、seek）。没有这个数，均值被单点拉高时看不出是哪一类。
         if (v.procMsMax >= 50 && v.procMsMax >= v.procMs * 8) {
           paceText += ' ' + diagFill(tr('diagPaceProcMax', '· 峰值 {ms}ms'), { ms: v.procMsMax });
         }
       }
     }
-    add('diagPace', tr('diagPace', '帧时序'), paceText);
+    add('diagPace', tr('diagPace', '帧时序'), paceText, { group: 'perf' });
 
-    // ④ 跳帧原因（1.2.55）：全零说明每个回调都画出来了，问题在别处。
+    // ⑪ 跳帧原因：全零说明每个回调都画出来了，问题在别处。
     let skipText = '';
     if (v) {
       const sk = v.skips || {};
       const other = (sk.nodev || 0) + (sk.nosize || 0) + (sk.source || 0) + (sk.dead || 0);
       const parts = [];
-      // ★ 面板口径：渲染抛异常原来一帧都不计数 —— 面板只剩「退避 N」，原因被吞掉。
-      //   失败次数与退避分开报：失败是「抛了几次」，退避是「回调被挡了几次」。
+      // 失败次数与退避分开报：失败是「抛了几次」，退避是「回调被挡了几次」。
       if (sk.fail) parts.push(diagFill(tr('diagSkipFail', '失败 {n}'), { n: sk.fail }));
       if (sk.notready) parts.push(diagFill(tr('diagSkipNotReady', '未就绪 {n}'), { n: sk.notready }));
       if (sk.backoff) parts.push(diagFill(tr('diagSkipBackoff', '退避 {n}'), { n: sk.backoff }));
@@ -2399,139 +2449,57 @@
         skipText += ' ' + diagFill(tr('diagSkipBackoffCountdown', '· {sec}s 后恢复'), { sec: v.backoffInSec });
       }
     }
-    add('diagSkip', tr('diagSkip', '跳帧原因'), skipText);
+    add('diagSkip', tr('diagSkip', '跳帧原因'), skipText, { group: 'perf' });
 
-    // ③ 解码补齐
-    //   v.padded 是 VideoFrame 的 coded vs visibleRect（B 站 MSE 源常报「否」）；
-    //   extPadTop/Bottom 是 external 纹理实际被裁掉的行数（GPU 实测），才是画面上的真相。
-    let paddedText = '';
-    if (v) {
-      if (v.extPadTop > 0) {
-        paddedText = diagFill(tr('diagPaddedModel', '是 · 顶部裁 {n} 行（GPU 实测）'),
-          { n: v.extPadTop });
-      } else if (v.extPadBottom > 0) {
-        paddedText = diagFill(tr('diagPaddedModelBottom', '是 · 底部裁 {n} 行（GPU 实测）'),
-          { n: v.extPadBottom });
-      } else if (v.padProbe === 'running') {
-        // 测量还没回来时不能报「否」——那会被读成「已确认没有补齐」，
-        // 而实际上此时一个像素都没裁。
-        paddedText = tr('diagPaddedProbing', '测量中…');
-      } else if (v.padProbe === 'failed') {
-        paddedText = tr('diagPaddedProbeFail', '未测到 · 未裁（保留原样）');
-      } else if (v.padded && v.padProbe === 'done') {
-        // 只有探针真的跑完才敢说「实测无需裁」；idle / skip 并没有测量过。
-        paddedText = diagFill(tr('diagPaddedNoCrop', '是 · {coded} → {visible} · 实测无需裁'),
-          { coded: v.coded || '?', visible: v.visible || '?' });
-      } else if (v.padded) {
-        // ★ 面板口径：补齐是真的，但探针没跑 —— 快照路径下 _maybeProbePad() 在
-        //   !useExternalTexture 时直接 return，状态停在 idle/skip。
-        //   原来这里落到最后的「否」，等于把「有补齐、只是当前路径不裁」说成
-        //   「没有补齐」，正好和「取帧路径 · padded」互相打脸。
-        paddedText = diagFill(tr('diagPaddedNoCropPath', '是 · {coded} → {visible} · 当前路径不做裁切'),
-          { coded: v.coded || '?', visible: v.visible || '?' });
+    // ⑫ 帧插值：只报核心状态（模式/降级原因、倍率→输出帧率、GPU 耗时、占空、
+    //   输入路径、tier/半速、降采样）。呈现帧率归「帧时序」，提交/调优内部计数不展示。
+    const rf = v && v.rife;
+    let rifeText = '';
+    if (rf) {
+      if (rf.mode === 'off') {
+        rifeText = tr('diagRifeOff', '关闭');
+      } else if (rf.mode === 'blend') {
+        rifeText = tr('diagRifeBlend', '帧混合');
+      } else if (rf.status === 'degraded') {
+        rifeText = diagFill(tr('diagRifeDegraded', '已降级：{reason}'),
+          { reason: rf.reason || '未知' });
+      } else if (rf.status === 'active') {
+        rifeText = diagFill(tr('diagRifeActive', '生效 · GPU {ms}ms（峰值 {max}ms）'),
+          { ms: rf.gpuMs, max: rf.gpuMsMax });
       } else {
-        paddedText = tr('diagPaddedNo', '否');
+        rifeText = tr('diagRifeWarming', '启动中…');
+      }
+      // 帧率上限生效（源帧率 ≥ 上限，跳过插帧）优先覆盖状态文案。
+      if (rf.capped) {
+        rifeText = diagFill(tr('diagRifeCapped', '跳过：源 {fps}fps ≥ 上限'), { fps: rf.capped });
+      }
+      // ★ 2.2.14（C3）：诊断补全 —— 倍率/输出、占空比、输入路径与耗时、tier/半速
+      if (rifeText && rf.mode === 'rife') {
+        if (rf.effMul && rf.outFps) {
+          rifeText += ' · ' + diagFill(tr('diagRifeOut', '{mul}× → {fps}fps'),
+            { mul: rf.effMul, fps: rf.outFps });
+        }
+        if (rf.duty !== null && rf.duty !== undefined) {
+          rifeText += ' · ' + diagFill(tr('diagRifeDuty', '占空 {pct}%'), { pct: rf.duty });
+        }
+        if (rf.input) {
+          const ims = (typeof rf.inputMs === 'number') ? ' ' + rf.inputMs + 'ms' : '';
+          rifeText += ' · ' + diagFill(tr('diagRifeInput', '输入 {path}{ms}'),
+            { path: rf.input, ms: ims });
+        }
+        if (rf.tier > 0 || rf.halfRate) {
+          rifeText += ' · ' + diagFill(tr('diagRifeTier', 'tier {n}'), { n: rf.tier || 0 })
+            + (rf.halfRate ? ' ' + tr('diagRifeHalf', '半速') : '');
+        }
+      }
+      if (rf.downscale && rifeText) {
+        rifeText += ' · ' + diagFill(tr('diagRifeDownscale', '输入降至 {res}'), { res: rf.downscale });
       }
     }
-    add('diagPadded', tr('diagPadded', '解码补齐'), paddedText);
+    add('diagRife', tr('diagRife', '帧插值'), rifeText, { group: 'perf', hideIfEmpty: false });
 
-    // ④ 绿边检测
-    //   1.2.40：这一行原来只说「未检出」，会被读成「查过、没问题」。实际上检测靠
-    //   drawImage 采样 video 元素的可见区，而 B 站 AV1/HEVC 的绿条躺在 external
-    //   纹理的 coded 填充行里（1088 vs 1080），**它根本看不见**。所以必须区分：
-    //   路径不含 external → 不适用；含 external 且 0 行 → 未检出但仅限可见区。
-    let greenText = '';
-    if (v) {
-      if (v.manualCrop > 0) {
-        greenText = diagFill(tr('diagGreenManual', '手工裁切 {n}px'), { n: v.manualCrop });
-      } else if (v.greenRows > 0) {
-        // 检出后会自动切快照，path 此时不再是 external —— 不能因此说「不适用」。
-        greenText = diagFill(tr('diagGreenFound', '检出 {n}px'), { n: v.greenRows });
-      } else if (v.path !== 'external') {
-        greenText = tr('diagGreenMoot', '不适用 · 当前路径无填充行');
-      } else if (v.extPadTop > 0) {
-        // 采样范围已收进 visibleRect，这条绿边不会再出现在画面上
-        greenText = diagFill(tr('diagGreenTrimmed', '已裁顶部 {n} 行 · 补齐'), { n: v.extPadTop });
-      } else if (v.greenRows === null) {
-        greenText = tr('diagGreenPending', '未检测');
-      } else {
-        greenText = tr('diagGreenVisibleOnly', '未检出 · 仅可见区');
-      }
-    }
-    add('diagGreen', tr('diagGreen', '绿边检测'), greenText);
-
-    // ④b 分层合成：层数滑块到底有没有生效。
-    //   1.3.6 起 3/4 层走全分辨率双边环，不再有「金字塔不可用 → 压回 2 层」的降级，
-    //   生效层数恒等于配置层数；仍分开展示，方便确认旧内容脚本上报的值。
-    let layersText = '';
-    if (v) {
-      // 内容脚本可能是旧版（还没上报 layers），退回本地设置，至少不显示「1 层」
-      const localLayers = typeof settings !== 'undefined' && settings.dualLayer
-        ? settings.dualLayer.layers : 0;
-      const want = v.layers || localLayers || 1;
-      const got = v.layersActive || want;
-      // ★ 面板口径：HDR 源接管时着色器在解码后直接 return，分层整段不执行 ——
-      //   这一行必须与「生效环节」同一口径，否则用户会去调一个没作用的滑块。
-      const layerSkipped = hdrActive && got > 1;
-      if (layerSkipped) {
-        layersText = diagFill(tr('diagLayersSkipped', '{n} 层 · 未执行（HDR 源接管）'), { n: got });
-      } else if (got > 2) {
-        layersText = diagFill(tr('diagLayersNarrow', '{n} 层 · 窄带细节（全分辨率）'), { n: got });
-      } else if (want === 2) {
-        layersText = tr('diagLayersBase', '2 层 · base/detail');
-      } else {
-        layersText = tr('diagLayersOff', '1 层（关闭）');
-      }
-    }
-    add('diagLayers', tr('diagLayers', '分层合成'), layersText);
-
-    // ⑤ HDR 路径
-    let hdrText = '';
-    if (v) {
-      hdrText = diagFill(tr('diagHdrValue', '{mode} · {canvas}'),
-        { mode: v.hdrMode || 0, canvas: v.canvas || '—' });
-    }
-    add('diagHdr', tr('diagHdr', 'HDR 路径'), hdrText);
-
-    // ⑤b 映射曲线（1.3.17 / M7）：显示实际收敛后的参数，而不是用户设定的目标值。
-    // 8bit 画布会把白点钳到 1.25，用户常误以为「调了没生效」。
-    // 画布类型优先用内容脚本上报的 v.canvas，比 popup 端猜测更准。
-    let curveText = '';
-    const cur = (typeof settings !== 'undefined' && settings) ? settings : null;
-    if (cur && cur.mappingMode !== 'bt2446a') {
-      curveText = tr('diagCurvePower', '幂函数（无 LUT 曲线）');
-    } else if (cur && typeof HdrToneMath !== 'undefined' && HdrToneMath) {
-      const hdrCanvas = v ? /rgba16float/i.test(v.canvas || '') : false;
-      const tgt = HdrToneMath.resolveTargets(cur.bt2446a || {}, hdrCanvas);
-      curveText = diagFill(tr('diagCurveValue', '白 {white} · 中 {mid} · lift {lift}'), {
-        white: tgt.white.toFixed(2),
-        mid: tgt.mid.toFixed(2),
-        lift: tgt.lift.toFixed(2),
-      });
-    }
-    add('diagCurve', tr('diagCurve', '映射曲线'), curveText);
-
-    // ⑥ 页面计数（1.2.38 已采集，但一直没展示）
-    let countsText = '';
-    if (diag && diag.counts) {
-      const c = diag.counts;
-      countsText = diagFill(
-        tr('diagCountsValue', '视频 {videos} · HDR {hdr} · 跨域 {cross} · DRM {drm} · 解码失败 {fail}'),
-        { videos: c.videos || 0, hdr: c.hdr || 0, cross: c.crossOrigin || 0,
-          drm: c.drm || 0, fail: c.codecFailed || 0 });
-    }
-    add('diagCounts', tr('diagCounts', '页面计数'), countsText);
-
-    // ⑦ 管线错误：非空才占位。
-    //   ★ 面板口径：渲染循环里的异常（catch 里救回来的那种）原来只 warn 到控制台，
-    //   面板一律显示空。现在把它抬到这里 —— 首帧反复失败时这是唯一的线索。
-    add('diagError', tr('diagPipeline', '管线错误'),
-      (diag && (diag.pipelineError || diag.renderError)) || '', { hideIfEmpty: true, rowId: 'diagErrorRow' });
-
-    // ⑧ 自动调参（§4.6）：账本来自内容脚本侧 settings.autoTune（随 GET_STATUS
-    //   的 diag 回来）。静默的参数改动不可接受 —— 这一行让每次自动写入可见：
-    //   写了什么、从什么改成什么。关闭态也要显示，否则用户不知道它存在。
-    //   lastAutoTuneApplied 供「撤销」按钮使用（previous 写回 + applied 移除）。
+    // ==================== 自动调参 ====================
+    // ⑬ 最近写入（§4.6）：静默的参数改动不可接受，每次自动写入都要可见。
     const at = diag && diag.autoTune;
     let autoText = '';
     if (at) {
@@ -2541,15 +2509,10 @@
         autoText = tr('diagAutoTuneIdle', '开启 · 暂无写入记录');
       } else {
         const parts = Object.keys(at.applied).map((field) => {
-          // D1 v2：denoise.strength 带噪声读数时用人话格式（「源噪声 4.2 → 去噪 0.6」），
-          // 没读数（旧脚本/探针未跑）退回通用 field: from→to 格式
+          // D1 v2：denoise.strength 带噪声读数时用人话格式（「源噪声 4.2 → 去噪 0.6」）。
           if (field === 'denoise.strength' && at.noise
             && typeof at.noise.score === 'number' && isFinite(at.noise.score)) {
             const to = at.applied[field];
-            // 1.5.0：p90 有读数时一起显示 —— median 与 p90 的差距是「整帧均匀
-            //   噪声」与「字幕/台标局部污染」的唯一区分手段，渲染器算好、controller
-            //   整体转发到这里，没有理由再藏起来。无 p90（旧脚本/读数未带）回退
-            //   旧模板，{p90} 不会被 tf 插值成字面量。
             const hasP90 = typeof at.noise.p90 === 'number' && isFinite(at.noise.p90);
             const vars = { score: at.noise.score, strength: Number(to).toFixed(2) };
             if (hasP90) vars.p90 = at.noise.p90;
@@ -2570,72 +2533,8 @@
       }
     }
     lastAutoTuneApplied = at && at.applied && Object.keys(at.applied).length ? at : null;
-    add('diagAutoTune', tr('diagAutoTune', '最近写入'), autoText, { hideIfEmpty: false });
-
-    // ⑧b RIFE 帧插值状态：mode=off/blend 时简短显示，rife 生效时给 GPU 耗时，
-    //   降级时显示原因 —— 用户据此确认「RIFE 到底有没有真跑起来」。
-    const rf = v && v.rife;
-    let rifeText = '';
-    if (rf) {
-      if (rf.mode === 'off') {
-        rifeText = tr('diagRifeOff', '关闭');
-      } else if (rf.mode === 'blend') {
-        rifeText = tr('diagRifeBlend', '帧混合');
-      } else if (rf.status === 'degraded') {
-        rifeText = diagFill(tr('diagRifeDegraded', '已降级：{reason}'),
-          { reason: rf.reason || '未知' });
-      } else if (rf.status === 'active') {
-        rifeText = diagFill(tr('diagRifeActive', '生效 · GPU {ms}ms（峰值 {max}ms）'),
-          { ms: rf.gpuMs, max: rf.gpuMsMax });
-      } else {
-        rifeText = tr('diagRifeWarming', '启动中…');
-      }
-      // ★ 2.1：帧率上限生效（源帧率 ≥ 上限，跳过插帧）与降采样标注
-      if (rf.capped) {
-        rifeText = diagFill(tr('diagRifeCapped', '跳过：源 {fps}fps ≥ 上限'), { fps: rf.capped });
-      }
-      // ★ 2.2.14（C3）：诊断补全 —— 倍率/输出/呈现、占空比、输入路径与耗时、
-      //   submit/对、tier/半速、调优命中（rife 模式各状态共用）
-      if (rifeText && rf.mode === 'rife') {
-        if (rf.effMul && rf.outFps) {
-          rifeText += ' · ' + diagFill(tr('diagRifeOut', '{mul}× → {fps}fps'),
-            { mul: rf.effMul, fps: rf.outFps });
-        }
-        if (rf.presentFps) {
-          rifeText += ' · ' + diagFill(tr('diagRifePresentFps', '呈现 {fps}fps'),
-            { fps: rf.presentFps });
-        }
-        if (rf.duty !== null && rf.duty !== undefined) {
-          rifeText += ' · ' + diagFill(tr('diagRifeDuty', '占空 {pct}%'), { pct: rf.duty });
-        }
-        if (rf.input) {
-          const ims = (typeof rf.inputMs === 'number') ? ' ' + rf.inputMs + 'ms' : '';
-          rifeText += ' · ' + diagFill(tr('diagRifeInput', '输入 {path}{ms}'),
-            { path: rf.input, ms: ims });
-        }
-        const sb = rf.submits;
-        if (sb && sb.perPair !== null && sb.perPair !== undefined) {
-          rifeText += ' · ' + diagFill(tr('diagRifeSubmits', '提交 {n}/对'), { n: sb.perPair });
-        }
-        if (rf.tier > 0 || rf.halfRate) {
-          rifeText += ' · ' + diagFill(tr('diagRifeTier', 'tier {n}'), { n: rf.tier || 0 })
-            + (rf.halfRate ? ' ' + tr('diagRifeHalf', '半速') : '');
-        }
-        const ts = rf.tune && rf.tune.status;
-        if (ts === 'cache') rifeText += ' · ' + tr('diagRifeTuneCache', '调优 缓存');
-        else if (ts === 'fresh') rifeText += ' · ' + tr('diagRifeTuneFresh', '调优 首次');
-        else if (ts === 'disabled') rifeText += ' · ' + tr('diagRifeTuneDisabled', '调优 禁用');
-        else if (ts === 'timeout') rifeText += ' · ' + tr('diagRifeTuneTimeout', '调优 超时');
-        else if (ts === 'fail') rifeText += ' · ' + tr('diagRifeTuneFail', '调优 失败');
-        else if (ts === 'invalid') rifeText += ' · ' + tr('diagRifeTuneInvalid', '调优 无效');
-      }
-      if (rf.downscale && rifeText) rifeText += ' · ' + rf.downscale;
-    }
-    add('diagRife', tr('diagRife', '帧插值'), rifeText, { hideIfEmpty: false });
-
-    // ⑨ 最近保存：本地状态，不依赖内容脚本
-    add('diagSave', tr('diagSave', '最近保存'),
-      lastSave.text || tr('diagSaveNone', '本次未保存'));
+    add('diagAutoTune', tr('diagAutoTune', '最近写入'), autoText,
+      { group: 'autotune', hideIfEmpty: false });
 
     return rows;
   }
@@ -2657,14 +2556,24 @@
     }
   }
 
-  // 一键复制：把当前这 8 行原样导出成纯文本，用户直接粘贴即可，
-  // 不需要再截图（截图会丢字、也没法复制字段值）。
+  // 一键复制：和界面共用 buildDiagRows() 的行与分组顺序，不再另取一套字段。
+  // 输出带【分组】标题，粘贴出来就是界面上看到的结构。
   async function copyDiagnostics() {
     const rows = buildDiagRows().filter((r) => r.value);
     const head = typeof tf === 'function'
       ? tf('diagCopyHead', 'HDR Vision {v} 诊断', { v: EXT_VERSION || '?' })
       : 'HDR Vision diagnostics';
-    const text = [head].concat(rows.map((r) => r.label + ': ' + r.value)).join('\n');
+    const groups = diagGroupLabels();
+    const lines = [head];
+    let group = '';
+    for (const r of rows) {
+      if (r.group && r.group !== group) {
+        group = r.group;
+        lines.push('【' + (groups[group] || group) + '】');
+      }
+      lines.push(r.label + ': ' + r.value);
+    }
+    const text = lines.join('\n');
 
     let ok = false;
     try {
@@ -2695,11 +2604,6 @@
     }, 1500);
   }
 
-  function setDiagSave(state, text) {
-    lastSave = { state, text };
-    renderDiagnostics();
-  }
-
   async function fetchStatus() {
     let timer = null;
     // M3：请求代次。init 与轮询循环可能重叠发起 fetchStatus，晚到的旧响应
@@ -2718,7 +2622,6 @@
       // 查询标签页 + 发消息整体纳入超时：页面主线程卡死时两处都可能不回。
       const request = (async () => {
         const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-        lastTabInfo = tab ? { url: tab.url || '', title: tab.title || '' } : null;
         if (!tab?.id) {
           lastConn = { state: 'unsupported', version: '' };
           return 'unavailable';

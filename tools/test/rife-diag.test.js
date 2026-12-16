@@ -320,25 +320,29 @@ test('2.2.14（C3）_noteRifeGpuMs 占空比：窗口满 1s 计算忙时占比�
   assert.equal(self._rifeDutyBusy, 5, '新窗口忙时只算新样本');
 });
 
-test('2.2.14（C3）popup + locale：新增诊断字段渲染与双语键齐全', () => {
+test('2.2.14（C3）popup + locale：新增诊断字段渲染与双语键齐全（2.2.21 精简后保留核心）', () => {
   const keys = [
-    'diagRifeOut', 'diagRifePresentFps', 'diagRifeDuty', 'diagRifeInput',
-    'diagRifeSubmits', 'diagRifeTier', 'diagRifeHalf', 'diagRifeTuneCache',
-    'diagRifeTuneFresh', 'diagRifeTuneDisabled', 'diagRifeTuneTimeout',
-    'diagRifeTuneFail', 'diagRifeTuneInvalid',
+    'diagRifeOut', 'diagRifeDuty', 'diagRifeInput',
+    'diagRifeTier', 'diagRifeHalf', 'diagRifeDownscale',
   ];
   for (const k of keys) {
     assert.ok(localeZh[k] && localeZh[k].message, 'zh_CN 缺 ' + k);
     assert.ok(localeEn[k] && localeEn[k].message, 'en 缺 ' + k);
     assert.ok(popupSrc.includes("'" + k + "'"), 'popup 未使用 ' + k);
   }
+  // 2.2.21：呈现帧率归「帧时序」、提交/调优属内部计数，不再占帧插值行
+  for (const k of ['diagRifePresentFps', 'diagRifeSubmits',
+    'diagRifeTuneCache', 'diagRifeTuneFresh', 'diagRifeTuneDisabled',
+    'diagRifeTuneTimeout', 'diagRifeTuneFail', 'diagRifeTuneInvalid']) {
+    assert.equal(localeZh[k], undefined, 'zh_CN 应移除冗余键 ' + k);
+    assert.equal(localeEn[k], undefined, 'en 应移除冗余键 ' + k);
+  }
   const at = popupSrc.indexOf('// ★ 2.2.14（C3）：诊断补全');
   assert.ok(at > 0, 'popup 渲染段存在');
-  const seg = popupSrc.slice(at, at + 3200);
+  const seg = popupSrc.slice(at, at + 2200);
   for (const needle of [
     "tr('diagRifeOut'", "tr('diagRifeDuty'", "tr('diagRifeInput'",
-    "tr('diagRifeSubmits'", "tr('diagRifeTuneCache'", 'rf.duty',
-    'rf.submits', 'rf.tune', 'rf.inputMs',
+    "tr('diagRifeTier'", 'rf.duty', 'rf.inputMs',
   ]) {
     assert.ok(seg.includes(needle), 'popup 渲染缺少 ' + needle);
   }

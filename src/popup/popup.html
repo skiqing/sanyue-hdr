@@ -42,26 +42,28 @@
       </div>
       <button class="diag-toggle" id="diag-toggle" type="button" aria-expanded="false"
               aria-controls="diag-body" data-i18n="diagToggle">诊断详情</button>
+      <!-- ★ 2.2.21：诊断详情精简为四组；只保留核心排障字段，顺序与 buildDiagRows() 一致 -->
       <div class="diag-body hidden" id="diag-body">
+        <div class="diag-group-title" data-i18n="diagGroupEnv">运行环境</div>
         <div class="diag-row"><span data-i18n="diagSource">连接状态</span><b id="diag-source">—</b></div>
         <div class="diag-row"><span data-i18n="diagGpu">GPU</span><b id="diag-gpu">—</b></div>
-        <div class="diag-row"><span data-i18n="diagUiVersion">界面版本</span><b id="diag-ui-version">—</b></div>
-        <div class="diag-row"><span data-i18n="diagTab">诊断页面</span><b id="diag-tab">—</b></div>
-        <div class="diag-row"><span data-i18n="diagPath">取帧路径</span><b id="diag-path">—</b></div>
-        <div class="diag-row"><span data-i18n="diagSize">画布尺寸</span><b id="diag-size">—</b></div>
-        <div class="diag-row"><span data-i18n="diagPace">帧时序</span><b id="diag-pace">—</b></div>
-        <div class="diag-row"><span data-i18n="diagSkip">跳帧原因</span><b id="diag-skip">—</b></div>
-        <div class="diag-row"><span data-i18n="diagPadded">解码补齐</span><b id="diag-padded">—</b></div>
-        <div class="diag-row"><span data-i18n="diagGreen">绿边检测</span><b id="diag-green">—</b></div>
-        <div class="diag-row"><span data-i18n="diagLayers">分层合成</span><b id="diag-layers">—</b></div>
-        <div class="diag-row"><span data-i18n="diagHdr">HDR 路径</span><b id="diag-hdr">—</b></div>
-        <div class="diag-row"><span data-i18n="diagCurve">映射曲线</span><b id="diag-curve">—</b></div>
-        <div class="diag-row"><span data-i18n="diagCounts">页面计数</span><b id="diag-counts">—</b></div>
         <div class="diag-row diag-row-error hidden" id="diag-error-row">
           <span data-i18n="diagPipeline">管线错误</span><b id="diag-error">—</b>
         </div>
+        <div class="diag-group-title" data-i18n="diagGroupPipeline">渲染管线</div>
+        <div class="diag-row"><span data-i18n="diagChain">生效环节</span><b id="diag-chain">—</b></div>
+        <div class="diag-row"><span data-i18n="diagPath">取帧路径</span><b id="diag-path">—</b></div>
+        <div class="diag-row"><span data-i18n="diagSize">画布尺寸</span><b id="diag-size">—</b></div>
+        <div class="diag-row"><span data-i18n="diagEdge">补齐 / 绿边</span><b id="diag-edge">—</b></div>
+        <div class="diag-row"><span data-i18n="diagHdr">HDR 路径</span><b id="diag-hdr">—</b></div>
+        <div class="diag-row"><span data-i18n="diagCurve">映射曲线</span><b id="diag-curve">—</b></div>
+        <div class="diag-group-title" data-i18n="diagGroupPerf">帧率与性能</div>
+        <div class="diag-row"><span data-i18n="diagPace">帧时序</span><b id="diag-pace">—</b></div>
+        <div class="diag-row"><span data-i18n="diagSkip">跳帧原因</span><b id="diag-skip">—</b></div>
+        <div class="diag-row"><span data-i18n="diagRife">帧插值</span><b id="diag-rife">—</b></div>
+        <div class="diag-group-title" data-i18n="diagGroupAutoTune">自动调参</div>
         <div class="diag-row">
-          <span data-i18n="diagAutoTuneMaster">自动调参</span>
+          <span data-i18n="diagAutoTuneMaster">开关</span>
           <label class="switch"><input type="checkbox" id="auto-tune-toggle"><span class="slider"></span></label>
         </div>
         <div class="diag-row">
@@ -69,8 +71,6 @@
           <button class="ghost-btn mini hidden" id="diag-auto-tune-undo" type="button"
                   data-i18n="diagAutoTuneUndo">撤销</button>
         </div>
-        <div class="diag-row"><span data-i18n="diagSave">最近保存</span><b id="diag-save">—</b></div>
-        <div class="diag-row"><span data-i18n="diagRife">帧插值</span><b id="diag-rife">—</b></div>
         <button class="ghost-btn mini diag-copy" id="diag-copy" type="button"
                 data-i18n="diagCopy">复制诊断</button>
       </div>

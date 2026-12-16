@@ -591,14 +591,6 @@
       "description": "Diagnostics (1.2.38)",
       "message": "Capture path"
    },
-   "diagPadded": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "Coded padding"
-   },
-   "diagGreen": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "Green band"
-   },
    "diagHdr": {
       "description": "Diagnostics (1.2.38)",
       "message": "HDR path"
@@ -615,13 +607,9 @@
       "description": "Power mapping has no LUT curve (1.3.17)",
       "message": "power curve (no LUT)"
    },
-   "diagSave": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "Last save"
-   },
    "diagAutoTuneMaster": {
       "description": "Diagnostics (1.3.34)",
-      "message": "Auto-tune"
+      "message": "Switch"
    },
    "diagAutoTune": {
       "description": "Diagnostics (1.3.34)",
@@ -671,10 +659,6 @@
       "description": "Diagnostics (2.2.14 C3)",
       "message": "{mul}× → {fps}fps"
    },
-   "diagRifePresentFps": {
-      "description": "Diagnostics (2.2.14 C3)",
-      "message": "present {fps}fps"
-   },
    "diagRifeDuty": {
       "description": "Diagnostics (2.2.14 C3)",
       "message": "duty {pct}%"
@@ -683,10 +667,6 @@
       "description": "Diagnostics (2.2.14 C3)",
       "message": "input {path}{ms}"
    },
-   "diagRifeSubmits": {
-      "description": "Diagnostics (2.2.14 C3)",
-      "message": "submit {n}/pair"
-   },
    "diagRifeTier": {
       "description": "Diagnostics (2.2.14 C3)",
       "message": "tier {n}"
@@ -694,30 +674,6 @@
    "diagRifeHalf": {
       "description": "Diagnostics (2.2.14 C3)",
       "message": "half-rate"
-   },
-   "diagRifeTuneCache": {
-      "description": "Diagnostics (2.2.14 C3)",
-      "message": "tune cached"
-   },
-   "diagRifeTuneFresh": {
-      "description": "Diagnostics (2.2.14 C3)",
-      "message": "tune fresh"
-   },
-   "diagRifeTuneDisabled": {
-      "description": "Diagnostics (2.2.14 C3)",
-      "message": "tune disabled"
-   },
-   "diagRifeTuneTimeout": {
-      "description": "Diagnostics (2.2.14 C3)",
-      "message": "tune timeout"
-   },
-   "diagRifeTuneFail": {
-      "description": "Diagnostics (2.2.14 C3)",
-      "message": "tune failed"
-   },
-   "diagRifeTuneInvalid": {
-      "description": "Diagnostics (2.2.14 C3)",
-      "message": "tune invalid"
    },
    "diagGpu": {
       "description": "Diagnostics (2.1)",
@@ -746,10 +702,6 @@
    "diagGpuIdle": {
       "description": "Diagnostics (2.1)",
       "message": "not requested (no media on page)"
-   },
-   "diagTab": {
-      "description": "Diagnostics (2.1)",
-      "message": "Diagnosed tab"
    },
    "diagSourceNoVideoGpu": {
       "description": "Diagnostics (2.1)",
@@ -823,14 +775,6 @@
       "description": "Diagnostics (1.2.55)",
       "message": "cb {cb} · drawn {draw}"
    },
-   "diagPaceDrawn": {
-      "description": "Diagnostics (1.2.55)",
-      "message": "· drawn {drawn}"
-   },
-   "diagPacePresented": {
-      "description": "Diagnostics (1.2.55)",
-      "message": "· presented {n} (may include repeats)"
-   },
    "diagPaceSpeed": {
       "description": "Diagnostics (1.2.56)",
       "message": "{rate}×"
@@ -889,7 +833,7 @@
    },
    "diagPathValue": {
       "description": "Diagnostics (1.2.38)",
-      "message": "{path} · {reason}"
+      "message": "{path} ({reason})"
    },
    "diagPathUpload": {
       "description": "Diagnostics (1.2.59)",
@@ -901,31 +845,15 @@
    },
    "diagSizeValue": {
       "description": "Diagnostics (1.2.52)",
-      "message": "{canvas} · src {src} · display {display}@{dpr}x · {cap}"
+      "message": "{canvas} · src {src} · display {display}@{dpr}x"
    },
    "diagSizeCapped": {
       "description": "Diagnostics (1.2.52)",
-      "message": "capped to {pct}%"
-   },
-   "diagSizeNoCap": {
-      "description": "Diagnostics (1.2.52)",
-      "message": "no cap needed"
-   },
-   "diagSizeNoMeasure": {
-      "description": "Diagnostics (1.2.52)",
-      "message": "display not measured"
+      "message": "· scaled {pct}%"
    },
    "diagPaddedNoCropPath": {
       "description": "Diagnostics (padded but probe skipped)",
       "message": "Yes · {coded} → {visible} · no crop on this path"
-   },
-   "diagPaddedNo": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "No"
-   },
-   "diagPaddedModel": {
-      "description": "Diagnostics (1.2.62)",
-      "message": "yes · trims {n} rows top (GPU measured)"
    },
    "diagPaddedProbing": {
       "description": "Diagnostics (1.2.64)",
@@ -939,69 +867,21 @@
       "description": "Diagnostics (1.2.65)",
       "message": "yes · {coded} → {visible} · nothing to trim (measured)"
    },
-   "diagPaddedModelBottom": {
-      "description": "Diagnostics (1.2.62)",
-      "message": "yes · trims {n} rows bottom (GPU measured)"
-   },
-   "diagGreenTrimmed": {
-      "description": "Diagnostics (1.2.62)",
-      "message": "trimmed {n} rows top (padding)"
-   },
-   "diagGreenPending": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "not checked"
-   },
    "diagGreenManual": {
       "description": "Diagnostics (1.2.38)",
       "message": "manual crop {n}px"
    },
    "diagGreenFound": {
       "description": "Diagnostics (1.2.38)",
-      "message": "{n}px found"
-   },
-   "diagLayers": {
-      "description": "Diagnostics (1.3.1 pyramid)",
-      "message": "Layer stack"
-   },
-   "diagLayersOff": {
-      "description": "Diagnostics (1.3.1 pyramid)",
-      "message": "1 layer (off)"
-   },
-   "diagLayersBase": {
-      "description": "Diagnostics (1.3.1 pyramid)",
-      "message": "2 layers · base/detail"
-   },
-   "diagGreenNone": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "none"
+      "message": "Green edge {n}px"
    },
    "diagHdrValue": {
       "description": "Diagnostics (1.2.38)",
       "message": "{mode} · {canvas}"
    },
-   "diagSaveOk": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "saved · {time}"
-   },
-   "diagSaveFail": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "failed · {reason}"
-   },
-   "diagSaveDirty": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "unsaved changes"
-   },
    "diagSource": {
       "description": "Diagnostics completion (1.2.39)",
       "message": "Connection"
-   },
-   "diagUiVersion": {
-      "description": "Popup build identity (1.3.12)",
-      "message": "Popup"
-   },
-   "diagUiVersionValue": {
-      "description": "Popup version value (1.3.12)",
-      "message": "{v} (popup itself)"
    },
    "diagSourceOk": {
       "description": "Diagnostics completion (1.2.39)",
@@ -1031,21 +911,9 @@
       "description": "Diagnostics completion (1.2.39)",
       "message": "(video {i}/{n})"
    },
-   "diagCounts": {
-      "description": "Diagnostics completion (1.2.39)",
-      "message": "Page counts"
-   },
-   "diagCountsValue": {
-      "description": "Diagnostics completion (1.2.39)",
-      "message": "videos {videos} · HDR {hdr} · cross-origin {cross} · DRM {drm} · codec failed {fail}"
-   },
    "diagPipeline": {
       "description": "Diagnostics completion (1.2.39)",
       "message": "Pipeline error"
-   },
-   "diagSaveNone": {
-      "description": "Diagnostics completion (1.2.39)",
-      "message": "not saved this session"
    },
    "diagCopy": {
       "description": "Diagnostics completion (1.2.39)",
@@ -1063,13 +931,9 @@
       "description": "Diagnostics completion (1.2.39)",
       "message": "HDR Vision {v} diagnostics"
    },
-   "diagGreenMoot": {
-      "description": "Green-band semantics (1.2.40)",
-      "message": "n/a · current path has no padding"
-   },
    "diagGreenVisibleOnly": {
       "description": "Green-band semantics (1.2.40)",
-      "message": "none · visible area only"
+      "message": "No · no green edge in visible area"
    },
    "captureSame": {
       "description": "Capture path feedback (1.2.41)",
@@ -1090,14 +954,6 @@
    "diagSourceDepsMissing": {
       "description": "Content script dependency missing (P4-2)",
       "message": "Missing dependencies: {list} (check manifest order)"
-   },
-   "diagLayersSkipped": {
-      "description": "Diagnostics (HDR source skips layering)",
-      "message": "{n} layers · not applied (HDR source)"
-   },
-   "diagLayersNarrow": {
-      "description": "Diagnostics (1.3.6 narrow-band)",
-      "message": "{n} layers · narrow-band detail (full-res)"
    },
    "recommendedBandTight": {
       "description": "Recommendation dialog: headroom band",
@@ -1542,5 +1398,133 @@
    "sponsorCopyright": {
       "description": "Sponsor dialog copyright line (2.2.20)",
       "message": "Copyright © 2026 Shanyue · Sanyue HDR"
+   },
+   "diagGroupEnv": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "Environment"
+   },
+   "diagGroupPipeline": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "Render pipeline"
+   },
+   "diagGroupPerf": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "Frame pacing"
+   },
+   "diagGroupAutoTune": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "Auto-tune"
+   },
+   "diagEdge": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "Edge padding"
+   },
+   "diagEdgeTop": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "Yes · top {n} rows cropped (GPU measured)"
+   },
+   "diagEdgeBottom": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "Yes · bottom {n} rows cropped (GPU measured)"
+   },
+   "diagEdgeMoot": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "No · no padding rows on this path"
+   },
+   "diagEdgePending": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "No · green edge not probed"
+   },
+   "diagPathExternal": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "Zero-copy"
+   },
+   "diagPathCopy": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "GPU copy"
+   },
+   "diagPathSnapshot": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "2D snapshot"
+   },
+   "diagReasonUser": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "manual"
+   },
+   "diagReasonPadded": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "decoder padding"
+   },
+   "diagReasonGreen": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "green edge detected"
+   },
+   "diagReasonManualCrop": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "manual crop"
+   },
+   "diagReasonFallback": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "auto fallback"
+   },
+   "diagHdrPq": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "HDR source (PQ)"
+   },
+   "diagHdrHlg": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "HDR source (HLG)"
+   },
+   "diagHdrSdr": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "SDR · inverse tone map"
+   },
+   "diagCanvasHdr": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "16-bit HDR canvas"
+   },
+   "diagCanvasSdr": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "8-bit SDR canvas"
+   },
+   "diagSizeNoMeasureValue": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "{canvas} · src {src} · display size not measured"
+   },
+   "diagRifeDownscale": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "input downscaled to {res}"
+   },
+   "diagStageInverse": {
+      "description": "Diagnostics pipeline stages (2.2.21)",
+      "message": "Inverse tone map"
+   },
+   "diagStageDecode": {
+      "description": "Diagnostics pipeline stages (2.2.21)",
+      "message": "Decode (PQ/HLG)"
+   },
+   "diagStageDeband": {
+      "description": "Diagnostics pipeline stages (2.2.21)",
+      "message": "Deband"
+   },
+   "diagStageSharpen": {
+      "description": "Diagnostics pipeline stages (2.2.21)",
+      "message": "Sharpen"
+   },
+   "diagStageLayers": {
+      "description": "Diagnostics pipeline stages (2.2.21)",
+      "message": "Layered composite ×{n}"
+   },
+   "diagStageKnee": {
+      "description": "Diagnostics pipeline stages (2.2.21)",
+      "message": "Canvas soft knee"
+   },
+   "diagStageShoulder": {
+      "description": "Diagnostics pipeline stages (2.2.21)",
+      "message": "Peak soft shoulder"
+   },
+   "diagStageLayersSkipped": {
+      "description": "Diagnostics pipeline stages (2.2.21)",
+      "message": " (layers skipped)"
    }
 }

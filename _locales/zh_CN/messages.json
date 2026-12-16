@@ -591,14 +591,6 @@
       "description": "Diagnostics (1.2.38)",
       "message": "取帧路径"
    },
-   "diagPadded": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "解码补齐"
-   },
-   "diagGreen": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "绿边检测"
-   },
    "diagHdr": {
       "description": "Diagnostics (1.2.38)",
       "message": "HDR 路径"
@@ -609,19 +601,15 @@
    },
    "diagCurveValue": {
       "description": "Converged tone curve parameters (1.3.17)",
-      "message": "白 {white} · 中 {mid} · lift {lift}"
+      "message": "白点 {white} · 中调 {mid} · 抬升 {lift}"
    },
    "diagCurvePower": {
       "description": "Power mapping has no LUT curve (1.3.17)",
       "message": "幂函数（无 LUT 曲线）"
    },
-   "diagSave": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "最近保存"
-   },
    "diagAutoTuneMaster": {
       "description": "Diagnostics (1.3.34)",
-      "message": "自动调参"
+      "message": "开关"
    },
    "diagAutoTune": {
       "description": "Diagnostics (1.3.34)",
@@ -671,10 +659,6 @@
       "description": "Diagnostics (2.2.14 C3)",
       "message": "{mul}× → {fps}fps"
    },
-   "diagRifePresentFps": {
-      "description": "Diagnostics (2.2.14 C3)",
-      "message": "呈现 {fps}fps"
-   },
    "diagRifeDuty": {
       "description": "Diagnostics (2.2.14 C3)",
       "message": "占空 {pct}%"
@@ -683,10 +667,6 @@
       "description": "Diagnostics (2.2.14 C3)",
       "message": "输入 {path}{ms}"
    },
-   "diagRifeSubmits": {
-      "description": "Diagnostics (2.2.14 C3)",
-      "message": "提交 {n}/对"
-   },
    "diagRifeTier": {
       "description": "Diagnostics (2.2.14 C3)",
       "message": "tier {n}"
@@ -694,30 +674,6 @@
    "diagRifeHalf": {
       "description": "Diagnostics (2.2.14 C3)",
       "message": "半速"
-   },
-   "diagRifeTuneCache": {
-      "description": "Diagnostics (2.2.14 C3)",
-      "message": "调优 缓存"
-   },
-   "diagRifeTuneFresh": {
-      "description": "Diagnostics (2.2.14 C3)",
-      "message": "调优 首次"
-   },
-   "diagRifeTuneDisabled": {
-      "description": "Diagnostics (2.2.14 C3)",
-      "message": "调优 禁用"
-   },
-   "diagRifeTuneTimeout": {
-      "description": "Diagnostics (2.2.14 C3)",
-      "message": "调优 超时"
-   },
-   "diagRifeTuneFail": {
-      "description": "Diagnostics (2.2.14 C3)",
-      "message": "调优 失败"
-   },
-   "diagRifeTuneInvalid": {
-      "description": "Diagnostics (2.2.14 C3)",
-      "message": "调优 无效"
    },
    "diagGpu": {
       "description": "Diagnostics (2.1)",
@@ -746,10 +702,6 @@
    "diagGpuIdle": {
       "description": "Diagnostics (2.1)",
       "message": "未申请（本页无媒体）"
-   },
-   "diagTab": {
-      "description": "Diagnostics (2.1)",
-      "message": "诊断页面"
    },
    "diagSourceNoVideoGpu": {
       "description": "Diagnostics (2.1)",
@@ -823,14 +775,6 @@
       "description": "Diagnostics (1.2.55)",
       "message": "回调 {cb} · 实画 {draw}"
    },
-   "diagPaceDrawn": {
-      "description": "Diagnostics (1.2.55)",
-      "message": "· 已画 {drawn}"
-   },
-   "diagPacePresented": {
-      "description": "Diagnostics (1.2.55)",
-      "message": "· 呈现 {n}（可能含重复上屏）"
-   },
    "diagPaceSpeed": {
       "description": "Diagnostics (1.2.56)",
       "message": "{rate}×"
@@ -889,7 +833,7 @@
    },
    "diagPathValue": {
       "description": "Diagnostics (1.2.38)",
-      "message": "{path} · {reason}"
+      "message": "{path}（{reason}）"
    },
    "diagPathUpload": {
       "description": "Diagnostics (1.2.59)",
@@ -901,31 +845,15 @@
    },
    "diagSizeValue": {
       "description": "Diagnostics (1.2.52)",
-      "message": "{canvas} · 源 {src} · 显示 {display}@{dpr}x · {cap}"
+      "message": "{canvas} · 源 {src} · 显示 {display}@{dpr}x"
    },
    "diagSizeCapped": {
       "description": "Diagnostics (1.2.52)",
-      "message": "已收敛 {pct}%"
-   },
-   "diagSizeNoCap": {
-      "description": "Diagnostics (1.2.52)",
-      "message": "无需收敛"
-   },
-   "diagSizeNoMeasure": {
-      "description": "Diagnostics (1.2.52)",
-      "message": "显示尺寸未测"
+      "message": "· 收敛 {pct}%"
    },
    "diagPaddedNoCropPath": {
       "description": "Diagnostics (padded but probe skipped)",
       "message": "是 · {coded} → {visible} · 当前路径不做裁切"
-   },
-   "diagPaddedNo": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "否"
-   },
-   "diagPaddedModel": {
-      "description": "Diagnostics (1.2.62)",
-      "message": "是 · 顶部裁 {n} 行（GPU 实测）"
    },
    "diagPaddedProbing": {
       "description": "Diagnostics (1.2.64)",
@@ -939,69 +867,21 @@
       "description": "Diagnostics (1.2.65)",
       "message": "是 · {coded} → {visible} · 实测无需裁"
    },
-   "diagPaddedModelBottom": {
-      "description": "Diagnostics (1.2.62)",
-      "message": "是 · 底部裁 {n} 行（GPU 实测）"
-   },
-   "diagGreenTrimmed": {
-      "description": "Diagnostics (1.2.62)",
-      "message": "已裁顶部 {n} 行 · 补齐"
-   },
-   "diagGreenPending": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "未检测"
-   },
    "diagGreenManual": {
       "description": "Diagnostics (1.2.38)",
       "message": "手工裁切 {n}px"
    },
    "diagGreenFound": {
       "description": "Diagnostics (1.2.38)",
-      "message": "检出 {n}px"
-   },
-   "diagLayers": {
-      "description": "Diagnostics (1.3.1 pyramid)",
-      "message": "分层合成"
-   },
-   "diagLayersOff": {
-      "description": "Diagnostics (1.3.1 pyramid)",
-      "message": "1 层（关闭）"
-   },
-   "diagLayersBase": {
-      "description": "Diagnostics (1.3.1 pyramid)",
-      "message": "2 层 · base/detail"
-   },
-   "diagGreenNone": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "未检出"
+      "message": "检出绿边 {n}px"
    },
    "diagHdrValue": {
       "description": "Diagnostics (1.2.38)",
       "message": "{mode} · {canvas}"
    },
-   "diagSaveOk": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "成功 · {time}"
-   },
-   "diagSaveFail": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "失败 · {reason}"
-   },
-   "diagSaveDirty": {
-      "description": "Diagnostics (1.2.38)",
-      "message": "有未保存改动"
-   },
    "diagSource": {
       "description": "Diagnostics completion (1.2.39)",
       "message": "连接状态"
-   },
-   "diagUiVersion": {
-      "description": "Popup build identity (1.3.12)",
-      "message": "界面版本"
-   },
-   "diagUiVersionValue": {
-      "description": "Popup version value (1.3.12)",
-      "message": "{v}（popup 自身）"
    },
    "diagSourceOk": {
       "description": "Diagnostics completion (1.2.39)",
@@ -1031,21 +911,9 @@
       "description": "Diagnostics completion (1.2.39)",
       "message": "（第 {i}/{n} 个视频）"
    },
-   "diagCounts": {
-      "description": "Diagnostics completion (1.2.39)",
-      "message": "页面计数"
-   },
-   "diagCountsValue": {
-      "description": "Diagnostics completion (1.2.39)",
-      "message": "视频 {videos} · HDR {hdr} · 跨域 {cross} · DRM {drm} · 解码失败 {fail}"
-   },
    "diagPipeline": {
       "description": "Diagnostics completion (1.2.39)",
       "message": "管线错误"
-   },
-   "diagSaveNone": {
-      "description": "Diagnostics completion (1.2.39)",
-      "message": "本次未保存"
    },
    "diagCopy": {
       "description": "Diagnostics completion (1.2.39)",
@@ -1063,13 +931,9 @@
       "description": "Diagnostics completion (1.2.39)",
       "message": "HDR Vision {v} 诊断"
    },
-   "diagGreenMoot": {
-      "description": "Green-band semantics (1.2.40)",
-      "message": "不适用 · 当前路径无填充行"
-   },
    "diagGreenVisibleOnly": {
       "description": "Green-band semantics (1.2.40)",
-      "message": "未检出 · 仅可见区"
+      "message": "否 · 绿边未检出（仅可见区）"
    },
    "captureSame": {
       "description": "Capture path feedback (1.2.41)",
@@ -1090,14 +954,6 @@
    "diagSourceDepsMissing": {
       "description": "Content script dependency missing (P4-2)",
       "message": "依赖缺失 · {list}（检查 manifest 顺序）"
-   },
-   "diagLayersSkipped": {
-      "description": "Diagnostics (HDR source skips layering)",
-      "message": "{n} 层 · 未执行（HDR 源接管）"
-   },
-   "diagLayersNarrow": {
-      "description": "Diagnostics (1.3.6 narrow-band)",
-      "message": "{n} 层 · 窄带细节（全分辨率）"
    },
    "recommendedBandTight": {
       "description": "Recommendation dialog: headroom band",
@@ -1542,5 +1398,133 @@
    "sponsorCopyright": {
       "description": "Sponsor dialog copyright line (2.2.20)",
       "message": "版权所有 © 2026 卅月 · 卅月 HDR"
+   },
+   "diagGroupEnv": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "运行环境"
+   },
+   "diagGroupPipeline": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "渲染管线"
+   },
+   "diagGroupPerf": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "帧率与性能"
+   },
+   "diagGroupAutoTune": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "自动调参"
+   },
+   "diagEdge": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "补齐 / 绿边"
+   },
+   "diagEdgeTop": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "补齐 · 顶部裁 {n} 行（GPU 实测）"
+   },
+   "diagEdgeBottom": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "补齐 · 底部裁 {n} 行（GPU 实测）"
+   },
+   "diagEdgeMoot": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "否 · 当前路径无填充行"
+   },
+   "diagEdgePending": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "否 · 绿边未检测"
+   },
+   "diagPathExternal": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "零拷贝"
+   },
+   "diagPathCopy": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "GPU 直拷"
+   },
+   "diagPathSnapshot": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "2D 快照"
+   },
+   "diagReasonUser": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "手动设置"
+   },
+   "diagReasonPadded": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "解码补齐"
+   },
+   "diagReasonGreen": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "检测到绿边"
+   },
+   "diagReasonManualCrop": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "手工裁切"
+   },
+   "diagReasonFallback": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "自动回退"
+   },
+   "diagHdrPq": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "HDR 源（PQ）"
+   },
+   "diagHdrHlg": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "HDR 源（HLG）"
+   },
+   "diagHdrSdr": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "SDR · 逆色调映射"
+   },
+   "diagCanvasHdr": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "16bit HDR 画布"
+   },
+   "diagCanvasSdr": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "8bit SDR 画布"
+   },
+   "diagSizeNoMeasureValue": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "{canvas} · 源 {src} · 显示尺寸未测"
+   },
+   "diagRifeDownscale": {
+      "description": "Diagnostics (2.2.21)",
+      "message": "输入降至 {res}"
+   },
+   "diagStageInverse": {
+      "description": "Diagnostics pipeline stages (2.2.21)",
+      "message": "逆色调映射"
+   },
+   "diagStageDecode": {
+      "description": "Diagnostics pipeline stages (2.2.21)",
+      "message": "解码（PQ/HLG）"
+   },
+   "diagStageDeband": {
+      "description": "Diagnostics pipeline stages (2.2.21)",
+      "message": "去色带"
+   },
+   "diagStageSharpen": {
+      "description": "Diagnostics pipeline stages (2.2.21)",
+      "message": "锐化"
+   },
+   "diagStageLayers": {
+      "description": "Diagnostics pipeline stages (2.2.21)",
+      "message": "分层合成 {n} 层"
+   },
+   "diagStageKnee": {
+      "description": "Diagnostics pipeline stages (2.2.21)",
+      "message": "画布软膝"
+   },
+   "diagStageShoulder": {
+      "description": "Diagnostics pipeline stages (2.2.21)",
+      "message": "峰值软肩"
+   },
+   "diagStageLayersSkipped": {
+      "description": "Diagnostics pipeline stages (2.2.21)",
+      "message": "（分层合成未执行）"
    }
 }
