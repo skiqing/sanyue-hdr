@@ -969,7 +969,7 @@ test('1.2.17：SDR 提示不再冒充高光上限，上限行给出花费/额度
 // ---------- 1.2.18 / P0-1：device 与 manager 必须同代 ----------
 // 这组用例驱动真实方法体（vm 加载 HDRController 类），而不是断言源码字符串 ——
 // 上一轮报告指出「静态正则锁实现」正是 P0-1 没被拦住的原因。
-function loadControllerHarness(adapterBehaviour) {
+function loadControllerHarness(adapterBehaviour, opts) {
   const a = content.indexOf('class HDRController {');
   const b = content.indexOf('const controller = new HDRController();');
   assert.ok(a > 0 && b > a, 'HDRController 类应可定位');
@@ -1058,10 +1058,13 @@ function loadControllerHarness(adapterBehaviour) {
     VideoManager,
     ImageManager,
   };
+  // ★ 2.2.22：子 frame 场景（window.top !== window）。默认不注入 window，
+  //   保持既有用例沙箱原样（_isTopFrame 对无 window 的沙箱按顶层处理）。
+  if (opts && opts.childFrame) ctx.window = { top: {} };
   ctx.globalThis = ctx;
   vm.createContext(ctx);
   vm.runInContext(content.slice(a, b) + '\nthis.Ctrl = HDRController;', ctx);
-  return { Ctrl: ctx.Ctrl, VideoManager, ImageManager, log, makeDevice, advance, timers, fireDeviceEvent };
+  return { Ctrl: ctx.Ctrl, VideoManager, ImageManager, log, makeDevice, advance, timers, fireDeviceEvent, ctx };
 }
 
 test('P0-1 行为：device lost 后改设置，manager 必须重建到新 device 上', async () => {
@@ -4240,6 +4243,67 @@ test('P4-2 行为：设置从 popup 写盘、广播到 content、再由 GET_STAT
   const readBack = await chromeStub.runtime.sendMessage({ type: 'GET_SETTINGS' });
   assert.equal(readBack.settings.capturePath, 'snapshot');
   assert.equal(readBack.settings.outputGain, 1.35);
+});
+
+// ★ 2.2.22 回归：GET_STATUS 多 frame 抢答 —— all_frames 注入下，无视频的 iframe
+//   （广告 / 弹层）抢先回空诊断，popup 诊断面板就只剩「本页无有效视频 / —」。
+test('2.2.22 回归：子 frame 无视频不应答 GET_STATUS，顶层无视频延后才回', () => {
+  const child = loadControllerHarness(async (a) => a, { childFrame: true });
+  const cc = new child.Ctrl();
+  cc.settings = S.normalizeSettings({});
+  cc.videoManager = { renderers: new Map() };
+  const replies = [];
+  const ret = cc.handleMessage({ type: 'GET_STATUS' }, {}, (r) => replies.push(r));
+  assert.equal(ret, false, '无视频子 frame 应返回 false 让消息通道立即关闭');
+  assert.equal(replies.length, 0, '无视频子 frame 不得回包');
+  child.advance(500);
+  assert.equal(replies.length, 0, '无视频子 frame 延后也不得回包');
+
+  const top = loadControllerHarness(async (a) => a);
+  const tc = new top.Ctrl();
+  tc.settings = S.normalizeSettings({});
+  tc.videoManager = { renderers: new Map() };
+  const topReplies = [];
+  tc.handleMessage({ type: 'GET_STATUS' }, {}, (r) => topReplies.push(r));
+  assert.equal(topReplies.length, 0, '顶层无视频不得同步抢答（给有视频的子 frame 让路）');
+  top.advance(79);
+  assert.equal(topReplies.length, 0);
+  top.advance(1);
+  assert.equal(topReplies.length, 1, '顶层 80ms 后兜底回「本页无有效视频」');
+  assert.equal(topReplies[0].diag.video, null);
+  assert.equal(typeof topReplies[0].status, 'string');
+  assert.ok('v' in topReplies[0]);
+});
+
+test('2.2.22 回归：有视频的 frame 应答优先级（顶层 0ms → 子 frame 30ms）', () => {
+  const makeRenderer = () => ({
+    destroyed: false, failed: false, isRendering: true, renderError: '',
+    readDiagnostics: () => ({ path: 'external', reason: 'zero-copy', hdrMode: 1 }),
+  });
+  const top = loadControllerHarness(async (a) => a);
+  const tc = new top.Ctrl();
+  tc.settings = S.normalizeSettings({});
+  tc.videoManager = { renderers: new Map([[1, makeRenderer()]]), detectedVideoCount: 1 };
+  const topReplies = [];
+  tc.handleMessage({ type: 'GET_STATUS' }, {}, (r) => topReplies.push(r));
+  assert.equal(topReplies.length, 1, '顶层有视频必须同步回包');
+  assert.equal(topReplies[0].status, top.ctx.STATUS.ACTIVE);
+  assert.ok(topReplies[0].diag.video, '诊断应来自接管视频的渲染器');
+  assert.equal(topReplies[0].diag.video.hdrMode, 1);
+
+  const child = loadControllerHarness(async (a) => a, { childFrame: true });
+  const cc = new child.Ctrl();
+  cc.settings = S.normalizeSettings({});
+  cc.videoManager = { renderers: new Map([[1, makeRenderer()]]), detectedVideoCount: 1 };
+  const childReplies = [];
+  const ret = cc.handleMessage({ type: 'GET_STATUS' }, {}, (r) => childReplies.push(r));
+  assert.notEqual(ret, false, '有视频子 frame 需要保持通道等异步回包');
+  assert.equal(childReplies.length, 0, '子 frame 不能同步抢答（顶层若有视频要先赢）');
+  child.advance(29);
+  assert.equal(childReplies.length, 0);
+  child.advance(1);
+  assert.equal(childReplies.length, 1, '子 frame 30ms 后回包');
+  assert.ok(childReplies[0].diag.video);
 });
 
 test('P4-2 行为：依赖缺失随诊断回到 popup 的连接状态行', () => {

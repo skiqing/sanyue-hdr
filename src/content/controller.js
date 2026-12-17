@@ -168,12 +168,15 @@ class HDRController {
 
     const onMessage = (message, sender, sendResponse) => {
       try {
-        this.handleMessage(message, sender, sendResponse);
+        // ★ 2.2.22：handleMessage 返回 false 表示「本条消息本 frame 不应答」
+        //   （见 GET_STATUS 的 iframe 抢答修复）。此时必须返回 false 让消息通道
+        //   立即关闭，否则返回 true 会一直占着通道等一个永远不会来的回复。
+        return this.handleMessage(message, sender, sendResponse) !== false;
       } catch (e) {
         console.warn('[HDR Vision] message handler error:', e);
         sendResponse({ error: String(e) });
+        return false;
       }
-      return true;
     };
     chrome.runtime.onMessage.addListener(onMessage);
     this._cleanupFns.push(() => chrome.runtime.onMessage.removeListener(onMessage));
@@ -619,6 +622,31 @@ class HDRController {
     }
   }
 
+  // ★ 2.2.22：本控制器是否运行在顶层文档。旧版只靠 window.top 判定，跨域 iframe
+  //   访问 window.top 本身不抛（只有读其属性才抛），但为稳妥仍包 try；测试沙箱
+  //   没有 window，按顶层处理以保持原行为。
+  _isTopFrame() {
+    try {
+      if (typeof window === 'undefined') return true;
+      return window.top === window;
+    } catch {
+      return false;
+    }
+  }
+
+  // ★ 2.2.22：本 frame 是否真的接管了视频（与 getDiagnostics 的 active 同口径：
+  //   videoManager.renderers 里存在未销毁且未失败的渲染器）。广告 / 弹层等
+  //   iframe 里没有渲染器 —— 它们此前会抢先回一份空诊断。
+  _frameOwnsVideo() {
+    const vm = this.videoManager;
+    const renderers = vm && vm.renderers;
+    if (!renderers || typeof renderers.values !== 'function') return false;
+    for (const r of renderers.values()) {
+      if (r && !r.destroyed && !r.failed) return true;
+    }
+    return false;
+  }
+
   handleMessage(message, sender, sendResponse) {
     const { type, data } = message;
     switch (type) {
@@ -626,12 +654,37 @@ class HDRController {
         this.onSettingsUpdated(data.settings);
         sendResponse({ success: true });
         break;
-      case MESSAGE_TYPES.GET_STATUS:
+      case MESSAGE_TYPES.GET_STATUS: {
         // 1.2.39：v 是内容脚本自己所属的扩展版本。扩展重载后页面里的脚本会变成
         //   孤儿，此时 v 与 popup 读到的版本不一致——诊断块靠它区分「脚本旧版」
         //   与「页面真没视频」。
-        sendResponse({ status: this.getStatus(), diag: this.getDiagnostics(), v: this.getScriptVersion() });
+        // ★ 2.2.22：诊断只认「接管了视频的 frame」。内容脚本 all_frames 注入，
+        //   popup 的 tabs.sendMessage 不带 frameId 是向同页所有 frame 广播，谁先
+        //   sendResponse 谁赢 —— 页面上后加载出来的广告 / 弹层 iframe 没有视频，
+        //   却抢先回一份「本页无有效视频」，popup 于是只显示一排「—」。
+        //   分级应答：
+        //     · 顶层有视频        → 立即回（0ms，最快）
+        //     · 子 frame 有视频   → 延后 30ms（顶层也有视频时让顶层先赢）
+        //     · 顶层无视频        → 延后 80ms（给接管视频的子 frame 抢答窗口）
+        //     · 子 frame 无视频   → 不应答（return false，不占通道）
+        //   无视频页面仍由顶层在 80ms 后给出「本页无有效视频」，远小于 popup 的 2s 超时。
+        const reply = () => sendResponse({
+          status: this.getStatus(),
+          diag: this.getDiagnostics(),
+          v: this.getScriptVersion(),
+        });
+        const hasVideo = this._frameOwnsVideo();
+        const isTop = this._isTopFrame();
+        if (isTop && hasVideo) {
+          reply();
+          break;
+        }
+        if (!isTop && !hasVideo) return false;
+        setTimeout(() => {
+          try { reply(); } catch { /* 弹窗已关 / 页面卸载，忽略 */ }
+        }, hasVideo ? 30 : 80);
         break;
+      }
       default:
         sendResponse({ error: 'Unknown message type' });
     }
