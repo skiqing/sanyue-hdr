@@ -8,6 +8,30 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [2.2.23] — 2026-12-18
+
+优化慢核显在首次自动调优阶段出现的约 5.4 秒顿挫：调优改为协作式分批/分块让出，初始化与实时呈现解耦，调优期间画面按实时源帧继续播放，不再停帧/掉帧。
+
+### 改动
+
+- **根因**：首次进入 RIFE 时 `tuneConvRB` 把 59 个 compute 内核变体一次性 `createComputePipelineAsync` 交给 Dawn 编译池（本机编译约 3.4s，越靠后的族越久），随后每个基准块一次提交约 200ms GPU 工作；同时 `_maybeGenerateRifeMid` 正在 `await ensureRT`，`_rifeBusy` 被占、`_rifeHasPrev=false`、无 mid 产出。真机 720p 复现：调优窗口 ~5.7–6.0s，期间 rAF 最大间隔 467ms、单次 `Page.captureScreenshot` 被卡 3090ms、掉帧 1→19、drawFps 降到 33–56，表现为约 5 秒的整机顿挫。
+- **调优协作式让出（`src/content/rife-rt.js`）**：
+  - 主变体编译按 `TUNE_COMPILE_BATCH = 8` 并发分批，批间 `yieldHost()`（以 `requestAnimationFrame` 为一拍，页面隐藏/无 rAF 时 40ms 兜底）；s2 变体每批 4 个同样让出。
+  - GPU 基准单次 submit 预算由 200ms 降为 `TUNE_GPU_CHUNK_MS = 20`（按实测每变体耗时动态换算 1–16 个/块），每块后 `setTimeout(0)` 让出；墙钟回退路径每个变体后同样让出。
+  - `shouldStop` 在编译批与测量块边界均会检查，中止后统一由 `finally` 释放缓冲区（`s2src` 单独释放）。
+- **预热解耦（`src/content/rife.js` / `src/content/video.js`）**：
+  - `HdrRife` 新增 `prewarm(device, w, h)` 与 `isReady(device, w, h)`：未就绪时后台单飞发起 `ensureRT`，不阻塞调用方；沿用失败退避与缓存。
+  - `_maybeGenerateRifeMid` 在 `_ensureRifeTextures` 后加预热闸：未就绪只发起预热并立即返回（不占 `_rifeBusy`、不拷贝帧、不建 prev），`_rifePresentActive()` 返回 false，绘制退回实时源帧；就绪后从当前帧重建 prev，再正常生成 mid。重置呈现状态 / 帧率上限关闭 / 暂停 / 停止渲染均清除 `_rifeWarming`。
+  - 默认调优等待上限 `CONV_TUNE_TIMEOUT_MS` 由 15s 调为 30s：分批让出使调优墙钟约增 1.3–1.4×（本机 720p ~5.5s → ~7.2–7.8s），给慢核显留出余量，避免优化后反而更容易超时回退默认内核；超时仍只作坏驱动兜底。
+- **测试**：`tools/test/rife-autotune.test.js` 新增 3 条（预热单飞与 `ensureRT` 复用、无 shader-f16 不预热 / 调优失败回退默认内核 / 权重失败退避不重复、分批编译与预热闸源码锚点）；`tools/test/rife-presentation.test.js` 新增 1 条（预热期呈现关闭、绘制退回实时源帧、就绪恢复）并在重置用例断言 `_rifeWarming` 一并清除。
+
+### 验证
+
+- 全量单测 **557/557**，ESLint 0 错误；`npm run check` 通过（`check4.log`：`check-rife-tune` 冷启动 7780ms、热启动 569ms、数值等价 max=0/255 mean=0.0000、tuned 1.508ms vs default 4.092ms、GPU 探针 gpuMs=1.303ms；`check-rife-parity` 中位 6.00ms/6.00ms）。
+- 真机 E2E（CFT Chrome + 未打包扩展 + 720p 25fps，`test-freeze.js`）：调优窗口 ~7.76s 期间 drawFps 稳定 24–27（与源一致、落回实时源帧），无异常日志，掉帧保持 4→4；截图最大 139ms（原 3090ms）、rAF 最大 200ms（原 467ms）；调优结果与改前一致（`v4 coc4/slab12 · wg16x8 · s2 v4 coc8/slab6 hoist all`），结束后正常进入插帧（drawFps 60）。
+
+---
+
 ## [2.2.22] — 2026-12-18
 
 修复「诊断详情」在带 iframe 的页面上拿不到数据的问题：页面只要存在广告 / 弹层等子 frame，弹窗诊断就会显示「本页无有效视频」与一排「—」。

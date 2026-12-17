@@ -52,11 +52,14 @@ async function loadWeights() {
 //   结果写入 chrome.storage.local，后续会话直接命中缓存；失败/超时回退默认
 //   内核，绝不让 RIFE 因调优变慢或不可用。
 //   诊断逃逸阀：document.documentElement.dataset.rifeTune='0' 禁用调优；
-//   dataset.rifeTuneTimeout='<ms>' 覆盖单次调优等待上限（默认 15s）。
+//   dataset.rifeTuneTimeout='<ms>' 覆盖单次调优等待上限（默认 30s）。
 // ---------------------------------------------------------------------------
 const CONV_TUNE_STORAGE_KEY = 'hdr_vision_rife_conv_tune';
 const CONV_TUNE_VERSION = 3;          // 调优器/变体表版本：递增使旧缓存整体失效（v2: +v4 convblock；v3: +conv0b v4）
-const CONV_TUNE_TIMEOUT_MS = 15000;   // 单次调优等待上限（超时中止，本会话用默认内核）
+// ★ 2.2.23：默认上限 15s → 30s —— 协作式分批让出使调优墙钟约增 1.3~1.4×（本机
+//   720p ~5.5s → ~7.2s），慢核显上留足余量，避免优化后反而更容易超时回退默认内核；
+//   超时仍只是坏驱动/异常设备的兜底。
+const CONV_TUNE_TIMEOUT_MS = 30000;   // 单次调优等待上限（超时中止，本会话用默认内核）
 const CONV_TUNE_MIN_TIMEOUT_MS = 10;
 const CONV_TUNE_MAX_ENTRIES = 8;      // 持久化条目上限（超出按时间淘汰最旧）
 
@@ -338,6 +341,33 @@ async function ensureConvTune(device, w, h, manifest) {
 const RT_CACHE_MAX = 2;
 let _rtCache = [];            // [{ device, key, rt }] 多尺寸并存（LRU 淘汰）
 const _initFlights = [];      // [{ device, key, promise }] 同键单飞（不同尺寸可并行）
+
+// ★ 2.2.23：初始化/首次调优与播放解耦 —— 供渲染器非阻塞预热。
+//   isReady：该 (device, 尺寸) 是否已有可用运行时（缓存命中/已完成调优与建管）。
+//   prewarm：未就绪时在后台发起 ensureRT（单飞、失败退避沿用 ensureRT），
+//   不阻塞调用方；渲染器在预热期间继续实时源帧渲染，就绪后再从当前帧起插。
+function findReadyRT(device, w, h) {
+  const key = w + 'x' + h;
+  if (_rt && _rtDevice === device && _rtKey === key) return _rt;
+  for (const e of _rtCache) {
+    if (e.device === device && e.key === key) return e.rt;
+  }
+  return null;
+}
+
+function isReady(device, w, h) {
+  return !!findReadyRT(device, w, h);
+}
+
+function prewarm(device, w, h) {
+  if (!device || !(w > 0) || !(h > 0)) return false;
+  if (findReadyRT(device, w, h)) return true;
+  if (!detectF16(device)) return false;   // 无 shader-f16：不预热也不刷日志
+  if (_initFailedAt && performance.now() - _initFailedAt < INIT_RETRY_MS) return false;
+  const p = ensureRT(device, w, h);
+  if (p && typeof p.catch === 'function') p.catch(() => {});
+  return false;
+}
 
 async function ensureRT(device, w, h) {
   const key = w + 'x' + h;
@@ -695,5 +725,5 @@ function getRuntimeInfo(device, w, h) {
 
 // 暴露到全局（content script 非模块环境）
 if (typeof globalThis !== 'undefined') {
-  globalThis.HdrRife = { ensureRT, generateMid, generateMids, destroy, isF16Supported, ensureMidTex, isFullStatic, getRuntimeInfo };
+  globalThis.HdrRife = { ensureRT, generateMid, generateMids, destroy, prewarm, isReady, isF16Supported, ensureMidTex, isFullStatic, getRuntimeInfo };
 }

@@ -197,6 +197,8 @@ class VideoRenderer {
     this._rifeTexH = 0;
     this._rifeHasPrev = false;
     this._rifeBusy = false;   // GPU 生成在途时跳过新一轮，避免纹理读写竞争
+    // ★ 2.2.23：首次调优/建管预热中 —— 不占生成锁，呈现退回实时源帧路径
+    this._rifeWarming = false;
     this._rifeFullStaticTick = 0; // 静态全图挂起模式的周期生成计数（每 6 帧刷新统计）
     this._rifeActiveLogged = false;   // 正向日志只打一次（降级后复位可再打）
     // ★ 2.1：源帧率达到 rifeMaxFps 后跳过插帧（60fps 无需插成 120fps）
@@ -2150,6 +2152,7 @@ class VideoRenderer {
     this._rifeDrawTex = null;
     this._rifeOutCarry = 0;
     this._rifeHasPrev = false;      // 恢复后重新建立 prev，避免跨暂停重影
+    this._rifeWarming = false;
     this._rifeSrcTickAt = 0;
     this._rifeNextSlotAt = 0;
     this._rifeSnapLastAt = 0;
@@ -2195,6 +2198,7 @@ class VideoRenderer {
     this._rifeBindGroupTexW = 0;
     this._rifeBindGroupTexH = 0;
     this._rifeHasPrev = false;
+    this._rifeWarming = false;
     this._rifeActiveLogged = false;
     this._rifeGpuTimes = [];
     this._rifeHalfRate = false;
@@ -2338,7 +2342,7 @@ class VideoRenderer {
   _rifePresentActive() {
     return !this.destroyed && this.isRendering
       && this.settings?.frameInterpolation >= 2 && !this._rifeDegraded
-      && !this._rifeFpsCapped && !this._rifePresentPaused
+      && !this._rifeFpsCapped && !this._rifePresentPaused && !this._rifeWarming
       && this.hdrMode <= 0 && !this._rifeCorsBlocked
       && !_gpuErrorStorm(this.device);
   }
@@ -2457,6 +2461,7 @@ class VideoRenderer {
 
   // ★ 2.2.8：呈现调度与绑定组一起作废（开关切换 / 降级 / 换源 / 关闭）
   _resetRifePresentationState() {
+    this._rifeWarming = false;
     this._rifeDrawKind = '';
     this._rifeTexActive = false;
     this._rifeMidPending = false;
@@ -2725,6 +2730,39 @@ class VideoRenderer {
     // 16 对齐由 _ensureRifeTextures 补齐（1080 → 1088），不再因源高非
     // 16 倍数而静默放弃 —— 1080p 是最常见的分辨率，不该被无声吞掉。
     this._ensureRifeTextures(w, h);
+    // ★ 2.2.23：初始化/首次调优越耦到后台 —— 未就绪只发起预热并立即返回（不占
+    //   _rifeBusy、不拷贝帧、不建立 prev）：本帧起呈现退回实时源帧路径（正常主管线
+    //   画当前帧），不再把旧 prev 冻在画面上数秒，也不与编译/基准抢生成锁。
+    //   就绪后从当前帧重建 prev，下一帧生成首对 mid，避免用预热前的旧帧插值。
+    if (typeof globalThis.HdrRife.prewarm === 'function') {
+      const R = globalThis.HdrRife;
+      const ready = typeof R.isReady === 'function'
+        && R.isReady(this.device, this._rifeTexW, this._rifeTexH);
+      if (!ready) {
+        if (!this._rifeWarming) {
+          this._rifeWarming = true;
+          this._rifeEpoch = (this._rifeEpoch || 0) + 1;   // 作废在途生成
+          this._rifeHasPrev = false;
+          this._rifeMidTex = null;
+          this._rifeMidTexs = [];
+          this._rifeSlots = [];
+          this._rifeSlotIdx = 0;
+          this._rifePairReady = false;
+          this._rifePairTexB = null;
+          this._rifeOutCarry = 0;
+          this._rifeGenPending = false;
+        }
+        R.prewarm(this.device, this._rifeTexW, this._rifeTexH);
+        return;
+      }
+      if (this._rifeWarming) {
+        this._rifeWarming = false;
+        this._rifeHasPrev = false;   // 预热期间画面已推进：从当前帧重新起 prev
+        this._rifeSlots = [];
+        this._rifeSlotIdx = 0;
+        this._rifePairReady = false;
+      }
+    }
     // ★ 2.2.14（C3）：量主线程取帧提交耗时（import/copy + submit，窗口最近 16 次）
     const inputT0 = performance.now();
     const copied = this._copyVideoToRifeTex(this._rifeCurrTex, w, h);
@@ -4564,6 +4602,7 @@ class VideoRenderer {
     this._rifeGenPending = false;
     this._rifeOutCarry = 0;
     this._rifePresentPaused = false;
+    this._rifeWarming = false;
     this._rifePresentClamped = false;
     this._rifePresentAligned = false;
     this._presentDts = [];

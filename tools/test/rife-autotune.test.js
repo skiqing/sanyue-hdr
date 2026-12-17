@@ -108,6 +108,7 @@ function makeCtx({ storage, tuneConvRB, createRT, dataset = {} } = {}) {
   vm.runInContext(rifeSrc, ctx);
   return {
     HdrRife: ctx.HdrRife,
+    ctx,
     logs,
     tuneCalls,
     rtCalls,
@@ -219,7 +220,7 @@ test('调优超时（dataset.rifeTuneTimeout）：中止并回退默认内核', 
   assert.ok(rt, '超时后仍应返回可用 RT');
   assert.equal(h.rtCalls[0].convTune, undefined);
   assert.ok(h.hasLog('warn', '调优超时'));
-  assert.ok(performance.now() - t0 < 2000, '不应等到默认 15s 超时');
+  assert.ok(performance.now() - t0 < 2000, '不应等到默认 30s 超时');
   await new Promise((r) => setTimeout(r, 60));
   assert.equal(stopped, true, '超时后 tuneConvRB 应通过 shouldStop 收到中止信号');
   await flush();
@@ -306,6 +307,115 @@ test('缓存条目上限 8：超出按时间淘汰最旧', async () => {
   assert.ok(!keys.some((k) => k.endsWith('|' + (1280 / 16) + 'x45')), '最旧的 1280 条目应被淘汰');
   assert.ok(keys.some((k) => k.endsWith('|' + (1136 / 16) + 'x45')), '最新条目应保留');
   assert.ok(keys.every((k) => k.startsWith('amd:rdna-2|96x96|')), '键含适配器与模型通道');
+});
+
+test('2.2.23 预热解耦：prewarm 后台单飞初始化，isReady 就绪后 ensureRT 复用之', async () => {
+  const storage = makeStorage();
+  let releaseTune;
+  const tuneGate = new Promise((r) => { releaseTune = r; });
+  let tuneStarted = 0;
+  const h = makeCtx({
+    storage,
+    tuneConvRB: async () => { tuneStarted++; await tuneGate; return GOOD_TUNE; },
+  });
+  const device = makeDevice();
+  const waitFor = async (cond, ms = 1000) => {
+    const t0 = performance.now();
+    while (!cond()) {
+      if (performance.now() - t0 > ms) throw new Error('waitFor timeout');
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
+  assert.equal(h.HdrRife.isReady(device, 1280, 720), false, '未初始化不就绪');
+  const t0 = performance.now();
+  assert.equal(h.HdrRife.prewarm(device, 1280, 720), false, '未就绪时发起后台初始化并返回 false');
+  assert.ok(performance.now() - t0 < 200, 'prewarm 不得同步阻塞');
+  await waitFor(() => tuneStarted === 1);
+  assert.equal(h.HdrRife.isReady(device, 1280, 720), false, '调优未完成前不就绪');
+  assert.equal(h.HdrRife.prewarm(device, 1280, 720), false, '在途重复调用仍返回 false');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(tuneStarted, 1, '预热单飞：重复 prewarm 不得重复发起调优');
+  releaseTune();
+  await waitFor(() => h.HdrRife.isReady(device, 1280, 720));
+  assert.equal(h.HdrRife.prewarm(device, 1280, 720), true, '就绪后 prewarm 直接返回 true');
+  const rt = await h.HdrRife.ensureRT(device, 1280, 720);
+  assert.ok(rt && rt.__fake);
+  assert.equal(h.tuneCalls.length, 1, 'ensureRT 应复用预热结果，不再调优');
+  assert.equal(h.rtCalls.length, 1, '只建一次 RT');
+  await flush();
+  assert.ok(storage.data[STORAGE_KEY] && storage.data[STORAGE_KEY].v === 3, '预热调优结果照常持久化');
+});
+
+test('2.2.23 预热解耦：无 shader-f16 不发起预热；调优失败回退默认内核；权重失败按退避不重刷', async () => {
+  const storage = makeStorage();
+  const waitFor = async (cond, ms = 1000) => {
+    const t0 = performance.now();
+    while (!cond()) {
+      if (performance.now() - t0 > ms) throw new Error('waitFor timeout');
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
+  const h = makeCtx({ storage });
+  const noF16 = { features: new Set(['timestamp-query']), __hdrAdapterInfo: { vendor: 'x', architecture: 'y' },
+    queue: { onSubmittedWorkDone: async () => {} } };
+  assert.equal(h.HdrRife.prewarm(noF16, 1280, 720), false);
+  await flush();
+  assert.equal(h.tuneCalls.length, 0, '无 shader-f16 不应启动调优');
+  assert.equal(h.HdrRife.isReady(noF16, 1280, 720), false);
+
+  let tuneCalls = 0;
+  const h2 = makeCtx({
+    storage,
+    tuneConvRB: async () => { tuneCalls++; throw new Error('boom'); },
+  });
+  const dev = makeDevice();
+  assert.equal(h2.HdrRife.prewarm(dev, 1280, 720), false);
+  await waitFor(() => h2.HdrRife.isReady(dev, 1280, 720));
+  assert.equal(tuneCalls, 1, '调优失败只尝试一次');
+  assert.equal(h2.HdrRife.prewarm(dev, 1280, 720), true, '回退默认内核初始化成功后即就绪');
+  assert.equal(h2.rtCalls.length, 1);
+  assert.equal(h2.rtCalls[0].convTune, undefined, '失败时用默认内核');
+
+  // 权重加载失败（ensureRT 抛错路径）：进入失败退避，退避期内 prewarm 不重复发起
+  let fetchCalls = 0;
+  const h3 = makeCtx({ storage });
+  h3.ctx.fetch = async () => { fetchCalls++; return { ok: false }; };
+  const dev3 = makeDevice();
+  h3.HdrRife.prewarm(dev3, 1280, 720);
+  await waitFor(() => fetchCalls >= 2);
+  await new Promise((r) => setTimeout(r, 20));
+  const before = fetchCalls;
+  assert.equal(h3.HdrRife.prewarm(dev3, 1280, 720), false, '退避期内仍返回未就绪');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(fetchCalls, before, '退避期内 prewarm 不得重复发起权重加载');
+  assert.equal(h3.HdrRife.isReady(dev3, 1280, 720), false);
+});
+
+test('2.2.23 源码锚点：分批编译/GPU 分块让出 + 预热闸解耦呈现', () => {
+  const rt = fs.readFileSync(path.join(ROOT, 'src/content/rife-rt.js'), 'utf8');
+  assert.ok(/const TUNE_COMPILE_BATCH = 8;/.test(rt), '编译并发上限应为 8');
+  assert.ok(/const TUNE_GPU_CHUNK_MS = 20;/.test(rt), '单次 GPU 测量预算应为 20ms');
+  assert.ok(/for \(let i = 0; i < variants\.length; i \+= TUNE_COMPILE_BATCH\)/.test(rt), '主变体应分批编译');
+  assert.ok(/if \(i \+ TUNE_COMPILE_BATCH < variants\.length\) await yieldHost\(\);/.test(rt), '编译批间应让出');
+  assert.ok(/const yieldHost = \(\) => new Promise/.test(rt) && /requestAnimationFrame\(fin\)/.test(rt)
+    && /setTimeout\(fin, 40\)/.test(rt), '让出以 rAF 为拍，隐藏/无 rAF 时 40ms 兜底');
+  assert.ok(/Math\.floor\(TUNE_GPU_CHUNK_MS \/ per\)/.test(rt), 'GPU 分块预算须按实测每变体耗时重算');
+  assert.ok(/budget = Math\.max\(1, Math\.min\(16, Math\.floor\(TUNE_GPU_CHUNK_MS \/ per\)\)\);\n\s*await yieldTask\(\);/.test(rt),
+    '每个测量块后须让出任务');
+  assert.ok(/for \(let i = 0; i < s2v\.length; i \+= 4\)/.test(rt), 's2 变体也应分批编译');
+  assert.ok(/if \(shouldStop && shouldStop\(\)\) return null; \/\/ 缓冲区由 finally 统一释放/.test(rt)
+    && /finally \{\n\s*releaseBuffers\(\);\n\s*\}/.test(rt), '中止路径统一由 finally 释放缓冲');
+
+  const rife = fs.readFileSync(path.join(ROOT, 'src/content/rife.js'), 'utf8');
+  assert.ok(/function isReady\(device, w, h\)/.test(rife));
+  assert.ok(/function prewarm\(device, w, h\)/.test(rife));
+  assert.ok(/globalThis\.HdrRife = \{ ensureRT, generateMid, generateMids, destroy, prewarm, isReady/.test(rife));
+  const video = fs.readFileSync(path.join(ROOT, 'src/content/video.js'), 'utf8');
+  assert.ok(/&& !this\._rifeWarming/.test(video), '_rifePresentActive 预热期必须退回实时源帧');
+  assert.ok(/R\.isReady\(this\.device, this\._rifeTexW, this\._rifeTexH\)/.test(video)
+    && /R\.prewarm\(this\.device, this\._rifeTexW, this\._rifeTexH\)/.test(video));
+  assert.ok(/if \(this\._rifeWarming\) \{\r?\n\s*this\._rifeWarming = false;\r?\n\s*this\._rifeHasPrev = false;/.test(video),
+    '预热就绪后须从当前帧重建 prev');
 });
 
 test('源码锚点：controller 申请 subgroups/timestamp-query；tuneConvRB 支持 shouldStop', () => {

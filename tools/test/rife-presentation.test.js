@@ -389,6 +389,7 @@ test('2.2.8 行为：重置呈现状态清空调度字段并停止 rAF、作废�
     _rifePairTexB: {}, _rifeMidTexs: [{}], _rifeOutCarry: 0.3, _rifeNextSlotAt: 777,
     _rifeSnapLastAt: 99, _rifeGenPending: true,
     _rifeOutFps: 60, _rifeOutPeriod: 16.7, _rifeEffMul: 2, _rifeBgCache: [{}],
+    _rifeWarming: true,
   });
   let stopped = 0;
   stub._stopRifePresenter = () => { stopped++; };
@@ -414,7 +415,25 @@ test('2.2.8 行为：重置呈现状态清空调度字段并停止 rAF、作废�
   assert.equal(stub._rifeOutPeriod, 0);
   assert.equal(stub._rifeEffMul, 1);
   assert.equal(stub._rifeBgCache.length, 0);
+  assert.equal(stub._rifeWarming, false, '2.2.23：预热标记一并清除');
   assert.equal(stopped, 1, '必须取消 rAF 循环');
+});
+
+test('2.2.23 行为：预热期呈现态关闭，绘制回退实时源帧；就绪后恢复', () => {
+  const R = loadRuntime();
+  const active = R.VideoRenderer.prototype._rifePresentActive;
+  const pick = R.VideoRenderer.prototype._rifeFrameTexForDraw;
+  const mid = { id: 'mid' };
+  const prev = { id: 'prev' };
+  const stub = makeStub(R, { _rifeMidTex: mid, _rifePrevTex: prev, _rifeHasPrev: true, _rifeDrawKind: 'mid' });
+  assert.equal(active.call(stub), true, '未预热时呈现可用');
+  assert.equal(pick.call(stub), mid);
+  stub._rifeWarming = true;
+  assert.equal(active.call(stub), false, '预热期（首次调优/建管在后台）不得走 RIFE 纹理路径');
+  assert.equal(pick.call(stub), null, '预热期绘制须回退实时源帧，避免冻在旧 prev');
+  stub._rifeWarming = false;
+  assert.equal(active.call(stub), true, '预热就绪后恢复呈现');
+  assert.equal(pick.call(stub), mid);
 });
 
 test('2.2.8 源码锚点：rVFC 取帧+生成，呈现走按输出周期抽槽的 _rifePresentTick', () => {

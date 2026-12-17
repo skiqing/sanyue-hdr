@@ -2610,6 +2610,22 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
 //   则中止并返回 null（生产接入时用于给首次调优加超时上限，避免慢机器/坏驱动
 //   把 RIFE 启动无限期挂住；已分配的缓冲区照常释放）。
 async function tuneConvRB(device, { ci, co, w16, h16, s2ci, shouldStop }) {
+  // ★ 2.2.23：协作式让出 —— 首次调优现在与实时播放并行（预热期间播放走实时源帧），
+  //   所以不能再把 59 个变体管道一次性编译、也不能一次提交 200ms 的 GPU 基准：
+  //   分小批编译并让出一拍，GPU 测量按 ~20ms/块提交并在块间让出，让呈现/合成
+  //   每一帧都能拿到 GPU 与主线程时间，消除调优窗口内的数秒顿挫。
+  const yieldTask = () => new Promise((r) => setTimeout(r, 0));
+  const yieldHost = () => new Promise((resolve) => {
+    let done = false;
+    let timer = 0;
+    const fin = () => { if (done) return; done = true; if (timer) clearTimeout(timer); resolve(); };
+    const canRaf = typeof requestAnimationFrame === 'function'
+      && typeof document !== 'undefined' && document.visibilityState !== 'hidden';
+    if (canRaf) { requestAnimationFrame(fin); timer = setTimeout(fin, 40); }
+    else timer = setTimeout(fin, 0);
+  });
+  const TUNE_COMPILE_BATCH = 8;   // 并发编译上限（原 59 个同时提交）
+  const TUNE_GPU_CHUNK_MS = 20;   // 单次 submit 的 GPU 工作量预算（原 200ms）
   const shared = (v) => {
     if (v.v4) { // 第 4 条：行结构化 pair staging（与 wgslConvRBV4 同一排布搜索）
       const wgx = v.wgx || 8, wgy = v.wgy || 8;
@@ -2664,14 +2680,27 @@ async function tuneConvRB(device, { ci, co, w16, h16, s2ci, shouldStop }) {
   const src = buf(ci * w16 * h16 * 2), dst = buf(co * w16 * h16 * 2);
   const wgt = buf(co * ci * 9 * 2), wgt32 = buf(co * ci * 9 * 4);
   const bias = buf(co * 4), alpha = buf(co * 4);
-  // compile ALL variants async up front (Dawn's worker pool) - serial sync
-  // compiles blocked the calling thread for the whole calibration
-  const pipes = await Promise.all(variants.map(v => {
-    const gen = v.v4 ? wgslConvRBV4 : (v.sg ? wgslConvRBSg : wgslConvRB);
-    return device.createComputePipelineAsync({ layout: 'auto', compute: {
-      module: device.createShaderModule({ code: gen(ci, co, w16, h16, w16, h16, false, v) }),
-      entryPoint: 'main' } });
-  }));
+  // ★ 2.2.23：分批编译（每批 ≤8 个并发）+ 批间让出。原先 59 个变体一次性
+  //   createComputePipelineAsync，Dawn/D3D 编译线程池被占满数秒，期间 GPU 进程
+  //   与合成器拿不到时间片（无头真机实测单次截图调用被拖住 3.1s）。分批后每批
+  //   只占少量编译线程，批间 rAF 让出一拍，实时播放/合成可穿插推进；代价是
+  //   总编译墙钟略增（本机 3.4s → ~4.7s），换来调优窗口不顿挫。
+  const releaseBuffers = () => {
+    [src, dst, wgt, wgt32, bias, alpha].forEach((b) => { try { b.destroy(); } catch {} });
+  };
+  const pipes = [];
+  for (let i = 0; i < variants.length; i += TUNE_COMPILE_BATCH) {
+    const batch = variants.slice(i, i + TUNE_COMPILE_BATCH);
+    const made = await Promise.all(batch.map(v => {
+      const gen = v.v4 ? wgslConvRBV4 : (v.sg ? wgslConvRBSg : wgslConvRB);
+      return device.createComputePipelineAsync({ layout: 'auto', compute: {
+        module: device.createShaderModule({ code: gen(ci, co, w16, h16, w16, h16, false, v) }),
+        entryPoint: 'main' } });
+    }));
+    pipes.push(...made);
+    if (shouldStop && shouldStop()) return null; // 缓冲区由 finally 统一释放
+    if (i + TUNE_COMPILE_BATCH < variants.length) await yieldHost();
+  }
   // NOTE: a two-phase prune (short pass -> finalists) was tried and REVERTED:
   // 8-dispatch rankings are noisy enough to drop the true winner (measured
   // picking a non-w4 kernel, +20% on the 2x cycle). Every variant gets the
@@ -2679,9 +2708,10 @@ async function tuneConvRB(device, { ci, co, w16, h16, s2ci, shouldStop }) {
   //
   // measure(): GPU timestamps when the device has them - variants run in
   // CHUNKS with ONE sync per chunk (the wall-clock path costs 2 syncs per
-  // variant, ~2.4s of the old ~3s calibration on a 4060 Ti). Each submit is
-  // budgeted to ~200ms of measured GPU work so slow adapters cannot trip the
-  // OS watchdog. Fallback: per-variant wall-clock, the 1.3.x ranking basis.
+  // variant, ~2.4s of the old ~3s calibration on a 4060 Ti). ★ 2.2.23：每次
+  // submit 预算降到 ~20ms GPU 工作（并在块间让出一拍），使调优与实时呈现并行时
+  // 合成/上屏每一帧都能及时拿到 GPU 时间。Fallback: per-variant wall-clock, the
+  // 1.3.x ranking basis.
   const record = (it, k, pass) => {
     pass.setPipeline(it.pipe); pass.setBindGroup(0, it.bg);
     for (let i = 0; i < k; i++) pass.dispatchWorkgroups(it.dims[0], it.dims[1], it.dims[2]);
@@ -2702,6 +2732,7 @@ async function tuneConvRB(device, { ci, co, w16, h16, s2ci, shouldStop }) {
         const t0 = performance.now();
         run(30); await device.queue.onSubmittedWorkDone();
         out.push((performance.now() - t0) / 30);
+        await yieldTask();
       }
       return out;
     }
@@ -2740,7 +2771,8 @@ async function tuneConvRB(device, { ci, co, w16, h16, s2ci, shouldStop }) {
       });
       i += chunk.length;
       const per = Math.max(0.5, sum / chunk.length);
-      budget = Math.max(1, Math.min(16, Math.floor(200 / per)));
+      budget = Math.max(1, Math.min(16, Math.floor(TUNE_GPU_CHUNK_MS / per)));
+      await yieldTask();
     }
     return out;
   };
@@ -2793,10 +2825,18 @@ async function tuneConvRB(device, { ci, co, w16, h16, s2ci, shouldStop }) {
         { coc: 8 }, { coc: 8, w4: true },
       ].filter(v => co % v.coc === 0
         && (!v.v4 || s2V4Shared(v.wgx || 8, v.wgy || 8, v.slab) <= 16384));
-      const s2p = await Promise.all(s2v.map(v => device.createComputePipelineAsync({
-        layout: 'auto', compute: { module: device.createShaderModule({
-          code: v.v4 ? wgslConvRBs2V4(s2ci, co, iw, ih, w16, h16, v)
-            : wgslConvRBs2(s2ci, co, iw, ih, w16, h16, v) }), entryPoint: 'main' } })));
+      // ★ 2.2.23：s2 变体同样分批编译 + 批间让出（原 7 个一次性编译约 0.7s 抢占）
+      const s2p = [];
+      for (let i = 0; i < s2v.length; i += 4) {
+        const batch = s2v.slice(i, i + 4);
+        const made = await Promise.all(batch.map(v => device.createComputePipelineAsync({
+          layout: 'auto', compute: { module: device.createShaderModule({
+            code: v.v4 ? wgslConvRBs2V4(s2ci, co, iw, ih, w16, h16, v)
+              : wgslConvRBs2(s2ci, co, iw, ih, w16, h16, v) }), entryPoint: 'main' } })));
+        s2p.push(...made);
+        if (shouldStop && shouldStop()) { s2src.destroy(); return null; }
+        if (i + 4 < s2v.length) await yieldHost();
+      }
       let s2best = null, s2def = null;
       const s2items = s2v.map((v, vi) => ({
         pipe: s2p[vi],
@@ -2844,6 +2884,6 @@ async function tuneConvRB(device, { ci, co, w16, h16, s2ci, shouldStop }) {
     }
     return best;
   } finally {
-    [src, dst, wgt, wgt32, bias, alpha].forEach(b => { try { b.destroy(); } catch {} });
+    releaseBuffers();
   }
 }
