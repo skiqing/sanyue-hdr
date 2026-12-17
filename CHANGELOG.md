@@ -8,6 +8,33 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [2.2.24] — 2026-12-18
+
+重查首次调优「batch ≥10 卡顿回升」：把分批栅栏换成按核数封顶的滑动窗口并发编译，调优总时长从 ~7.7s 降到 ~6.2s 且全程无顿挫，同时修正 2.2.23 中对 batch 10 的误判（实测 10 路不卡，阈值在 ≥12 路）。
+
+### 复查结论（12 线程 / RX 6800 XT 真机 + 隔离页对照）
+
+- **阈值修正**：在同一批次实现下复测（每档多次）：batch 8 截图最大 140–152ms / rAF 50ms；batch 10 三次均 123–174ms / rAF 67ms（不卡顿，仅 CPU 峰值贴近满载 91–97%）；batch 12 稳定 499–502ms、batch 16 507ms、batch 24 1054–1102ms，并伴随 100–800ms 的 rAF 间隔。2.2.23 交接文档把 batch 10 与 12+ 合并描述为「回升到 700–1100ms」并不准确。
+- **不是主线程同步阻塞**：隔离页实测每批 `batch.map` 同步段（createShaderModule + createComputePipelineAsync 调用）仅 1–5ms，rAF 最大间隔 17–20ms（batch 8~24 全部如此）；卡顿发生在真实扩展「实时渲染 + 截图」并行时，且只出现在主变体编译阶段，测量轮与 s2 编译/测量均无异常。
+- **根因**：并发编译路数与整机线程余量失配。12 线程机上 ≥12 路同时编译把 CPU 推到饱和（`os.cpus` 采样 87–100%），渲染/合成/GPU 进程/截图被挤出时间片；分批栅栏又在批边界集中补发，截图落在边界附近即被拖住 0.4–1.1s。切换让出方式（rAF / setTimeout / 不让出）结果相同，排除 `yieldHost` 影响；持续滑动窗口 8 路（CPU 峰值 ~85%）全程无顿挫，12 路连续窗口复现 504ms 阻塞，10 路峰值 98.5% 余量过小，不作默认。
+
+### 改动
+
+- **`src/content/rife-rt.js`**：
+  - 新增 `tuneCompileLimit(hardwareConcurrency)`：`max(2, min(8, floor(hc × 2/3)))`，按逻辑核数留出约 1/3 给渲染/合成/GPU 进程/视频解码（本机 12 线程 → 8 路）。
+  - 用滑动窗口 `compilePipelines(items, gen)` 替换主变体与 s2 变体的分批栅栏：`Set` 维护在途编译（≤ 上限），`Promise.race` 任意一路完成即刻存入结果并补位下一路，每步 `yieldTask()` 让出；失败以 `firstErr` 上抛；`shouldStop` 在补位前返回 null；结束后校验无缺失管道。
+  - `s2src` 提升为闭包变量并纳入 `releaseBuffers()`，由 `finally` 统一销毁（编译抛错也不泄漏）；移除 `TUNE_COMPILE_BATCH` 与 `yieldHost`。GPU 基准仍按 `TUNE_GPU_CHUNK_MS = 20` 分块并在块间让出。
+- **测试**：`tools/test/rife-autotune.test.js` 新增 `tuneCompileLimit` 行为测试（核数 2/4/6/8/12/16/未知/非法/0），源码锚点升级为 2.2.24（滑动窗口补位、错误上抛、中止出口、完整性校验、s2src 统一释放、旧栅栏已移除）。
+- **版本 / 文档**：`manifest.json`、`package.json` 2.2.23 → 2.2.24；本段；`docs/handover-2.2.24.md`（含 batch 10 误判更正）。
+
+### 验证
+
+- 真机 E2E（CFT Chrome + 未打包扩展 + 720p 25fps 播放 + 全程截图/CPU 采样）：调优 6164ms / 6166ms（2.2.23 为 7650–7794ms，原 batch 24 为 6600ms 但卡顿）；截图最大 130ms / 111ms，CPU 峰值 84.8% / 79.9%；调优结果不变（`v4 coc4/slab12 · wg16x8 · s2 v4 coc8/slab6`），无错误/异常。
+- `check-rife-tune`：冷启动 6237ms、热启动 573ms、数值等价 max=0/255 mean=0.0000、tuned 1.5ms vs 默认 4.067ms、探针 gpuMs 1.304ms。
+- 全量单测 **558/558**，ESLint 0 错误；`npm run check` 退出 0（`check-2.2.24.log`）。
+
+---
+
 ## [2.2.23] — 2026-12-18
 
 优化慢核显在首次自动调优阶段出现的约 5.4 秒顿挫：调优改为协作式分批/分块让出，初始化与实时呈现解耦，调优期间画面按实时源帧继续播放，不再停帧/掉帧。

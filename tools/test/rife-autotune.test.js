@@ -391,20 +391,48 @@ test('2.2.23 预热解耦：无 shader-f16 不发起预热；调优失败回退�
   assert.equal(h3.HdrRife.isReady(dev3, 1280, 720), false);
 });
 
-test('2.2.23 源码锚点：分批编译/GPU 分块让出 + 预热闸解耦呈现', () => {
+test('2.2.24 行为：tuneCompileLimit 按逻辑核数留出渲染余量（2~8 路封顶）', () => {
   const rt = fs.readFileSync(path.join(ROOT, 'src/content/rife-rt.js'), 'utf8');
-  assert.ok(/const TUNE_COMPILE_BATCH = 8;/.test(rt), '编译并发上限应为 8');
+  const m = rt.match(/function tuneCompileLimit\(hardwareConcurrency\) \{[\s\S]*?\n\}/);
+  assert.ok(m, '找到 tuneCompileLimit');
+  const ctx = {};
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(m[0] + '\nthis.f = tuneCompileLimit;', ctx);
+  const f = ctx.f;
+  assert.equal(f(12), 8, '12 线程 → 8 路（本机实测安全上限，留 ~1/3 核给渲染/合成/GPU 进程）');
+  assert.equal(f(16), 8, '更多核仍封顶 8');
+  assert.equal(f(8), 5, '8 线程 → 5 路');
+  assert.equal(f(6), 4);
+  assert.equal(f(4), 2, '4 线程 → 最低 2 路');
+  assert.equal(f(2), 2);
+  assert.equal(f(undefined), 2, '未知核数保守回退');
+  assert.equal(f('abc'), 2);
+  assert.equal(f(0), 2);
+});
+
+test('2.2.24 源码锚点：滑动窗口并发编译 + GPU 分块让出 + 预热闸解耦呈现', () => {
+  const rt = fs.readFileSync(path.join(ROOT, 'src/content/rife-rt.js'), 'utf8');
+  assert.ok(/function tuneCompileLimit\(hardwareConcurrency\)/.test(rt), '并发上限须按核数计算');
+  assert.ok(/const TUNE_COMPILE_LIMIT = tuneCompileLimit\(/.test(rt));
   assert.ok(/const TUNE_GPU_CHUNK_MS = 20;/.test(rt), '单次 GPU 测量预算应为 20ms');
-  assert.ok(/for \(let i = 0; i < variants\.length; i \+= TUNE_COMPILE_BATCH\)/.test(rt), '主变体应分批编译');
-  assert.ok(/if \(i \+ TUNE_COMPILE_BATCH < variants\.length\) await yieldHost\(\);/.test(rt), '编译批间应让出');
-  assert.ok(/const yieldHost = \(\) => new Promise/.test(rt) && /requestAnimationFrame\(fin\)/.test(rt)
-    && /setTimeout\(fin, 40\)/.test(rt), '让出以 rAF 为拍，隐藏/无 rAF 时 40ms 兜底');
+  assert.ok(/const compilePipelines = async \(items, gen\) => \{/.test(rt), '应使用滑动窗口并发编译');
+  assert.ok(/pending\.size < TUNE_COMPILE_LIMIT/.test(rt) && /await Promise\.race\(pending\)/.test(rt),
+    '任意一路完成即补位，不等整批栅栏');
+  assert.ok(/if \(firstErr\) throw firstErr;/.test(rt), '编译失败须向上抛出');
+  assert.ok(/if \(shouldStop && shouldStop\(\)\) return null; \/\/ 未完成编译的结果由各自回调丢弃/.test(rt),
+    '中止信号在补位前检查');
+  assert.ok(/if \(out\.some\(\(p\) => !p\)\) throw new Error\('pipeline pool incomplete'\)/.test(rt),
+    '编完后校验全部管道就绪');
+  assert.ok(/const pipes = await compilePipelines\(variants,/.test(rt), '主变体走并发池');
+  assert.ok(/const s2p = await compilePipelines\(s2v,/.test(rt), 's2 变体走并发池');
+  assert.ok(!/TUNE_COMPILE_BATCH/.test(rt) && !/yieldHost/.test(rt), '旧分批栅栏应已移除');
   assert.ok(/Math\.floor\(TUNE_GPU_CHUNK_MS \/ per\)/.test(rt), 'GPU 分块预算须按实测每变体耗时重算');
   assert.ok(/budget = Math\.max\(1, Math\.min\(16, Math\.floor\(TUNE_GPU_CHUNK_MS \/ per\)\)\);\n\s*await yieldTask\(\);/.test(rt),
     '每个测量块后须让出任务');
-  assert.ok(/for \(let i = 0; i < s2v\.length; i \+= 4\)/.test(rt), 's2 变体也应分批编译');
-  assert.ok(/if \(shouldStop && shouldStop\(\)\) return null; \/\/ 缓冲区由 finally 统一释放/.test(rt)
-    && /finally \{\n\s*releaseBuffers\(\);\n\s*\}/.test(rt), '中止路径统一由 finally 释放缓冲');
+  assert.ok(/let s2src = null;/.test(rt) && /\[src, dst, wgt, wgt32, bias, alpha, s2src\]/.test(rt),
+    's2src 纳入统一释放');
+  assert.ok(/finally \{\n\s*releaseBuffers\(\);\n\s*\}/.test(rt), '缓冲区统一在 finally 释放');
 
   const rife = fs.readFileSync(path.join(ROOT, 'src/content/rife.js'), 'utf8');
   assert.ok(/function isReady\(device, w, h\)/.test(rife));

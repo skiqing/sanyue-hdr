@@ -2609,22 +2609,23 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
 // ★ 2.2.2：shouldStop 可选回调 —— 每测完一个 chunk / 变体前询问一次，返回 true
 //   则中止并返回 null（生产接入时用于给首次调优加超时上限，避免慢机器/坏驱动
 //   把 RIFE 启动无限期挂住；已分配的缓冲区照常释放）。
+// ★ 2.2.24：首次调优的并发编译上限。实测 12 线程机：12 路同时编译会把 CPU 打满
+//   （~100%），渲染/合成/GPU 进程/截图被挤出时间片，批次边界处出现 0.4~1.1s 卡顿；
+//   8 路（≤2/3 核数）CPU 峰值 ~85%，画面无顿挫、总调优反而更快（滑动窗口见下）。
+function tuneCompileLimit(hardwareConcurrency) {
+  const n = Number(hardwareConcurrency);
+  const hc = Number.isFinite(n) && n >= 2 ? n : 4;
+  return Math.max(2, Math.min(8, Math.floor(hc * 2 / 3)));
+}
+
 async function tuneConvRB(device, { ci, co, w16, h16, s2ci, shouldStop }) {
-  // ★ 2.2.23：协作式让出 —— 首次调优现在与实时播放并行（预热期间播放走实时源帧），
-  //   所以不能再把 59 个变体管道一次性编译、也不能一次提交 200ms 的 GPU 基准：
-  //   分小批编译并让出一拍，GPU 测量按 ~20ms/块提交并在块间让出，让呈现/合成
-  //   每一帧都能拿到 GPU 与主线程时间，消除调优窗口内的数秒顿挫。
+  // ★ 2.2.23/2.2.24：协作式让出 + 滑动窗口编译 —— 首次调优与实时播放并行（预热期
+  //   播放走实时源帧），不能把 59 个变体管道一次性编译、也不能一次提交 200ms 的
+  //   GPU 基准：并发编译按核数封顶（tuneCompileLimit，任意一路完成即补位），GPU
+  //   测量按 ~20ms/块提交并在块间让出，让呈现/合成每一帧都能拿到 GPU 与主线程时间。
   const yieldTask = () => new Promise((r) => setTimeout(r, 0));
-  const yieldHost = () => new Promise((resolve) => {
-    let done = false;
-    let timer = 0;
-    const fin = () => { if (done) return; done = true; if (timer) clearTimeout(timer); resolve(); };
-    const canRaf = typeof requestAnimationFrame === 'function'
-      && typeof document !== 'undefined' && document.visibilityState !== 'hidden';
-    if (canRaf) { requestAnimationFrame(fin); timer = setTimeout(fin, 40); }
-    else timer = setTimeout(fin, 0);
-  });
-  const TUNE_COMPILE_BATCH = 8;   // 并发编译上限（原 59 个同时提交）
+  const TUNE_COMPILE_LIMIT = tuneCompileLimit(
+    globalThis.navigator && globalThis.navigator.hardwareConcurrency);
   const TUNE_GPU_CHUNK_MS = 20;   // 单次 submit 的 GPU 工作量预算（原 200ms）
   const shared = (v) => {
     if (v.v4) { // 第 4 条：行结构化 pair staging（与 wgslConvRBV4 同一排布搜索）
@@ -2680,27 +2681,45 @@ async function tuneConvRB(device, { ci, co, w16, h16, s2ci, shouldStop }) {
   const src = buf(ci * w16 * h16 * 2), dst = buf(co * w16 * h16 * 2);
   const wgt = buf(co * ci * 9 * 2), wgt32 = buf(co * ci * 9 * 4);
   const bias = buf(co * 4), alpha = buf(co * 4);
-  // ★ 2.2.23：分批编译（每批 ≤8 个并发）+ 批间让出。原先 59 个变体一次性
-  //   createComputePipelineAsync，Dawn/D3D 编译线程池被占满数秒，期间 GPU 进程
-  //   与合成器拿不到时间片（无头真机实测单次截图调用被拖住 3.1s）。分批后每批
-  //   只占少量编译线程，批间 rAF 让出一拍，实时播放/合成可穿插推进；代价是
-  //   总编译墙钟略增（本机 3.4s → ~4.7s），换来调优窗口不顿挫。
+  // ★ 2.2.24：滑动窗口并发编译 —— 始终保持 ≤ TUNE_COMPILE_LIMIT 路在途，任意一路
+  //   完成即刻补位并让出一拍。原分批栅栏（每批 await Promise.all）两处问题：
+  //   1) 并发固定 8 不随核数缩放（4~8 线程笔记本会被占满）；12 线程机上 12/16/24
+  //      路会在批次边界把 CPU 打到饱和，拖住截图/合成 0.4~1.1s；
+  //   2) 每批都要等最慢一路，批间空等使总编译 ~5.0s；滑动窗口在同等 8 路并发下
+  //      ~3.8s 编完，总调优 ~7.7s → ~6.5s，且全程无顿挫。
+  let s2src = null;
   const releaseBuffers = () => {
-    [src, dst, wgt, wgt32, bias, alpha].forEach((b) => { try { b.destroy(); } catch {} });
+    [src, dst, wgt, wgt32, bias, alpha, s2src].forEach((b) => {
+      if (b) { try { b.destroy(); } catch {} }
+    });
   };
-  const pipes = [];
-  for (let i = 0; i < variants.length; i += TUNE_COMPILE_BATCH) {
-    const batch = variants.slice(i, i + TUNE_COMPILE_BATCH);
-    const made = await Promise.all(batch.map(v => {
-      const gen = v.v4 ? wgslConvRBV4 : (v.sg ? wgslConvRBSg : wgslConvRB);
-      return device.createComputePipelineAsync({ layout: 'auto', compute: {
-        module: device.createShaderModule({ code: gen(ci, co, w16, h16, w16, h16, false, v) }),
-        entryPoint: 'main' } });
-    }));
-    pipes.push(...made);
-    if (shouldStop && shouldStop()) return null; // 缓冲区由 finally 统一释放
-    if (i + TUNE_COMPILE_BATCH < variants.length) await yieldHost();
-  }
+  const compilePipelines = async (items, gen) => {
+    const out = new Array(items.length);
+    const pending = new Set();
+    let nextIdx = 0;
+    let firstErr = null;
+    const launchOne = (i) => {
+      const tracked = device.createComputePipelineAsync({ layout: 'auto', compute: {
+        module: device.createShaderModule({ code: gen(items[i]) }), entryPoint: 'main' } }).then(
+        (pipe) => { out[i] = pipe; pending.delete(tracked); },
+        (err) => { pending.delete(tracked); if (!firstErr) firstErr = err; });
+      pending.add(tracked);
+    };
+    while (nextIdx < items.length && pending.size < TUNE_COMPILE_LIMIT) launchOne(nextIdx++);
+    while (pending.size) {
+      await Promise.race(pending);
+      if (firstErr) throw firstErr;
+      if (shouldStop && shouldStop()) return null; // 未完成编译的结果由各自回调丢弃
+      while (nextIdx < items.length && pending.size < TUNE_COMPILE_LIMIT) launchOne(nextIdx++);
+      await yieldTask();
+    }
+    if (out.some((p) => !p)) throw new Error('pipeline pool incomplete');
+    return out;
+  };
+  const pipes = await compilePipelines(variants, (v) => (v.v4
+    ? wgslConvRBV4 : (v.sg ? wgslConvRBSg : wgslConvRB))(
+    ci, co, w16, h16, w16, h16, false, v));
+  if (!pipes) return null; // shouldStop 中止（缓冲区在 finally 释放）
   // NOTE: a two-phase prune (short pass -> finalists) was tried and REVERTED:
   // 8-dispatch rankings are noisy enough to drop the true winner (measured
   // picking a non-w4 kernel, +20% on the 2x cycle). Every variant gets the
@@ -2812,7 +2831,7 @@ async function tuneConvRB(device, { ci, co, w16, h16, s2ci, shouldStop }) {
     if (s2ci && co % 4 === 0) {
       if (shouldStop && shouldStop()) return null;
       const iw = w16 * 2, ih = h16 * 2;
-      const s2src = buf(s2ci * iw * ih * 2);
+      s2src = buf(s2ci * iw * ih * 2);
       const s2V4Ok = s2ci % 4 === 0 && iw % 2 === 0;
       const s2v = [
         ...(s2V4Ok ? [
@@ -2825,18 +2844,11 @@ async function tuneConvRB(device, { ci, co, w16, h16, s2ci, shouldStop }) {
         { coc: 8 }, { coc: 8, w4: true },
       ].filter(v => co % v.coc === 0
         && (!v.v4 || s2V4Shared(v.wgx || 8, v.wgy || 8, v.slab) <= 16384));
-      // ★ 2.2.23：s2 变体同样分批编译 + 批间让出（原 7 个一次性编译约 0.7s 抢占）
-      const s2p = [];
-      for (let i = 0; i < s2v.length; i += 4) {
-        const batch = s2v.slice(i, i + 4);
-        const made = await Promise.all(batch.map(v => device.createComputePipelineAsync({
-          layout: 'auto', compute: { module: device.createShaderModule({
-            code: v.v4 ? wgslConvRBs2V4(s2ci, co, iw, ih, w16, h16, v)
-              : wgslConvRBs2(s2ci, co, iw, ih, w16, h16, v) }), entryPoint: 'main' } })));
-        s2p.push(...made);
-        if (shouldStop && shouldStop()) { s2src.destroy(); return null; }
-        if (i + 4 < s2v.length) await yieldHost();
-      }
+      // ★ 2.2.24：s2 变体同样走滑动窗口并发编译（7 个变体，受同一并发上限约束）
+      const s2p = await compilePipelines(s2v, (v) => (v.v4
+        ? wgslConvRBs2V4(s2ci, co, iw, ih, w16, h16, v)
+        : wgslConvRBs2(s2ci, co, iw, ih, w16, h16, v)));
+      if (!s2p) return null; // s2src 由 finally 释放
       let s2best = null, s2def = null;
       const s2items = s2v.map((v, vi) => ({
         pipe: s2p[vi],
@@ -2861,9 +2873,8 @@ async function tuneConvRB(device, { ci, co, w16, h16, s2ci, shouldStop }) {
         await device.queue.onSubmittedWorkDone();
       }
       const s2ms1 = await measure(s2items);
-      if (!s2ms1) { s2src.destroy(); return null; }
+      if (!s2ms1) return null;
       const s2ms2 = await measure(s2items);
-      s2src.destroy();
       if (!s2ms2) return null;
       const s2ms = s2ms1.map((m, i) => Math.min(m, s2ms2[i]));
       s2ms.forEach((ms, vi) => {
