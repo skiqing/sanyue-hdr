@@ -8,6 +8,37 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [2.2.25] — 2026-12-19
+
+RIFE head 卷积内核算力优化（P4-A）第一步：重写 4×4 stride2 deconv 内核（`block0.lastconv`，96→5）。在保持输出逐位等价的前提下，1440×1088 实测该段约降至原来的 1/5（S0 归因：0.148 → 0.025ms/相位，−83%），对应 profileT 口径 head 卷积 0.872 → 0.651ms（−25%）；其余卷积层（cb0–cb7）内核未改动。
+
+### 背景
+
+- S0 归因（AB 交错比值口径，RX 6800 XT）显示：cb 内核的浅层旋钮（几何/权重预取/COC/film 拆分）收益 ≤1.3% 或更慢；deconv 才是 head 卷积中最大的可回收项（占 head 卷积 29%，旧内核每 FMA 一次标量 shared 权重读 + f16→f32 转换 + 运行期二重 tap 循环 + 64 线程小组）。
+- 调整后实际方案只批 S3'（deconv），cb 先不动；P3-D（多相位融合）维持搁置。
+
+### 改动（`src/content/rife-rt.js`）
+
+- 新增 `wgslDeconvV2(CI, CO=5, IW, IH, OW, OH)`：
+  - 1 像素/线程，4 个 tap 编译期展开（`kb = ky*4 + kx`，与旧内核同索引）；
+  - 权重改为预先加宽为 f32 的全局 `array<vec4<f32>>`（布局 `[ci][kb][2]`：vec4#0 = co0..3，vec4#1 = co4,0,0,0），warp 内同地址广播，不再使用 shared / workgroupBarrier；
+  - 工作组 16×8（128 线程）；累加顺序与旧内核完全一致（tap 按 ky,kx 升序、ci 最内层，`a0..a4 = bias[c]` 起步），输出 `textureStore` 同序。
+- 新增 `wgslPackDeconvW(CI, CO=5)`：初始化时一次性把 `block0.lastconv.weight`（f16 `[CI][5][16]`）打包为 `[ci][kb][2] vec4<f32>`（值 = `f32(f16(w))`，逐位同值；+49,152 B 常驻显存），走现有统一权重转换 encoder，提交后释放 f16 中间权重。
+- `createRT` 接线：`deconvV2 = useF16 && direct` 才启用（覆盖生产 tfact 路径与经典直连纹理路径）；非 f16 / buffer 输出回退旧 `wgslDeconv`；6 处 deconv 派发统一走 `dvX = ceil(W8/16)`、`dvY = ceil(H8/8)` 网格。
+- `tools/test/rife-deconv.test.js`（新增 3 条）：`wgslDeconvV2` 行为（WG 16×8、绑定布局、4 tap 展开、边界条件、权重取址、累加序、CO≠5 报错）、`wgslPackDeconvW` 行为（索引映射/补零/越界保护）、源码锚点（启用条件、打包接线、回退保留、全部派发网格切换）。
+
+### 验证（真 GPU：RX 6800 XT / RDNA2 / 12 线程）
+
+- 逐字节等价：真实 `rt_v7s` 权重经 `WGSL_TO_F16`，64×64 / 1280×720 / 1440×1088 三形状新旧内核 flow+mask 全部 **0 字节差异**。
+- `npm run lint` 0 错误；`npm test` **561/561**（原 558 + 新 3）。
+- `check-rife-parity`：PSNR=∞、static/refine/multi/determinism 全部逐位一致，显存 +0/+0。
+- `check-rife-tune`：冷启动 7252ms / 热启动 686ms，数值等价 max=0/255、差异字节 0/3,686,400；tuned 1.658ms vs 默认 4.442ms（−62.7%）。
+- `check-rife-contract` 全部 PASS；完整 `npm run check` 退出 0（`check-2.2.25.log`；texture 路径性能门禁首次 8.90ms 抖动超差，复跑 6.40ms/5.40ms 通过）。
+- 阶段剖析复测：同轮 deconv/cb6 比值由 0.71/0.83 降至 0.167/0.140（约 1/5）；连续吞吐中位 720p 1.592→1.400ms、1440×1088 2.392→2.083ms（同口径含时钟噪声，方向一致）。
+- 真机扩展 E2E 本次未复跑（原 CFT Chrome 目录已不存在，系统 Chrome 不支持 `--load-extension`）；由真 GPU 门禁、parity/tune/契约检查覆盖数值与生产路径。
+
+---
+
 ## [2.2.24] — 2026-12-18
 
 重查首次调优「batch ≥10 卡顿回升」：把分批栅栏换成按核数封顶的滑动窗口并发编译，调优总时长从 ~7.7s 降到 ~6.2s 且全程无顿挫，同时修正 2.2.23 中对 batch 10 的误判（实测 10 路不卡，阈值在 ≥12 路）。
