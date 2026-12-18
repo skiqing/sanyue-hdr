@@ -1500,6 +1500,78 @@ ${accs.map(c => `  dst[${c} * ${OH * OW} + o] = a${c};`).join('\n')}`}
 }`;
 }
 
+// ★ 2.2.25（P4-A S3'）：deconv v2（f16 源 + texture 输出）。
+// 旧内核每 FMA 配一次标量 shared 权重读 + f16→f32 转换，且运行期二重 tap 循环、
+// 64 线程小组；S0 实测占 deconv 时间的主要是这套指令/访存开销而非算力。
+// v2：1 像素/线程、4 个 tap 编译期展开、权重提升为 f32 后走全局 vec4 广播读
+// （warp 内同地址，L1 广播；无需 shared / barrier），WG 16×8（128 线程）。
+// 权重布局 [ci][kb][2] vec4<f32>（vec4#0 = co0..3，vec4#1 = co4,0,0,0），
+// 由 wgslPackDeconvW 从原 f16 权重一次性打包；f32(f16(w)) 逐位同值。
+// 累加顺序与旧内核一致（tap 按 ky,kx 升序、ci 最内层），输出逐字节等价。
+function wgslDeconvV2(CI, CO, IW, IH, OW, OH) {
+  if (CO !== 5) throw new Error('wgslDeconvV2: CO must be 5, got ' + CO);
+  let body = '';
+  for (let j = 0; j < 2; j++) {
+    for (let i = 0; i < 2; i++) {
+      body += `  {
+    let ky = py + ${j * 2};
+    let kx = px + ${i * 2};
+    let kb = ky * 4 + kx;
+    let ry = y + 1 - ky; let iy = ry / 2;
+    let rx = x + 1 - kx; let ix = rx / 2;
+    if (inb && ry >= 0 && iy < ${IH} && rx >= 0 && ix < ${IW}) {
+      for (var ci = 0; ci < ${CI}; ci++) {
+        let wi = (ci * 16 + kb) * 2;
+        let wA = wgt[wi]; let wB = wgt[wi + 1];
+        let sv = f32(src[ci * ${IH * IW} + iy * ${IW} + ix]);
+        a0 += sv * wA.x; a1 += sv * wA.y; a2 += sv * wA.z; a3 += sv * wA.w;
+        a4 += sv * wB.x;
+      }
+    }
+  }
+`;
+    }
+  }
+  return /* wgsl */`
+enable f16;
+@group(0) @binding(0) var<storage, read> src: array<f16>;
+@group(0) @binding(1) var<storage, read> wgt: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> bias: array<f32>;
+@group(0) @binding(3) var outFlow: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(4) var outMask: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(16, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let x = i32(gid.x); let y = i32(gid.y);
+  let inb = x < ${OW} && y < ${OH};
+  let px = (x + 1) & 1; let py = (y + 1) & 1;
+  var a0 = bias[0]; var a1 = bias[1]; var a2 = bias[2]; var a3 = bias[3]; var a4 = bias[4];
+${body}  if (!inb) { return; }
+  textureStore(outFlow, vec2<i32>(x, y), vec4<f32>(a0, a1, a2, a3));
+  textureStore(outMask, vec2<i32>(x, y), vec4<f32>(a4, 0.0, 0.0, 0.0));
+}`;
+}
+
+// deconv v2 权重打包：[CI][5][16] f16 → [ci][kb][2] vec4<f32>
+// （每 (ci,kb) 展开成 2 个 vec4：co0..3 与 co4,0,0,0；值 = f32(f16(w))）
+function wgslPackDeconvW(CI, CO) {
+  if (CO !== 5) throw new Error('wgslPackDeconvW: CO must be 5, got ' + CO);
+  return /* wgsl */`
+enable f16;
+@group(0) @binding(0) var<storage, read> src: array<f16>;
+@group(0) @binding(1) var<storage, read_write> dst: array<vec4<f32>>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= ${CI * 16}u) { return; }
+  let ci = i / 16u;
+  let kb = i % 16u;
+  let b = ci * ${CO * 16}u + kb;
+  dst[i * 2u] = vec4<f32>(f32(src[b]), f32(src[b + 16u]), f32(src[b + 32u]), f32(src[b + 48u]));
+  dst[i * 2u + 1u] = vec4<f32>(f32(src[b + 64u]), 0.0, 0.0, 0.0);
+}`;
+}
+
 // upsample tmp8 x8 (align_corners=false), flow*=8, warp both images, sigmoid blend, pack rgba
 function wgslFlowOut(W, H) {
   const TW = W / 8, TH = H / 8;
@@ -1612,6 +1684,9 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
   // directly - no model-res imgs copy, no prepFull pass; the guard reads a per-pair
   // sdiff plane. Mixed modes keep the old imgs plumbing.
   const direct = textureInput && textureOutput;
+  // ★ 2.2.25（P4-A S3'）：f16 + 直连纹理路径走 deconv v2（1×1 展开 + 全局 f32 vec4 权重，
+  //   WG 16×8）；非 f16 / buffer 输出路径仍用旧 wgslDeconv（数值与旧路径逐字节一致）。
+  const deconvV2 = useF16 && direct;
   const Z0A = C1 % 4 === 0 ? C1 / 4 : C1; // conv0a kernel packs 4 channels only when C1 is /4
 
   const allBufs = []; // everything bufBytes made - destroy() releases the lot
@@ -1660,6 +1735,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     && (C1 % 4 === 0) && (C2 % 4 === 0) && (W8 % 2 === 0);
   const pToF32 = (needW4 || s2W4) ? pipe(WGSL_TO_F32) : null;
   const pPack4 = v4Tuned ? pipe(wgslPackW4V(C2, C2)) : null;
+  const pPackDeconv = deconvV2 ? pipe(wgslPackDeconvW(C2, 5)) : null;
   const pPack4s2 = s2V4 ? pipe(wgslPackW4V(C1, C2)) : null;
   // ALL weight conversions record into one encoder and go out in ONE submit
   // (convFlush below) - the old one-submit-per-tensor pattern cost ~60 driver
@@ -1721,6 +1797,14 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     const n = man[name].shape.reduce((a, b) => a * b, 1);
     const packed = bufBytes(n * 4);
     convDispatch(pPack4s2, half, packed, n / 4);
+    convRetire.push(half);
+    return packed;
+  };
+  // ★ 2.2.25（P4-A S3'）：deconv v2 权重打包（布局 [ci][kb][2] vec4<f32>）
+  const deconvPack = (name) => {
+    const half = convW(name);
+    const packed = bufBytes(C2 * 16 * 8 * 4); // CI*16 个 (vec4, vec4)
+    convDispatch(pPackDeconv, half, packed, C2 * 16);
     convRetire.push(half);
     return packed;
   };
@@ -1838,7 +1922,9 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     pipeAsync(useF16
       ? convGen(C2, C2, W16, H16, W16, H16, true, convTune)
       : wgslConv(C2, C2, W16, H16, W16, H16, 1, true, false)),
-    pipeAsync(wgslDeconv(C2, 5, W16, H16, W8, H8, useF16, direct)),
+    pipeAsync(deconvV2
+      ? wgslDeconvV2(C2, 5, W16, H16, W8, H8)
+      : wgslDeconv(C2, 5, W16, H16, W8, H8, useF16, direct)),
     pipeAsync(textureOutput
       ? (direct ? wgslFlowOutTexDirect(w, h, staticGuard, refi) : wgslFlowOutTex(w, h, staticGuard, refi))
       : wgslFlowOut(w, h)),
@@ -2049,13 +2135,17 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
   const bgDeconv = direct
     ? device.createBindGroup({ layout: pDeconv.getBindGroupLayout(0), entries: [
         { binding: 0, resource: { buffer: f16out } },
-        { binding: 1, resource: { buffer: convW('block0.lastconv.weight') } },
+        { binding: 1, resource: { buffer: deconvV2 ? deconvPack('block0.lastconv.weight')
+          : convW('block0.lastconv.weight') } },
         { binding: 2, resource: { buffer: wbuf['block0.lastconv.bias'] } },
         { binding: 3, resource: t8fV }, { binding: 4, resource: t8mV }] })
     : bg(pDeconv, [f16out, convW('block0.lastconv.weight'), wbuf['block0.lastconv.bias'], tmp8]);
   const bgFlow = textureOutput ? null : bg(pFlow, [tmp8, imgs, outp]);
 
   const gx = (n) => Math.ceil(n / WG);
+  // deconv v2 的 16×8 输出 tile（每线程 1 像素）；旧内核 8×8
+  const dvX = deconvV2 ? Math.ceil(W8 / 16) : gx(W8);
+  const dvY = deconvV2 ? Math.ceil(H8 / 8) : gx(H8);
   // direct flowout runs 16x8 (128 threads): the pure-bandwidth full-res pass
   // hides memory latency better than the 64-thread square on Ada
   const fgx = direct ? Math.ceil(w / 16) : gx(w);
@@ -2084,7 +2174,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
       ['conv0a', pConv0a, bgConv0a, [gx(W8), gx(H8), Z0A]],
       ['conv0b', pConv0b, bgConv0b, [c0bX, c0bY, c0bZ]],
       ...bgB.map(({ p, g }, i) => [`convB${i}`, p, g, [cbX, cbY, cbZ]]),
-      ['deconv', pDeconv, bgDeconv, [gx(W8), gx(H8), 1]],
+      ['deconv', pDeconv, bgDeconv, [dvX, dvY, 1]],
       ['flow', pFlow, bgFlow, [gx(w), gx(h), 1]],
     ];
     const qs = device.createQuerySet({ type: 'timestamp', count: stages.length * 2 });
@@ -2132,7 +2222,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     if (pFilm) st('film', (p) => { p.setPipeline(pFilm); p.setBindGroup(0, bgFilm); p.dispatchWorkgroups(Math.ceil((C2 * H16 * W16) / 256)); });
     st('cb6', (p) => { p.setPipeline(bgB[6].p); p.setBindGroup(0, bgB[6].g); p.dispatchWorkgroups(cbX, cbY, cbZ); });
     st('cb7', (p) => { p.setPipeline(bgB[7].p); p.setBindGroup(0, bgB[7].g); p.dispatchWorkgroups(cbX, cbY, cbZ); });
-    st('deconv', (p) => { p.setPipeline(pDeconv); p.setBindGroup(0, bgDeconv); p.dispatchWorkgroups(gx(W8), gx(H8)); });
+    st('deconv', (p) => { p.setPipeline(pDeconv); p.setBindGroup(0, bgDeconv); p.dispatchWorkgroups(dvX, dvY); });
     if (refi) {
       st('rprep', (p) => { p.setPipeline(pRPrep); p.setBindGroup(0, bgRPrep); p.setBindGroup(1, tp.rprepTex); p.dispatchWorkgroups(gx(RW4), gx(RH4)); });
       if (rSparse) {
@@ -2194,7 +2284,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     for (const { p, g } of bgB) {
       pass2.setPipeline(p); pass2.setBindGroup(0, g); pass2.dispatchWorkgroups(cbX, cbY, cbZ);
     }
-    pass2.setPipeline(pDeconv); pass2.setBindGroup(0, bgDeconv); pass2.dispatchWorkgroups(gx(W8), gx(H8));
+    pass2.setPipeline(pDeconv); pass2.setBindGroup(0, bgDeconv); pass2.dispatchWorkgroups(dvX, dvY);
     pass2.setPipeline(pFlow); pass2.setBindGroup(0, bgFlow); pass2.dispatchWorkgroups(gx(w), gx(h));
     pass2.end();
     enc.copyBufferToBuffer(outp, 0, staging, 0, w * h * 4);
@@ -2245,7 +2335,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
       for (const { p, g } of bgB) {
         pass2.setPipeline(p); pass2.setBindGroup(0, g); pass2.dispatchWorkgroups(cbX, cbY, cbZ);
       }
-      pass2.setPipeline(pDeconv); pass2.setBindGroup(0, bgDeconv); pass2.dispatchWorkgroups(gx(W8), gx(H8));
+      pass2.setPipeline(pDeconv); pass2.setBindGroup(0, bgDeconv); pass2.dispatchWorkgroups(dvX, dvY);
       pass2.setPipeline(pFlow);
       pass2.setBindGroup(0, textureOutput ? flowBgFor(outTexs[i]) : bgFlow);
       if (direct) pass2.setBindGroup(1, tbg.flowTex);
@@ -2357,7 +2447,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
       }
       pass.setPipeline(bgB[6].p); pass.setBindGroup(0, bgB6s.length ? bgB6s[ph] : bgB[6].g); pass.dispatchWorkgroups(cbX, cbY, cbZ);
       pass.setPipeline(bgB[7].p); pass.setBindGroup(0, bgB[7].g); pass.dispatchWorkgroups(cbX, cbY, cbZ);
-      pass.setPipeline(pDeconv); pass.setBindGroup(0, bgDeconv); pass.dispatchWorkgroups(gx(W8), gx(H8));
+      pass.setPipeline(pDeconv); pass.setBindGroup(0, bgDeconv); pass.dispatchWorkgroups(dvX, dvY);
       if (pStat) { // static-scene probe: max |flow| of THIS mid, read back for the NEXT
         pass.setPipeline(pStat); pass.setBindGroup(0, bgStat);
         pass.dispatchWorkgroups(Math.ceil(W8 / 64), Math.ceil(H8 / 64));
@@ -2404,7 +2494,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     for (const { p, g } of bgB) {
       pass2.setPipeline(p); pass2.setBindGroup(0, g); pass2.dispatchWorkgroups(cbX, cbY, cbZ);
     }
-    pass2.setPipeline(pDeconv); pass2.setBindGroup(0, bgDeconv); pass2.dispatchWorkgroups(gx(W8), gx(H8));
+    pass2.setPipeline(pDeconv); pass2.setBindGroup(0, bgDeconv); pass2.dispatchWorkgroups(dvX, dvY);
     pass2.setPipeline(pFlow); pass2.setBindGroup(0, flowBgFor(outTex));
     pass2.setBindGroup(1, curPrep.flowTex); // direct warp sources (runT implies texture in+out)
     pass2.dispatchWorkgroups(fgx, fgy);
