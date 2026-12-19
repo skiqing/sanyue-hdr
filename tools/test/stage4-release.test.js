@@ -218,17 +218,31 @@ test('2.2.0：帧率未测量不假降级；低帧率源按真实帧间隔判定
   assert.ok(/装得进帧间隔，保持全速/.test(src), '低帧率装得进帧间隔的注释口径');
 });
 
-test('2.2.0：慢 GPU 自适应输入阶梯（720p→480p→360p，最后一级才降级）', () => {
+test('2.2.26→2.2.27：慢 GPU 自适应质量档（画质档定基准，档位回滞 + 冷却）', () => {
   const src = readSrc('src/content/video.js');
-  assert.ok(/const TIER_MULT = \[1, 2 \/ 3, 1 \/ 2\];/.test(src), '三级系数 720p/480p/360p');
-  assert.ok(/factor \*= TIER_MULT\[this\._rifeTierIdx \|\| 0\];/.test(src), 'tier 系数乘进输入尺寸');
+  assert.ok(/const TIER_MULT = \[1, 2 \/ 3, 1 \/ 2, 1 \/ 3\];/.test(src), '四级系数 720p/480p/360p/240p');
+  assert.ok(/TIER_MULT\[Math\.min\(idx, TIER_MULT\.length - 1\)\]/.test(src),
+    'tier 系数乘进输入尺寸（越界封顶；-1=原生不乘）');
   assert.ok(/_stepRifeTier\(fps, budget, mid,/.test(src), '超标走阶梯而非直接降级');
-  assert.ok(/\(this\._rifeTierIdx \|\| 0\) >= 2\) \{/.test(src), '最后一级才真降级');
+  assert.ok(/\(this\._rifeTierIdx \|\| 0\) >= TIER_MULT\.length - 1\) \{/.test(src), '最后一级才真降级');
   assert.ok(/this\._rifeTierIdx = \(this\._rifeTierIdx \|\| 0\) \+ 1;/.test(src), '降一级');
   assert.ok(/this\._rifeMidTex = null;[\s\S]{0,80}旧 mid/.test(src),
     '降级输入时作废旧 mid（按旧尺寸采样会错位）');
-  assert.ok(/输入升回/.test(src), '余量充足逐级升回');
+  assert.ok(/'升回 '/.test(src) && /_rifeOnTierChange\('up'\)/.test(src), '余量充足逐级升回');
   assert.ok(/this\._rifeTierIdx = 0;/.test(src), 'tier 参与重置（换设置/换源）');
+  // ★ 2.2.26：回滞与冷却
+  assert.ok(/this\._rifeTierUpStreak >= 3/.test(src), '升档需连续 3 个余量窗口');
+  assert.ok(/this\._rifeTierCooldownUntil = performance\.now\(\) \+ 3000;/.test(src), '换档后 3s 冷却');
+  assert.ok(/_rifeTierDownStreak >= 2/.test(src), '低帧率降档需连续 2 个超标窗口');
+  assert.ok(/_rifeOnTierChange\(/.test(src), '档位变更走公共路径（预热 + 状态作废）');
+  assert.ok(/R\.prewarm\(this\.device, f\.texW, f\.texH\)/.test(src), '切档后台预热新网格（跨档调优继承）');
+  // ★ 2.2.32 暂停/恢复拖影修复锚点
+  assert.ok(/this\._rifeResumePending = true;/.test(src), 'play/seek 显式标记跨暂停不连续');
+  assert.ok(/this\._rifeResumePending \|\| \(prevAt > 0/.test(src),
+    'gap 检测用标志 OR 时间阈值兜底（短暂停也必清跨帧状态）');
+  assert.ok(/this\._rifePausedDrawAt = now;/.test(src), '暂停期低频定格重绘节流');
+  assert.ok(/return this\._rifeMidTex \|\| \(\(this\._rifeHasPrev/.test(src),
+    '暂停绘制冻结在最后 mid（不走实时路径画黑帧）');
 });
 
 test('2.2.0：tier 降档画面异常 —— 拷贝落内容区 + UV 修正每帧应用', () => {
@@ -239,8 +253,9 @@ test('2.2.0：tier 降档画面异常 —— 拷贝落内容区 + UV 修正每�
   // 蓝框裁剪即此因）；UV 双轴修正必须每帧应用（布局函数只在画布尺寸变化
   // 时重跑，tier 升降不触发 —— 旧实现 UV 停在旧档系数，升回 720p 后画面
   // 横向压缩 + 偏移）。
-  assert.ok(/this\._rifeContentW = factor < 1 \? Math\.floor\(w \* factor\) : w;/.test(src),
-    '内容宽按 factor 计算');
+  assert.ok(/this\._rifeContentW = f\.contentW;/.test(src)
+    && /contentW: factor < 1 \? Math\.floor\(w \* factor\) : w,/.test(src),
+    '内容宽按 factor 计算（_rifeFactorFor 统一产出）');
   assert.ok(/const cw = down \? \(this\._rifeContentW \|\| w\) : w;/.test(src)
     && /const ch = down \? \(this\._rifeContentH \|\| h\) : h;/.test(src)
     && /this\._rifeInputWriteUbo\(ubo, cw, ch,/.test(src),
@@ -317,8 +332,8 @@ test('P1-8 回归：RIFE 16 对齐补齐（1080p 不再静默不生成）', () =
   //   修复：纹理补齐到 ceil(h/16)*16，底部经 external copy 的 sourceRect
   //   拉伸最后一行补齐（纹理间 copy 在不同 Chrome/Dawn 版本校验不一致）。
   const src = readSrc('src/content/video.js');
-  const at = src.indexOf('_ensureRifeTextures(w, h) {');
-  assert.ok(at >= 0, '缺少 _ensureRifeTextures');
+  const at = src.indexOf('_rifeFactorFor(w, h) {');
+  assert.ok(at >= 0, '缺少 _rifeFactorFor');
   const body = src.slice(at, src.indexOf('\n  }', at) + 3);
   // 2.1：系数 factor 参与补齐（rifeDownscale 时纹理尺寸是 内容×factor 再补齐）
   assert.ok(/Math\.ceil\(w \* factor \/ 16\) \* 16/.test(body)
@@ -521,15 +536,80 @@ test('静态早退：探针每 2 帧采样（full 模式每次），决策由 ri
     '读回挂在完成回调上（mapAsync 自带队列同步）');
 });
 
-test('P2-4：源长边 >1440 强制 720p 输入（4K 拷贝带宽上限）', () => {
+test('P2-4→2.2.28：画质档决定基准系数（1080p 档 >1080 源基准 1080p、720p 档锁 720p，原画直喂）', () => {
   const src = readSrc('src/content/video.js');
-  const at = src.indexOf('_ensureRifeTextures(w, h) {');
-  assert.ok(at >= 0, '缺少 _ensureRifeTextures');
+  // 2.2.26：系数计算抽成 _rifeFactorFor（自适应质量档与基准档共用），
+  //   2.2.27：再按画质档（rifeQualityMode）分基准 —— _ensureRifeTextures 委托它
+  const at = src.indexOf('_rifeFactorFor(w, h) {');
+  assert.ok(at >= 0, '缺少 _rifeFactorFor');
   const body = src.slice(at, src.indexOf('\n  }', at) + 3);
-  assert.ok(/longEdge > 1440/.test(body), '长边 >1440（2K/4K）强制降采样');
-  assert.ok(/else if \(this\.settings\?\.rifeDownscale === true && longEdge > 720\)/.test(body),
-    '开关只影响 1080p 档（≤1440）');
-  assert.ok(/Math\.min\(1280 \/ w, 720 \/ h\)/.test(body), '目标真 720p（fit 进 1280×720）');
+  assert.ok(/rifeQualityMode \|\| '1080p'/.test(body), '画质档枚举（缺省 1080p）');
+  assert.ok(/mode === 'original'/.test(body), '原画档：不做降采样');
+  assert.ok(/mode === '1080p'/.test(body) && /longEdge > 1080/.test(body),
+    '1080p 档：>1080 源基准降采样');
+  assert.ok(/Math\.min\(1920 \/ w, 1080 \/ h\)/.test(body), '1080p 档目标真 1080p（fit 进 1920×1080）');
+  assert.ok(/else if \(longEdge > 720\)/.test(body),
+    '720p 档（else 分支）：>720 源基准降采样');
+  assert.ok(/Math\.min\(1280 \/ w, 720 \/ h\)/.test(body), '720p 档目标真 720p（fit 进 1280×720）');
+  // ★ 2.2.30 修复锚点：基准系数必须 clamp ≤1 —— 长边介于基准与框之间的源
+  //   （如 720p 源在 1080p 档）会被 min(w框/w, h框/h) 算出 >1 的上采样，纹理
+  //   放大但 contentW/contentH 仍按源尺寸填 → padding 黑边污染 flow → 抖动
+  assert.ok(/Math\.min\(1, Math\.min\(1920 \/ w, 1080 \/ h\)\)/.test(body),
+    '1080p 档基准系数 clamp ≤1（防 720p/810p 源上采样）');
+  assert.ok(/Math\.min\(1, Math\.min\(1280 \/ w, 720 \/ h\)\)/.test(body),
+    '720p 档基准系数 clamp ≤1（防 540p 源上采样）');
+  // ★ 2.2.31 修复锚点：1080p 档 floorIdx=0（不得留 -1）—— idx=-1 与 0 系数相同
+  //   是空转档，0→-1 会触发 _rifeOnTierChange 清空 mid/槽位 → 无谓卡顿
+  assert.ok(/floorIdx = 0;\s*\n\s*\}\s*\n\s*\}\s*else if \(longEdge > 720\)/.test(body),
+    '1080p 档下限收紧到基准档 0（不留空转 -1 触发状态清空）');
+  assert.ok(/TIER_MULT\[Math\.min\(idx, TIER_MULT\.length - 1\)\]/.test(body),
+    '2.2.26/27：质量档系数叠乘在基准档之上（自适应档继承基准降采样）');
+  const ensureAt = src.indexOf('_ensureRifeTextures(w, h) {');
+  assert.ok(ensureAt >= 0 && /const f = this\._rifeFactorFor\(w, h\);/.test(
+    src.slice(ensureAt, src.indexOf('\n  }', ensureAt))),
+    '_ensureRifeTextures 必须委托 _rifeFactorFor（防两处系数计算分叉）');
+});
+
+test('2.2.29：线性光 flow 估计（#2-B）—— prep shader 按 flag 解码，选项全链路贯通', () => {
+  const rtSrc = readSrc('src/content/rife-rt.js');
+  // s2l 解码函数（分段 sRGB 曲线）+ 四个 prep 生成器都带 lin 参数
+  assert.ok(/fn s2l\(c: vec3<f32>\) -> vec3<f32>/.test(rtSrc), 's2l 解码函数存在');
+  assert.ok(/pow\(\(c \+ vec3<f32>\(0\.055\)\) \/ vec3<f32>\(1\.055\), vec3<f32>\(2\.4\)\)/.test(rtSrc),
+    's2l 用标准 sRGB→linear 曲线（gamma 2.4 段）');
+  for (const fn of ['wgslPrepFull', 'wgslPrepQuarter', 'wgslPrepFullTex', 'wgslPrepQuarterTex', 'wgslPrepQuarterTex6']) {
+    assert.ok(new RegExp('function ' + fn + '\\([^)]*lin').test(rtSrc), fn + ' 带 lin 参数');
+    assert.ok(new RegExp(fn + '\\([^)]*linearFlow').test(rtSrc) || /linearFlow/.test(rtSrc),
+      fn + ' 接线处存在');
+  }
+  // flag on 时 emit s2l、off 时不 emit（shader 文本分叉 → 管线隔离）
+  assert.ok(/\$\{lin \? WGSL_S2L : ''\}/.test(rtSrc), 'lin 片段按 flag emit');
+  assert.ok(/let d0 = s2l\(c0\); let d1 = s2l\(c1\)/.test(rtSrc), 'RGB 平面解码点（timestep 不碰）');
+  // createRT option + 返回暴露 + rife.js 读 dataset 标志并扩 RT/tune 缓存 key
+  assert.ok(/linearFlow = false \}\)/.test(rtSrc), 'createRT linearFlow option（默认关）');
+  assert.ok(/pollStaticRaw, stats, linearFlow/.test(rtSrc), 'linearFlow 暴露给诊断');
+  const rifeSrc = readSrc('src/content/rife.js');
+  assert.ok(/dataset\?\.rifeLinearFlow/.test(rifeSrc) || /dataset\.rifeLinearFlow/.test(rifeSrc),
+    'rife.js 读 dataset.rifeLinearFlow 标志');
+  assert.ok(/\+ \(lin \? ':lin' : ''\)/.test(rifeSrc), 'RT 缓存 key 按 flag 分叉');
+  // ★ 2.2.31 修复锚点：RT 缓存 key 必须同源 —— findReadyRT(isReady)/getRuntimeInfo
+  //   也要带 ':lin' 后缀（旧实现仍用无后缀 key → isReady 永远 false → RIFE 停在
+  //   warming 不生成 → 退回实时源帧出现规律性抖动）
+  assert.ok(/function rtCacheKey\(w, h\)/.test(rifeSrc), 'RT 缓存 key 统一入口存在');
+  assert.ok(/const key = rtCacheKey\(w, h\);/.test(rifeSrc), 'findReadyRT 用统一 key（不丢 :lin 后缀）');
+  const frAt = rifeSrc.indexOf('function findReadyRT(');
+  assert.ok(frAt >= 0 && /const key = rtCacheKey\(w, h\);/.test(rifeSrc.slice(frAt, frAt + 300)),
+    'findReadyRT 与 ensureRT 同 key 口径');
+  const grAt = rifeSrc.indexOf('function getRuntimeInfo(');
+  assert.ok(grAt >= 0 && /const key = rtCacheKey\(w, h\);/.test(rifeSrc.slice(grAt, grAt + 800)),
+    'getRuntimeInfo 与 ensureRT 同 key 口径');
+  assert.ok(/\(lin \? '\|lin' : ''\)/.test(rifeSrc), 'tune 缓存 key 按 flag 分叉');
+  assert.ok(/linearFlow: lin/.test(rifeSrc), 'createRT 收到 linearFlow');
+  // video.js：设置同步 dataset 标志 + 变化作废在途状态
+  const vSrc = readSrc('src/content/video.js');
+  assert.ok(/dataset\.rifeLinearFlow = settings\.rifeLinearFlow \? '1' : ''/.test(vSrc),
+    'updateSettings 同步 dataset 标志');
+  assert.ok(/prev\.rifeLinearFlow !== settings\.rifeLinearFlow\) this\._resetRifeState/.test(vSrc),
+    '开关变化作废在途 RIFE 状态（新 shader 管线生效）');
 });
 
 test('Phase 2 可选：静态全图挂起（10 次迟滞进入 + 每 6 帧刷新统计）', () => {

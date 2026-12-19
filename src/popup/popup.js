@@ -189,7 +189,8 @@
     // ★ 阶段 4：帧插值
     frameInterpolation: document.getElementById('frame-interpolation'),
     frameInterpStatus: document.getElementById('frame-interp-status'),
-    rifeDownscale: document.getElementById('rife-downscale'),
+    rifeQualityMode: document.getElementById('rife-quality-mode'),
+    rifeLinearFlow: document.getElementById('rife-linear-flow'),
     rifeMultiplier: document.getElementById('rife-multiplier'),
     rifeMultiplierValue: document.getElementById('rife-multiplier-value'),
     rifeFollowRefresh: document.getElementById('rife-follow-refresh'),
@@ -469,7 +470,7 @@
       const rifeIdx = HDRSettings.FRAME_INTERPOLATION_MODES.indexOf('rife');
       if (rifeIdx >= 0) settings.frameInterpolation = rifeIdx;
     }
-    if (wantDownscale) settings.rifeDownscale = true;
+    if (wantDownscale) settings.rifeQualityMode = '720p';
 
     render();
 
@@ -508,7 +509,7 @@
       if (result.next.capturePath === 'auto') {
         text += ' · ' + t('applyRecommendedGreenBandHint', '若出现逐帧闪烁或顶部绿边：取帧改 2D 快照');
       }
-      // ★ 2.1+：RIFE 附加项生效提示
+      // ★ 2.1+→2.2.27：RIFE 附加项生效提示
       if (wantRife) {
         text += ' · ' + t('applyRecommendedRifeOn', '已开启 RIFE 帧插值');
         if (wantDownscale) text += '（720p）';
@@ -699,7 +700,9 @@
         === HDRSettings.FRAME_INTERPOLATION_MODES.indexOf('rife');
     }
     if (el.recommendedRifeDownscale) {
-      el.recommendedRifeDownscale.checked = settings.rifeDownscale !== false;
+      // ★ 2.2.27→2.2.28：附加项语义 = 「应用后 RIFE 画质为 720p」—— 当前已是
+      //   720p 则勾上（幂等）；其余档位不勾（推荐只动弱卡场景）
+      el.recommendedRifeDownscale.checked = settings.rifeQualityMode === '720p';
     }
     clearRecommendedErrors();
     updateRecommendedPreview();
@@ -1123,9 +1126,13 @@
     el.frameInterpolation.value = enumValue(HDRSettings.FRAME_INTERPOLATION_MODES, settings.frameInterpolation);
     el.frameInterpStatus.textContent = '';
     el.frameInterpStatus.hidden = true;
-    // ★ 2.1：RIFE 降采样开关（仅 rife 模式有意义，blend/off 下置灰不隐藏）
-    el.rifeDownscale.checked = settings.rifeDownscale === true;
-    el.rifeDownscale.disabled = settings.frameInterpolation < 2;
+    // ★ 2.1→2.2.28：RIFE 画质档（原画/1080p/720p；仅 rife 模式有意义，
+    //   blend/off 下置灰不隐藏）
+    el.rifeQualityMode.value = settings.rifeQualityMode;
+    el.rifeQualityMode.disabled = settings.frameInterpolation < 2;
+    // ★ 2.2.29：线性光 flow 估计（仅 rife 模式有意义）
+    el.rifeLinearFlow.checked = !!settings.rifeLinearFlow;
+    el.rifeLinearFlow.disabled = settings.frameInterpolation < 2;
     // ★ 2.2.8：RIFE 插帧倍率（仅 rife 模式有意义）
     el.rifeMultiplier.value = settings.rifeMultiplier;
     el.rifeMultiplierValue.textContent = settings.rifeMultiplier + '×';
@@ -1738,10 +1745,23 @@
     // ★ 阶段 4：帧插值
     el.frameInterpolation.addEventListener('change', () => {
       settings.frameInterpolation = enumIndex(HDRSettings.FRAME_INTERPOLATION_MODES, el.frameInterpolation.value);
-      el.rifeDownscale.disabled = settings.frameInterpolation < 2;
+      el.rifeQualityMode.disabled = settings.frameInterpolation < 2;
+      el.rifeLinearFlow.disabled = settings.frameInterpolation < 2;
       el.rifeMultiplier.disabled = settings.frameInterpolation < 2;
       el.rifeFollowRefresh.disabled = settings.frameInterpolation < 2;
       el.rifeMaxFps.disabled = settings.frameInterpolation < 2 || settings.rifeFollowRefresh === true;
+      markDirty();
+    });
+
+    // ★ 2.1→2.2.28：RIFE 画质档（original/1080p/720p 白名单由 schema 兜底）
+    el.rifeQualityMode.addEventListener('change', () => {
+      settings.rifeQualityMode = el.rifeQualityMode.value;
+      markDirty();
+    });
+
+    // ★ 2.2.29：线性光 flow 估计（布尔白名单由 schema 兜底）
+    el.rifeLinearFlow.addEventListener('change', () => {
+      settings.rifeLinearFlow = el.rifeLinearFlow.checked;
       markDirty();
     });
 
@@ -1766,12 +1786,6 @@
     el.rifeMaxFps.addEventListener('input', () => {
       settings.rifeMaxFps = Math.round(parseFloat(el.rifeMaxFps.value));
       el.rifeMaxFpsValue.textContent = settings.rifeMaxFps + ' fps';
-      markDirty();
-    });
-
-    // ★ 2.1：RIFE 降采样开关
-    el.rifeDownscale.addEventListener('change', () => {
-      settings.rifeDownscale = el.rifeDownscale.checked;
       markDirty();
     });
 

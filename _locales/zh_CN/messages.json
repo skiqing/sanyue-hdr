@@ -228,103 +228,95 @@
       "message": "源噪声 {score}（p90 {p90}）→ 去噪 {strength}"
    },
    "ditherEnabled": {
-      "description": "Quality (1.3.34) \u2014 ditherEnabled",
+      "description": "Quality (1.3.34) — ditherEnabled",
       "message": "输出抖动"
    },
    "ditherEnabledDesc": {
-      "description": "Quality (1.3.34) \u2014 ditherEnabledDesc",
+      "description": "Quality (1.3.34) — ditherEnabledDesc",
       "message": "写入 8bit 画布前加蓝噪声，打破色调映射产生的输出端台阶；16bit HDR 画布无操作"
    },
    "ditherVideoOnly": {
-      "description": "Quality (1.3.34) \u2014 ditherVideoOnly",
+      "description": "Quality (1.3.34) — ditherVideoOnly",
       "message": "仅视频：输出端附加对图片路径不生效"
    },
    "grainEnabled": {
-      "description": "Quality (1.3.34) \u2014 grainEnabled",
+      "description": "Quality (1.3.34) — grainEnabled",
       "message": "胶片颗粒"
    },
    "grainEnabledDesc": {
-      "description": "Quality (1.3.34) \u2014 grainEnabledDesc",
+      "description": "Quality (1.3.34) — grainEnabledDesc",
       "message": "默认关闭。叠加低幅颗粒补回质感、掩盖残余量化噪声；干净片源建议保持关闭"
    },
    "grainVideoOnly": {
-      "description": "Quality (1.3.34) \u2014 grainVideoOnly",
+      "description": "Quality (1.3.34) — grainVideoOnly",
       "message": "仅视频：一次性渲染的图片没有时基，颗粒不游动，效果接近噪声"
    },
    "grainAmountLabel": {
-      "description": "Quality (1.3.34) \u2014 grainAmountLabel",
+      "description": "Quality (1.3.34) — grainAmountLabel",
       "message": "颗粒幅度"
    },
    "grainAmountDesc": {
-      "description": "Quality (1.3.34) \u2014 grainAmountDesc",
+      "description": "Quality (1.3.34) — grainAmountDesc",
       "message": "0–0.50（编码空间幅度）。推荐 **0.15**：中间调约 ±4 码值，质感可见但不过噪"
    },
    "grainScaleLabel": {
-      "description": "Quality (1.3.34) \u2014 grainScaleLabel",
+      "description": "Quality (1.3.34) — grainScaleLabel",
       "message": "颗粒粗细"
    },
    "grainScaleDesc": {
-      "description": "Quality (1.3.34) \u2014 grainScaleDesc",
+      "description": "Quality (1.3.34) — grainScaleDesc",
       "message": "8–64（噪声纹素 : 输出像素）。越大颗粒越粗；推荐 **32**（约等于一个输出像素一粒）"
    },
    "frameInterpolationLabel": {
-      "description": "Quality (2.1 Stage 4) \u2014 frameInterpolationLabel",
+      "description": "Quality (2.1 Stage 4) — frameInterpolationLabel",
       "message": "帧插值"
    },
    "frameInterpolationDesc": {
-      "description": "Quality (2.1 Stage 4) \u2014 frameInterpolationDesc",
+      "description": "Quality (2.1 Stage 4) — frameInterpolationDesc",
       "message": "默认关闭。**blend**：帧混合（免费，无真运动；运动/切镜区域自动取当前帧，避免叠帧重影）；**rife**：RIFE 神经插帧（需 Chrome 121+，核显自动降级）"
    },
    "frameInterpOff": {
-      "description": "Quality (2.1 Stage 4) \u2014 frameInterpOff",
+      "description": "Quality (2.1 Stage 4) — frameInterpOff",
       "message": "关闭（默认）"
    },
    "frameInterpBlend": {
-      "description": "Quality (2.1 Stage 4) \u2014 frameInterpBlend",
+      "description": "Quality (2.1 Stage 4) — frameInterpBlend",
       "message": "帧混合"
    },
    "frameInterpRife": {
-      "description": "Quality (2.1 Stage 4) \u2014 frameInterpRife",
+      "description": "Quality (2.1 Stage 4) — frameInterpRife",
       "message": "RIFE 神经插帧"
    },
    "frameInterpStatus": {
-      "description": "Quality (2.1 Stage 4) \u2014 frameInterpStatus",
+      "description": "Quality (2.1 Stage 4) — frameInterpStatus",
       "message": "状态"
    },
-   "rifeDownscaleLabel": {
-      "description": "Quality (2.1 Stage 4) \u2014 rifeDownscaleLabel",
-      "message": "RIFE 降至 720p（省算力）"
-   },
-   "rifeDownscaleDesc": {
-      "description": "Quality (2.1 Stage 4) \u2014 rifeDownscaleDesc",
-      "message": "仅 rife 模式生效：1080p 及以上源先降到 720p 再喂 RIFE（算力约省一半以上），主管线仍按原分辨率渲染，代价是细节略软；≤720p 源不降"
-   },
    "rifeMaxFpsLabel": {
-      "description": "Quality (2.1 Stage 4) \u2014 rifeMaxFpsLabel",
+      "description": "Quality (2.1 Stage 4) — rifeMaxFpsLabel",
       "message": "RIFE 最高帧率（手动）"
    },
    "rifeMaxFpsDesc": {
-      "description": "Quality (2.1 Stage 4) \u2014 rifeMaxFpsDesc",
+      "description": "Quality (2.1 Stage 4) — rifeMaxFpsDesc",
       "message": "仅关闭「跟随屏幕刷新率」时生效：插帧输出帧率上限（输出 = min(源帧率×倍率, 该值)）；源帧率达到该值后不再插帧"
    },
    "rifeFollowRefreshLabel": {
-      "description": "Quality (2.2.15 Stage 4) \u2014 rifeFollowRefreshLabel",
+      "description": "Quality (2.2.15 Stage 4) — rifeFollowRefreshLabel",
       "message": "跟随屏幕刷新率"
    },
    "rifeFollowRefreshDesc": {
-      "description": "Quality (2.2.15 Stage 4) \u2014 rifeFollowRefreshDesc",
+      "description": "Quality (2.2.15 Stage 4) — rifeFollowRefreshDesc",
       "message": "推荐开启：按实测屏幕刷新率决定输出上限（60Hz 屏仍为 60fps；120/144Hz 屏可到 120/144fps，并按能整除刷新率的整数分频对齐）；源帧率×倍率不足时不会凭空加帧。关闭后用下方手动上限"
    },
    "rifeFollowAutoValue": {
-      "description": "Quality (2.2.15 Stage 4) \u2014 rifeFollowAutoValue",
+      "description": "Quality (2.2.15 Stage 4) — rifeFollowAutoValue",
       "message": "自动（跟随刷新率）"
    },
    "rifeMultiplierLabel": {
-      "description": "Quality (2.2.8 Stage 4) \u2014 rifeMultiplierLabel",
+      "description": "Quality (2.2.8 Stage 4) — rifeMultiplierLabel",
       "message": "RIFE 插帧倍率"
    },
    "rifeMultiplierDesc": {
-      "description": "Quality (2.2.8 Stage 4) \u2014 rifeMultiplierDesc",
+      "description": "Quality (2.2.8 Stage 4) — rifeMultiplierDesc",
       "message": "仅 rife 模式生效：每对源帧按倍率生成中间帧（2× / 3× / 4×），并受最高帧率上限约束；输出低于屏幕呈现帧率且不能整除时自动抬到不超上限的最小整数分频（如 24fps×2 在 60Hz 屏上按 60fps 输出）"
    },
    "shaderInitFailed": {
@@ -512,12 +504,12 @@
       "message": "应用推荐设置时直接把帧插值切到 RIFE 模式（关闭则保持当前帧插值设置不变）"
    },
    "recommendedRifeDownscale": {
-      "description": "Recommendation dialog: RIFE 720p downscale (2.1+)",
-      "message": "RIFE 降至 720p（省算力）"
+      "description": "Quality (2.2.28) — recommendedRifeDownscale",
+      "message": "RIFE 画质设为「720p」"
    },
    "recommendedRifeDownscaleHint": {
-      "description": "Recommendation dialog: RIFE downscale hint (2.1+)",
-      "message": "RIFE 输入降到 720p 再补帧，1080p 源也能流畅（仅 RIFE 模式生效）"
+      "description": "Quality (2.2.28) — recommendedRifeDownscaleHint",
+      "message": "应用推荐设置时把 RIFE 画质档切到「720p」（长边 >720 的源锁定 720p 且只降不升，弱卡首选；仅 RIFE 模式生效）"
    },
    "applyRecommendedRifeOn": {
       "description": "Recommendation done: RIFE enabled (2.1+)",
@@ -1526,5 +1518,33 @@
    "diagStageLayersSkipped": {
       "description": "Diagnostics pipeline stages (2.2.21)",
       "message": "（分层合成未执行）"
+   },
+   "rifeQualityModeLabel": {
+      "description": "Quality (2.2.28) — rifeQualityModeLabel",
+      "message": "RIFE 画质档"
+   },
+   "rifeQualityModeOriginal": {
+      "description": "Quality (2.2.28) — rifeQualityModeOriginal",
+      "message": "原画（源分辨率直喂，算力最高）"
+   },
+   "rifeQualityMode1080p": {
+      "description": "Quality (2.2.28) — rifeQualityMode1080p",
+      "message": "1080p（按 GPU 余量在 1080p–原分辨率间自适应）"
+   },
+   "rifeQualityMode720p": {
+      "description": "Quality (2.2.28) — rifeQualityMode720p",
+      "message": "720p（锁定 720p 基准，只降不升）"
+   },
+   "rifeQualityModeDesc": {
+      "description": "Quality (2.2.28) — rifeQualityModeDesc",
+      "message": "仅 rife 模式生效。「原画」：1080p/4K 源按源分辨率喂 RIFE（细节最好，弱卡会触发半速应急）；「1080p」（默认）：长边 >1080 的源先降到 1080p，GPU 余量充足时逐级升回、不足时自动降档；「720p」：长边 >720 的源锁定 720p 且只降不升，预算击穿立刻降 —— 帧率绝对优先"
+   },
+   "rifeLinearFlowLabel": {
+      "description": "Quality (2.2.29) — rifeLinearFlowLabel",
+      "message": "线性光 flow 估计"
+   },
+   "rifeLinearFlowDesc": {
+      "description": "Quality (2.2.29) — rifeLinearFlowDesc",
+      "message": "仅 rife 模式生效。flow 估计改在线性光上做：渐变场景（天空/阴影）的运动更匀速，flow 精度更高；中间帧编码不变，主管线零改动。渐变素材受益最大，噪声主导素材增益≈0"
    }
 }

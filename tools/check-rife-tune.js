@@ -114,7 +114,7 @@ window.__contentTex = (device, shift) => {
 };
 
 window.__outTex = (device) => device.createTexture({
-  size: [${W}, ${H}, 1], format: 'rgba8unorm',
+  size: [${W}, ${H}, 1], format: 'rgba16float', // ★ 2.2.26：mid 输出改 f16（与产品管线一致）
   usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING |
     GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
 });
@@ -134,7 +134,8 @@ window.__bench = async (device, runPair, tA, tB, out) => {
 };
 
 window.__readTex = async (device, tex) => {
-  const bpr = Math.ceil(${W} * 4 / 256) * 256;
+  // ★ 2.2.26：mid 输出改 rgba16float —— 8 bytes/px，按 half 解码回 0..255 Uint8Array
+  const bpr = Math.ceil(${W} * 8 / 256) * 256;
   const buf = device.createBuffer({ size: bpr * ${H}, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
   const enc = device.createCommandEncoder();
   enc.copyTextureToBuffer({ texture: tex }, { buffer: buf, bytesPerRow: bpr, rowsPerImage: ${H} }, [${W}, ${H}]);
@@ -142,9 +143,25 @@ window.__readTex = async (device, tex) => {
   await buf.mapAsync(GPUMapMode.READ);
   const arr = new Uint8Array(buf.getMappedRange().slice(0));
   buf.unmap(); buf.destroy();
-  // 紧凑化（bpr 已对齐 256，1280×4 恰好无 padding，这里仍按行拷贝以防分辨率改动）
   const out = new Uint8Array(${W} * ${H} * 4);
-  for (let y = 0; y < ${H}; y++) out.set(arr.subarray(y * bpr, y * bpr + ${W} * 4), y * ${W} * 4);
+  const halfToFloat = (h) => {
+    const sg = h < 0, e = (h & 0x7c00) >>> 10, f = h & 0x03ff;
+    let v;
+    if (e === 0) v = (f / 1024) * Math.pow(2, -14);
+    else if (e === 31) v = f ? NaN : Infinity;
+    else v = (1 + f / 1024) * Math.pow(2, e - 15);
+    return sg ? -v : v;
+  };
+  for (let y = 0; y < ${H}; y++) {
+    for (let x = 0; x < ${W}; x++) {
+      const b = y * bpr + x * 8;
+      const o = (y * ${W} + x) * 4;
+      out[o] = Math.max(0, Math.min(255, Math.round(halfToFloat((arr[b] | (arr[b + 1] << 8))) * 255)));
+      out[o + 1] = Math.max(0, Math.min(255, Math.round(halfToFloat((arr[b + 2] | (arr[b + 3] << 8))) * 255)));
+      out[o + 2] = Math.max(0, Math.min(255, Math.round(halfToFloat((arr[b + 4] | (arr[b + 5] << 8))) * 255)));
+      out[o + 3] = 255;
+    }
+  }
   return out;
 };
 

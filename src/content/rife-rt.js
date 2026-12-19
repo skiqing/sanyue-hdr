@@ -27,11 +27,23 @@ const texBgId = (t) => t.__rtBgId || (t.__rtBgId = ++texBgSeq);
 
 // NOTE: with layout:'auto' WebGPU strips unused bindings from the layout, so each
 // entry point gets its own shader with exactly the bindings it touches.
-function wgslPrepFull(W, H) {
+// ★ 2.2.29（#2-B）：sRGB→linear 解码片段。flag on 时 prep shader 在写
+//   imgs/xq 前对 RGB 平面解码——flow 估计在线性光上做（渐变区运动匀速），
+//   trunk 特征分布随之改变；flowout/refine 仍采样 sRGB 源纹理、mid 保持
+//   sRGB 编码（主管线契约不动）。timestep 通道不碰。
+const WGSL_S2L = `
+fn s2l(c: vec3<f32>) -> vec3<f32> {
+  return select(c / vec3<f32>(12.92),
+                pow((c + vec3<f32>(0.055)) / vec3<f32>(1.055), vec3<f32>(2.4)),
+                c > vec3<f32>(0.04045));
+}`;
+
+function wgslPrepFull(W, H, lin = false) {
   return /* wgsl */`
 @group(0) @binding(0) var<storage, read> rgba0: array<u32>;
 @group(0) @binding(1) var<storage, read> rgba1: array<u32>;
 @group(0) @binding(2) var<storage, read_write> imgs: array<f32>;  // [6,${H},${W}] b0 g0 r0 b1 g1 r1
+${lin ? WGSL_S2L : ''}
 
 @compute @workgroup_size(${WG}, ${WG})
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -40,13 +52,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let o = y * ${W} + x;
   let c0 = unpack4x8unorm(rgba0[o]).xyz;
   let c1 = unpack4x8unorm(rgba1[o]).xyz;
+  ${lin ? 'let d0 = s2l(c0); let d1 = s2l(c1);' : ''}
   let P = ${H * W};
-  imgs[o] = c0.z; imgs[P + o] = c0.y; imgs[2 * P + o] = c0.x;
-  imgs[3 * P + o] = c1.z; imgs[4 * P + o] = c1.y; imgs[5 * P + o] = c1.x;
+  imgs[o] = ${lin ? 'd0' : 'c0'}.z; imgs[P + o] = ${lin ? 'd0' : 'c0'}.y; imgs[2 * P + o] = ${lin ? 'd0' : 'c0'}.x;
+  imgs[3 * P + o] = ${lin ? 'd1' : 'c1'}.z; imgs[4 * P + o] = ${lin ? 'd1' : 'c1'}.y; imgs[5 * P + o] = ${lin ? 'd1' : 'c1'}.x;
 }`;
 }
 
-function wgslPrepQuarter(W, H, f16) {
+function wgslPrepQuarter(W, H, f16, lin = false) {
   const QW = W / 4, QH = H / 4;
   const T = f16 ? 'f16' : 'f32';
   return /* wgsl */`
@@ -55,10 +68,12 @@ ${f16 ? 'enable f16;' : ''}
 @group(0) @binding(1) var<storage, read> rgba1: array<u32>;
 @group(0) @binding(2) var<storage, read_write> xq: array<${T}>;    // [7,${QH},${QW}]
 @group(0) @binding(3) var<storage, read> tstep: array<f32>;       // [1] timestep
+${lin ? WGSL_S2L : ''}
 
 fn px(buf: i32, x: i32, y: i32) -> vec3<f32> {
   let v = select(rgba1[y * ${W} + x], rgba0[y * ${W} + x], buf == 0);
-  return unpack4x8unorm(v).xyz; // r,g,b in 0..1
+  let c = unpack4x8unorm(v).xyz; // r,g,b in 0..1
+  ${lin ? 'return s2l(c);' : 'return c;'}
 }
 
 fn sampleQ(buf: i32, sx: f32, sy: f32) -> vec3<f32> {
@@ -984,12 +999,13 @@ ${epi.join('\n')}
 // texture-input prep variants: the video frame lives in a GPU texture (uploaded via
 // copyExternalImageToTexture) and never touches the CPU; the sampler also does the
 // display->model resize for free. Sampling at texel centers == exact texel values.
-function wgslPrepFullTex(W, H) {
+function wgslPrepFullTex(W, H, lin = false) {
   return /* wgsl */`
 @group(0) @binding(0) var tex0: texture_2d<f32>;
 @group(0) @binding(1) var tex1: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
 @group(0) @binding(3) var<storage, read_write> imgs: array<f32>;  // [6,${H},${W}] BGR
+${lin ? WGSL_S2L : ''}
 
 @compute @workgroup_size(${WG}, ${WG})
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -998,14 +1014,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let uv = (vec2<f32>(f32(x), f32(y)) + 0.5) / vec2<f32>(${W}.0, ${H}.0);
   let c0 = textureSampleLevel(tex0, samp, uv, 0.0).rgb;
   let c1 = textureSampleLevel(tex1, samp, uv, 0.0).rgb;
+  ${lin ? 'let d0 = s2l(c0); let d1 = s2l(c1);' : ''}
   let o = y * ${W} + x;
   let P = ${H * W};
-  imgs[o] = c0.b; imgs[P + o] = c0.g; imgs[2 * P + o] = c0.r;
-  imgs[3 * P + o] = c1.b; imgs[4 * P + o] = c1.g; imgs[5 * P + o] = c1.r;
+  imgs[o] = ${lin ? 'd0' : 'c0'}.b; imgs[P + o] = ${lin ? 'd0' : 'c0'}.g; imgs[2 * P + o] = ${lin ? 'd0' : 'c0'}.r;
+  imgs[3 * P + o] = ${lin ? 'd1' : 'c1'}.b; imgs[4 * P + o] = ${lin ? 'd1' : 'c1'}.g; imgs[5 * P + o] = ${lin ? 'd1' : 'c1'}.r;
 }`;
 }
 
-function wgslPrepQuarterTex(W, H, f16) {
+function wgslPrepQuarterTex(W, H, f16, lin = false) {
   const QW = W / 4, QH = H / 4;
   const T = f16 ? 'f16' : 'f32';
   return /* wgsl */`
@@ -1015,6 +1032,7 @@ ${f16 ? 'enable f16;' : ''}
 @group(0) @binding(2) var samp: sampler;
 @group(0) @binding(3) var<storage, read_write> xq: array<${T}>;   // [7,${QH},${QW}]
 @group(0) @binding(4) var<storage, read> tstep: array<f32>;
+${lin ? WGSL_S2L : ''}
 
 @compute @workgroup_size(${WG}, ${WG})
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1024,16 +1042,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let uv = (vec2<f32>(f32(x), f32(y)) + 0.5) / vec2<f32>(${QW}.0, ${QH}.0);
   let c0 = textureSampleLevel(tex0, samp, uv, 0.0).rgb;
   let c1 = textureSampleLevel(tex1, samp, uv, 0.0).rgb;
+  ${lin ? 'let d0 = s2l(c0); let d1 = s2l(c1);' : ''}
   let o = y * ${QW} + x;
   let P = ${QH * QW};
-  xq[o] = ${T}(c0.b); xq[P + o] = ${T}(c0.g); xq[2 * P + o] = ${T}(c0.r);
-  xq[3 * P + o] = ${T}(c1.b); xq[4 * P + o] = ${T}(c1.g); xq[5 * P + o] = ${T}(c1.r);
+  xq[o] = ${T}(${lin ? 'd0' : 'c0'}.b); xq[P + o] = ${T}(${lin ? 'd0' : 'c0'}.g); xq[2 * P + o] = ${T}(${lin ? 'd0' : 'c0'}.r);
+  xq[3 * P + o] = ${T}(${lin ? 'd1' : 'c1'}.b); xq[4 * P + o] = ${T}(${lin ? 'd1' : 'c1'}.g); xq[5 * P + o] = ${T}(${lin ? 'd1' : 'c1'}.r);
   xq[6 * P + o] = ${T}(tstep[0]);
 }`;
 }
 
 // t-factored prep: 6 channels, NO timestep - the trunk is t-free, t enters via FiLM
-function wgslPrepQuarterTex6(W, H, f16) {
+function wgslPrepQuarterTex6(W, H, f16, lin = false) {
   const QW = W / 4, QH = H / 4;
   const T = f16 ? 'f16' : 'f32';
   return /* wgsl */`
@@ -1042,6 +1061,7 @@ ${f16 ? 'enable f16;' : ''}
 @group(0) @binding(1) var tex1: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
 @group(0) @binding(3) var<storage, read_write> xq: array<${T}>;   // [6,${QH},${QW}]
+${lin ? WGSL_S2L : ''}
 
 @compute @workgroup_size(${WG}, ${WG})
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -1050,10 +1070,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let uv = (vec2<f32>(f32(x), f32(y)) + 0.5) / vec2<f32>(${QW}.0, ${QH}.0);
   let c0 = textureSampleLevel(tex0, samp, uv, 0.0).rgb;
   let c1 = textureSampleLevel(tex1, samp, uv, 0.0).rgb;
+  ${lin ? 'let d0 = s2l(c0); let d1 = s2l(c1);' : ''}
   let o = y * ${QW} + x;
   let P = ${QH * QW};
-  xq[o] = ${T}(c0.b); xq[P + o] = ${T}(c0.g); xq[2 * P + o] = ${T}(c0.r);
-  xq[3 * P + o] = ${T}(c1.b); xq[4 * P + o] = ${T}(c1.g); xq[5 * P + o] = ${T}(c1.r);
+  xq[o] = ${T}(${lin ? 'd0' : 'c0'}.b); xq[P + o] = ${T}(${lin ? 'd0' : 'c0'}.g); xq[2 * P + o] = ${T}(${lin ? 'd0' : 'c0'}.r);
+  xq[3 * P + o] = ${T}(${lin ? 'd1' : 'c1'}.b); xq[4 * P + o] = ${T}(${lin ? 'd1' : 'c1'}.g); xq[5 * P + o] = ${T}(${lin ? 'd1' : 'c1'}.r);
 }`;
 }
 
@@ -1077,8 +1098,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // flowout variant writing straight into a storage texture (GPU-resident presentation:
-// the mid never leaves the GPU). rgba8unorm store rounds instead of truncating - ±1 LSB
-// vs the buffer path, invisible; the correctness harness keeps using the buffer path.
+// the mid never leaves the GPU). ★ 2.2.26：rgba16float —— 8bit store 会舍入到
+// ±1 LSB（渐变/暗部色带不可逆，下游 dither 只能掩盖不能恢复）；f16 与 flow/mask
+// 中间纹理同精度，主管线画布本身就是 rgba16float，采样零转换。正确性 harness 仍走 buffer 路径。
 function wgslFlowOutTex(W, H, staticGuard = false, withRes = false) {
   const TW = W / 8, TH = H / 8, RW = W / 4, RH = H / 4;
   // tfact2: the refine residual (quarter res) is folded straight into this pass -
@@ -1124,7 +1146,7 @@ fn rup(c: i32, sx: f32, sy: f32) -> f32 {
   return /* wgsl */`
 @group(0) @binding(0) var<storage, read> tmp8: array<f32>;  // [5,${TH},${TW}]
 @group(0) @binding(1) var<storage, read> imgs: array<f32>;  // [6,${H},${W}]
-@group(0) @binding(2) var outTex: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var outTex: texture_storage_2d<rgba16float, write>;
 ${RES_DECL}
 fn tap(c: i32, x: i32, y: i32) -> f32 {
   return tmp8[c * ${TH * TW} + clamp(y, 0, ${TH - 1}) * ${TW} + clamp(x, 0, ${TW - 1})];
@@ -1224,7 +1246,7 @@ function wgslFlowOutTexDirect(W, H, staticGuard = false, withRes = false, WGX = 
   return /* wgsl */`
 @group(0) @binding(0) var t8f: texture_2d<f32>;  // flow/8: fx0,fy0,fx1,fy1
 @group(0) @binding(1) var t8m: texture_2d<f32>;  // mask logit in .x
-@group(0) @binding(2) var outTex: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var outTex: texture_storage_2d<rgba16float, write>;
 ${withRes ? `@group(0) @binding(3) var resT: texture_2d<f32>; // refine residual b,g,r` : ''}
 ${staticGuard ? /* wgsl */`@group(0) @binding(4) var<storage, read> sdiff: array<f32>; // [${H},${W}]
 fn dtap(x: i32, y: i32) -> f32 {
@@ -1663,7 +1685,8 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
                                           textureInput = false, textureOutput = false,
                                           staticGuard = false,
                                           sparseRefine = true, refineThr = 0.02,
-                                          staticSkip = true, staticThr = 0.5 }) {
+                                          staticSkip = true, staticThr = 0.5,
+                                          linearFlow = false }) {
   if (w % 16 || h % 16) throw new Error(`rt: dims must be /16 (got ${w}x${h})`);
   const QW = w / 4, QH = h / 4, W8 = w / 8, H8 = h / 8, W16 = w / 16, H16 = h / 16;
   const useF16 = device.features.has('shader-f16');
@@ -1907,9 +1930,9 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     ]);
   }
   const [pPrepFull, pPrepQ, pConv0a, pConv0b, pConvB, pConvBR, pDeconv, pFlow, pDiff, pConvB6] = await Promise.all([
-    direct ? null : pipeAsync(textureInput ? wgslPrepFullTex(w, h) : wgslPrepFull(w, h)),
-    pipeAsync(tfact ? wgslPrepQuarterTex6(w, h, useF16)
-      : (textureInput ? wgslPrepQuarterTex(w, h, useF16) : wgslPrepQuarter(w, h, useF16))),
+    direct ? null : pipeAsync(textureInput ? wgslPrepFullTex(w, h, linearFlow) : wgslPrepFull(w, h, linearFlow)),
+    pipeAsync(tfact ? wgslPrepQuarterTex6(w, h, useF16, linearFlow)
+      : (textureInput ? wgslPrepQuarterTex(w, h, useF16, linearFlow) : wgslPrepQuarter(w, h, useF16, linearFlow))),
     pipeAsync(wgslConv(CI0, C1, QW, QH, W8, H8, 2, false, useF16)),
     pipeAsync(useF16
       ? (s2V4
@@ -2687,7 +2710,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
 
   return { run, runMulti, prepPair, runT, runPair, runPairTimed,
     runPairMulti, runPairMultiTimed, profile, profileT, destroy, w, h,
-    setStatic, pollStatic, pollStaticRaw, stats };
+    setStatic, pollStatic, pollStaticRaw, stats, linearFlow };
 }
 
 

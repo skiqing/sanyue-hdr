@@ -251,7 +251,7 @@ async function saveTuneEntry(key, tune, elapsedMs) {
 }
 
 // 取（或首次现调）当前输入网格的卷积内核参数；任何失败都返回 null（= 默认内核）
-async function ensureConvTune(device, w, h, manifest) {
+async function ensureConvTune(device, w, h, manifest, lin = false) {
   if (typeof tuneConvRB !== 'function') return null;   // 运行库未带调优器
   const cbw = manifest && manifest['block0.convblock.0.0.weight'];
   const c0 = manifest && manifest['block0.conv0.0.0.weight'];
@@ -259,7 +259,7 @@ async function ensureConvTune(device, w, h, manifest) {
   const ci = cbw.shape[1], co = cbw.shape[0];
   const w16 = w / 16, h16 = h / 16;
   if (!Number.isInteger(w16) || !Number.isInteger(h16)) return null;
-  const key = adapterTuneKey(device) + '|' + ci + 'x' + co + '|' + w16 + 'x' + h16;
+  const key = adapterTuneKey(device) + '|' + ci + 'x' + co + '|' + w16 + 'x' + h16 + (lin ? '|lin' : '');
   if (_tuneMem.has(key)) return _tuneMem.get(key);
   const hasSg = !!(device.features && device.features.has && device.features.has('subgroups'));
   if (convTuneDatasetFlag() === '0') {
@@ -342,12 +342,21 @@ const RT_CACHE_MAX = 2;
 let _rtCache = [];            // [{ device, key, rt }] 多尺寸并存（LRU 淘汰）
 const _initFlights = [];      // [{ device, key, promise }] 同键单飞（不同尺寸可并行）
 
+// ★ 2.2.31 修复：RT 缓存 key 统一入口 —— 与 ensureRT 的写入 key 同口径
+//   （线性光 flow 开启时带 ':lin' 后缀）。旧实现 findReadyRT / getRuntimeInfo
+//   仍用无后缀 key，导致 isReady 找不到 ':lin' RT → 渲染侧永远停在 warming 不生成
+//   （退回实时源帧 = 规律性抖动），且调优/统计缓存键对不上。
+function rtCacheKey(w, h) {
+  const lin = (globalThis.document?.documentElement?.dataset?.rifeLinearFlow || '') === '1';
+  return w + 'x' + h + (lin ? ':lin' : '');
+}
+
 // ★ 2.2.23：初始化/首次调优与播放解耦 —— 供渲染器非阻塞预热。
 //   isReady：该 (device, 尺寸) 是否已有可用运行时（缓存命中/已完成调优与建管）。
 //   prewarm：未就绪时在后台发起 ensureRT（单飞、失败退避沿用 ensureRT），
 //   不阻塞调用方；渲染器在预热期间继续实时源帧渲染，就绪后再从当前帧起插。
 function findReadyRT(device, w, h) {
-  const key = w + 'x' + h;
+  const key = rtCacheKey(w, h);
   if (_rt && _rtDevice === device && _rtKey === key) return _rt;
   for (const e of _rtCache) {
     if (e.device === device && e.key === key) return e.rt;
@@ -370,7 +379,10 @@ function prewarm(device, w, h) {
 }
 
 async function ensureRT(device, w, h) {
-  const key = w + 'x' + h;
+  // ★ 2.2.29：线性光 flow 估计开关（dataset 标志由 video.js 按设置同步）——
+  //   线性化改变 trunk 输入分布，RT 管线与调优缓存都按它分叉
+  const lin = (globalThis.document?.documentElement?.dataset?.rifeLinearFlow || '') === '1';
+  const key = w + 'x' + h + (lin ? ':lin' : '');
   if (_rt && _rtDevice === device && _rtKey === key) return _rt;
   for (const e of _rtCache) {
     if (e.device === device && e.key === key) {
@@ -395,7 +407,7 @@ async function ensureRT(device, w, h) {
       }
       const { bin, manifest } = await loadWeights();
       // ★ 2.2.2：卷积内核自动调优（命中缓存零等待；首次 ~5s，失败/超时回退默认）
-      const convTune = await ensureConvTune(device, w, h, manifest);
+      const convTune = await ensureConvTune(device, w, h, manifest, lin);
       const rt = await createRT(device, {
         w, h,
         weightsBin: bin,
@@ -404,6 +416,7 @@ async function ensureRT(device, w, h) {
         textureOutput: true,
         sparseRefine: true,
         convTune: convTune || undefined,
+        linearFlow: lin,
       });
       // 入缓存：剔除同键旧项、换 device 的失效项，超出上限按最旧淘汰
       const dropped = [];
@@ -479,7 +492,9 @@ function ensureMidTex(device, w, h) {
   }
   _midTex = device.createTexture({
     size: [w, h, 1],
-    format: 'rgba8unorm',
+    // ★ 2.2.26：mid 输出改 rgba16float（与 video.js 自持 outTex 同口径）——
+    //   8bit 舍入的渐变色带不可逆；f16 与画布同精度，采样零转换。
+    format: 'rgba16float',
     // ★ 2.1 修复：补 RENDER_ATTACHMENT —— 部分 Chrome/Dawn 版本在纹理同时被
     //   copy 目标与 attachment 引用时要求两个 usage 齐备，缺一即报
     //   uncaptured error「Destination texture needs to have CopyDst and
@@ -708,7 +723,7 @@ function getRuntimeInfo(device, w, h) {
       }
     }
     let rt = null;
-    const key = w + 'x' + h;
+    const key = rtCacheKey(w, h);
     if (_rt && _rtDevice === device && _rtKey === key) rt = _rt;
     if (!rt) {
       for (const e of _rtCache) {

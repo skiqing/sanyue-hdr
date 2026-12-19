@@ -17,7 +17,7 @@
 (function (global) {
   'use strict';
 
-  const CURRENT_SETTINGS_VERSION = 20;
+  const CURRENT_SETTINGS_VERSION = 23;
 
   // ==================== 预设 ====================
   const POWER_PRESETS = {
@@ -1138,13 +1138,24 @@
     toneMappingCurve: 'bt2446a',
     // ★ 阶段 4：帧插值（off → blend → rife）
     frameInterpolation: 0,
-    // ★ 2.1：RIFE 输入降采样（1080p+ 源降到真 720p = 1280×720 喂 RIFE，
-    //   按短边算系数）。像素数约为 1080p 的 44%，但 GPU 耗时随像素超线性，
-    //   实际以真机降级链（半速/帧混合）实测为准 —— 预算击穿时自动降级，
-    //   不会白烧算力。默认开启，rife 模式才开箱即用。
+    // ★ 2.1→2.2.27→2.2.28：RIFE 输入画质档（rifeQualityMode 枚举替换 rifeDownscale 布尔）。
+    //   'original'（原画）：RIFE 输入 = 源分辨率，不做降采样也不做自适应降档
+    //     （半速应急保留）；4K 源直喂会击穿带宽预算，属用户显式选择的取舍。
+    //   '1080p'（默认）：长边>1080 基准降到 1080p，之后按 GPU 余量在
+    //     1080p/720p/480p/360p 间自适应升降（双向回滞），预算击穿自动降档、
+    //     余量充足自动升回（上限原生）—— 画质与算力的平衡点，开箱即用。
+    //   '720p'：长边>720 源基准即 720p 且只降不升（GPU 再强也不回基准
+    //     以上），预算击穿立刻降 —— 帧率绝对优先，画质让路。
     //   只降 RIFE 输入纹理，主管线仍按源 UV 采样，代价是 RIFE 生效时
-    //   画面细节略软（720p 纹理上采样到画布）。
-    rifeDownscale: true,
+    //   画面细节略软（降采样纹理上采样到画布）。
+    rifeQualityMode: '1080p',
+    // ★ 2.2.29（#2-B）：线性光 flow 估计。默认关 —— flow 估计在 sRGB 值上做时，
+    //   gamma 曲线把渐变区（天空/阴影）的运动「掰弯」，flow 精度受损；开启后
+    //   prep shader 在写 trunk 特征前把 RGB 解码到线性光（flow 估计物理正确），
+    //   refine/flowout 仍采样 sRGB 源纹理、mid 保持 sRGB 编码（主管线契约不动）。
+    //   代价：trunk 输入分布改变（调优缓存按 flag 分叉）+ 少量 ALU；渐变素材
+    //   受益最大，噪声主导素材增益≈0。A/B 确认后再考虑默认开。
+    rifeLinearFlow: false,
     // ★ 2.2.15（P0）：跟随屏幕刷新率。默认开启，有效上限取实测呈现帧率
     //   （60Hz 屏仍为 60fps；120/144Hz 屏不再被固定 60 压死）；关闭后用手动
     //   rifeMaxFps 上限（30–240）。
@@ -1341,6 +1352,29 @@
       //   实测 22–29ms 超旧阈值，rife 模式真机必降级；显式存过 false 的
       //   （仅可能来自本会话未发布构建）一并纠正。
       s.rifeDownscale = true;
+    }
+    if (from < 21) {
+      // ★ 2.2.27：rifeDownscale 布尔 → rifeQualityMode 三档枚举。
+      //   true（固定 720p 省算力）→ 'smooth'（语义最接近：基准即 720p 且只降不升）；
+      //   false（原分辨率）→ 'original'。缺省（新装/未存过）落默认 'auto'。
+      //   旧键删除，避免 normalize 之后又把它写回 storage。
+      if (s.rifeQualityMode !== 'original' && s.rifeQualityMode !== 'auto' && s.rifeQualityMode !== 'smooth') {
+        s.rifeQualityMode = s.rifeDownscale === true ? 'smooth' : 'original';
+      }
+      delete s.rifeDownscale;
+    }
+    if (from < 22) {
+      // ★ 2.2.28：画质档更名 —— 'auto'→'1080p'（基准同步改为 1080p）、
+      //   'smooth'→'720p'（语义不变：锁 720p 基准只降不升）。旧值原样映射，
+      //   用户已选档位不丢；rifeDownscale 兜底沿用 v21 结果（true→'720p'、
+      //   false→'original'）。
+      if (s.rifeQualityMode === 'auto') s.rifeQualityMode = '1080p';
+      else if (s.rifeQualityMode === 'smooth') s.rifeQualityMode = '720p';
+    }
+    if (from < 23) {
+      // ★ 2.2.29：线性光 flow 估计开关上线。纯新增布尔，缺省（旧配置/新装）
+      //   一律落默认 false —— 行为与原版逐像素一致，A/B 由用户显式开启。
+      if (typeof s.rifeLinearFlow !== 'boolean') s.rifeLinearFlow = false;
     }
     s._version = CURRENT_SETTINGS_VERSION;
     return s;
@@ -1581,10 +1615,19 @@
         && raw.frameInterpolation >= 0 && raw.frameInterpolation < FRAME_INTERPOLATION_MODES.length) {
         merged.frameInterpolation = raw.frameInterpolation;
       }
-      // ★ 2.1：RIFE 降采样开关 —— 布尔白名单（与 enhanceImages 同口径）
-      if (typeof raw.rifeDownscale === 'boolean') merged.rifeDownscale = raw.rifeDownscale;
+      // ★ 2.2.27→2.2.28：RIFE 画质档（original/1080p/720p）—— 白名单枚举（与
+      //   toneMappingCurve 同口径）。旧布尔 rifeDownscale 兜底迁移：
+      //   新值优先；只有旧键时 true→720p / false→original。脏值一律丢回默认。
+      if (typeof raw.rifeQualityMode === 'string'
+        && ['original', '1080p', '720p'].includes(raw.rifeQualityMode)) {
+        merged.rifeQualityMode = raw.rifeQualityMode;
+      } else if (typeof raw.rifeDownscale === 'boolean') {
+        merged.rifeQualityMode = raw.rifeDownscale ? '720p' : 'original';
+      }
     // ★ 2.2.15（P0）：跟随屏幕刷新率（布尔白名单）
     if (typeof raw.rifeFollowRefresh === 'boolean') merged.rifeFollowRefresh = raw.rifeFollowRefresh;
+    // ★ 2.2.29：线性光 flow 估计（布尔白名单，脏值丢回默认 false）
+    if (typeof raw.rifeLinearFlow === 'boolean') merged.rifeLinearFlow = raw.rifeLinearFlow;
     // ★ 2.1：RIFE 最高帧率 —— 整数夹紧（步长 5 由 popup 滑杆保证，storage
     //   侧只保证落在 RANGES 内，避免导入快照的任意值穿透到渲染判定）
     if (raw.rifeMaxFps !== undefined) {

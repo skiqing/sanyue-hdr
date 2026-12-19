@@ -129,10 +129,19 @@
           <option value="rife" data-i18n="frameInterpRife">RIFE 神经插帧</option>
         </select>
         <div class="setting-header" style="margin-top:8px;">
-          <label for="rife-downscale" data-i18n="rifeDownscaleLabel">RIFE 降至 720p（省算力）</label>
-          <input type="checkbox" id="rife-downscale" style="width:auto;">
+          <label for="rife-quality-mode" data-i18n="rifeQualityModeLabel">RIFE 画质档</label>
+          <select id="rife-quality-mode" class="select-input" disabled>
+            <option value="original" data-i18n="rifeQualityModeOriginal">原画（源分辨率直喂，算力最高）</option>
+            <option value="1080p" data-i18n="rifeQualityMode1080p">1080p（按 GPU 余量在 1080p–原分辨率间自适应）</option>
+            <option value="720p" data-i18n="rifeQualityMode720p">720p（锁定 720p 基准，只降不升）</option>
+          </select>
         </div>
-        <p class="setting-desc" data-i18n="rifeDownscaleDesc">仅 rife 模式生效：1080p 及以上源先降到 720p 再喂 RIFE（算力约省一半以上），主管线仍按原分辨率渲染，代价是细节略软；≤720p 源不降</p>
+        <p class="setting-desc" data-i18n="rifeQualityModeDesc">仅 rife 模式生效。「原画」：1080p/4K 源按源分辨率喂 RIFE（细节最好，弱卡会触发半速应急）；「1080p」（默认）：长边 &gt;1080 的源先降到 1080p，GPU 余量充足时逐级升回、不足时自动降档；「720p」：长边 &gt;720 的源锁定 720p 且只降不升，预算击穿立刻降 —— 帧率绝对优先</p>
+        <div class="setting-header" style="margin-top:8px;">
+          <label for="rife-linear-flow" data-i18n="rifeLinearFlowLabel">线性光 flow 估计</label>
+          <input type="checkbox" id="rife-linear-flow" style="width:auto;">
+        </div>
+        <p class="setting-desc" data-i18n="rifeLinearFlowDesc">仅 rife 模式生效。flow 估计改在线性光上做：渐变场景（天空/阴影）的运动更匀速，flow 精度更高；中间帧编码不变，主管线零改动。渐变素材受益最大，噪声主导素材增益≈0</p>
         <div class="setting-header" style="margin-top:8px;">
           <label for="rife-multiplier" data-i18n="rifeMultiplierLabel">RIFE 插帧倍率</label>
           <span class="setting-value" id="rife-multiplier-value">2×</span>
@@ -636,9 +645,9 @@
       <div class="modal-field">
         <label class="check" for="recommended-rife-downscale">
           <input type="checkbox" id="recommended-rife-downscale">
-          <span data-i18n="recommendedRifeDownscale">RIFE 降至 720p（省算力）</span>
+          <span data-i18n="recommendedRifeDownscale">RIFE 画质设为「720p」</span>
         </label>
-        <p class="field-hint" data-i18n="recommendedRifeDownscaleHint">RIFE 输入降到 720p 再补帧，1080p 源也能流畅（仅 RIFE 模式生效）</p>
+        <p class="field-hint" data-i18n="recommendedRifeDownscaleHint">应用推荐设置时把 RIFE 画质档切到「720p」（长边 &gt;720 的源锁定 720p 且只降不升，弱卡首选；仅 RIFE 模式生效）</p>
       </div>
 
       <div class="modal-preview" id="recommended-preview"></div>

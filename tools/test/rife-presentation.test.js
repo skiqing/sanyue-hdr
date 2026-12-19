@@ -286,12 +286,15 @@ test('2.2.8 行为：按输出周期抽槽——未到槽位不提交，描述�
   assert.ok(late._rifeNextSlotAt > 200 && late._rifeNextSlotAt <= 211);
 });
 
-test('2.2.8 行为：暂停/未启用/上限关闭时呈现拍不画（不空转提交）', () => {
+test('2.2.8→2.2.32 行为：暂停时低频定格重绘，未启用/上限关闭时呈现拍不画', () => {
   const R = loadRuntime();
   const present = R.VideoRenderer.prototype._rifePresentTick;
   const paused = makeStub(R, { video: { paused: true }, _rifeMidTex: { id: 'mid' }, _rifeOutPeriod: 16 });
   present.call(paused, 100);
-  assert.equal(paused.draws.length, 0, '暂停不再提交帧');
+  assert.equal(paused.draws.length, 1, '2.2.32：暂停首拍画定格 mid（阻止 WebGPU 交换链黑屏）');
+  assert.equal(paused.draws[0].kind, 'mid');
+  present.call(paused, 150);
+  assert.equal(paused.draws.length, 1, '暂停定格帧 200ms 节流');
 
   const blend = makeStub(R, { settings: { frameInterpolation: 1 }, _rifeMidTex: { id: 'mid' }, _rifeOutPeriod: 16 });
   present.call(blend, 100);
@@ -326,7 +329,9 @@ test('2.2.8 行为：绘制纹理选择——槽位指定纹理 / 延迟源帧 /
   stub._rifeDrawKind = '';
   assert.equal(pick.call(stub), mid, '非 tick 重绘（设置变更等）沿用旧口径');
   stub.video = { paused: true };
-  assert.equal(pick.call(stub), null, '暂停重绘走实时取帧停在当前帧');
+  assert.equal(pick.call(stub), mid, '2.2.32：暂停重绘冻结在最后 mid（暂停瞬间画面），不走实时路径画黑帧');
+  stub._rifeMidTex = null;
+  assert.equal(pick.call(stub), prev, '2.2.32：无 mid 时退回 prev 源帧定格，仍不走实时路径');
   stub.video = { paused: false };
   stub._rifeDegraded = true;
   assert.equal(pick.call(stub), null, '降级后不再绑定 RIFE 纹理');
@@ -358,18 +363,22 @@ test('2.2.8 行为：rAF 呈现循环逐拍续订、暂停即停、可显式取�
   assert.equal(queue.length, 1, '活跃且未暂停：续订下一拍');
   assert.equal(stub._rifeRafId, 2);
 
-  // 暂停：本拍不画、不再续订
+  // 2.2.32 暂停：定格帧低频重绘，循环继续（阻止 WebGPU 交换链回收黑屏）
   stub.video = { paused: true };
   const step2 = queue.shift();
   stub._rifeRafId = 0;
   step2(116);
-  assert.equal(stub.draws.length, 1, '暂停拍不画');
-  assert.equal(queue.length, 0, '暂停后循环停止');
+  assert.equal(stub.draws.length, 2, '暂停拍画定格帧（首拍立即画）');
+  assert.equal(queue.length, 1, '2.2.32：暂停后循环继续（低频定格）');
+  const step3 = queue.shift();
+  stub._rifeRafId = 0;
+  step3(200);
+  assert.equal(stub.draws.length, 2, '200ms 内的后续暂停拍节流不画');
 
-  // 恢复：源帧 tick 会重新拉起
+  // 恢复：源帧 tick 拉回常速（循环本就在跑）
   stub.video = { paused: false };
   ens.call(stub);
-  assert.equal(queue.length, 1, '恢复后重新起循环');
+  assert.equal(queue.length, 1, '恢复后循环继续常速');
 
   // 显式停止：取消在途 rAF
   stub._rifeRafId = 7;
@@ -1115,22 +1124,22 @@ test('2.2.17 源码锚点：P3-A 节拍吸附与 P3-B 延后生成', () => {
     '呈现循环回调执行期间禁止重入起链');
 });
 
-test('2.2.18（P3-C）：tier 预算不封顶 16ms —— 低帧率源按真实帧间隔升回，60fps 口径不变', () => {
+test('2.2.26（P3-C）：tier 预算不封顶 16ms —— 低帧率源按真实帧间隔升回，60fps 口径不变', () => {
   const R = loadRuntime();
   const proto = R.VideoRenderer.prototype;
-  const note = (fps, midMs, extra) => {
+  // ★ 2.2.26：升档带回滞（连续 3 个余量窗口）—— note() 默认喂 3 个窗口
+  const note = (fps, midMs, extra, windows) => {
     const stub = makeStub(R, Object.assign({
       _rifeGpuTimes: [], _rifeDutyAt: 0, _rifeDutyBusy: 0, _rifeDutySpan: 0, _rifeDutyPct: null,
       _srcFps: fps, _cbFps: fps, _rifeHalfRate: false, _rifeTierIdx: 0,
       _rifeActiveLogged: false,
     }, extra || {}));
-    for (let i = 0; i < 4; i++) note_fn.call(stub, midMs);
+    for (let w = 0; w < (windows || 3); w++) for (let i = 0; i < 4; i++) note_fn.call(stub, midMs);
     return stub;
   };
   const note_fn = proto._noteRifeGpuMs;
 
-  // 30fps 源（budget 33.3 → limit 26.7，恢复阈值 13.3）：12ms 应从 tier1 升回
-  // 旧实现 limit=min(16, 26.7)=16 → 恢复阈值 8，12ms 永远卡在 tier1
+  // 30fps 源（budget 33.3 → limit 26.7，恢复阈值 13.3）：12ms 连续 3 窗口应从 tier1 升回
   const r30 = note(30, 12, { _rifeTierIdx: 1 });
   assert.equal(r30._rifeTierIdx, 0, '30fps 源 12ms 余量充足升回原尺寸');
 
@@ -1143,11 +1152,17 @@ test('2.2.18（P3-C）：tier 预算不封顶 16ms —— 低帧率源按真实�
   assert.equal(r24b._rifeTierIdx, 0, '24fps 源 30ms 在帧间隔内不降档');
   assert.equal(r24b._rifeHalfRate, false, '低帧率源不切半速');
 
+  // ★ 2.2.26：回滞 —— 中间态窗口（余量不足半）清零 streak，2 个充足窗口不升档
+  const rHys = note(30, 20, { _rifeTierIdx: 1 }, 2);
+  assert.equal(rHys._rifeTierIdx, 1, '中间态窗口清零 streak，2 个窗口不升档');
+  const rHys2 = note(30, 12, { _rifeTierIdx: 1, _rifeTierUpStreak: 2 }, 1);
+  assert.equal(rHys2._rifeTierIdx, 0, '第 3 个余量窗口升档');
+
   // 60fps 源（budget 16.7 → limit 13.3）口径不变：15ms 仍切半速
-  const r60 = note(60, 15);
+  const r60 = note(60, 15, {}, 1);
   assert.equal(r60._rifeHalfRate, true, '60fps 源 15ms 仍切半速');
   // 60fps 源 6ms 余量充足 → 退出半速
-  const r60b = note(60, 6, { _rifeHalfRate: true });
+  const r60b = note(60, 6, { _rifeHalfRate: true }, 1);
   assert.equal(r60b._rifeHalfRate, false, '60fps 源 6ms 恢复全速');
 
   assert.ok(videoSrc.includes('const limit = budget * 0.8;'), '预算按帧间隔 80% 计算');

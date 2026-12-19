@@ -89,20 +89,36 @@ window.__run = async () => {
       return mkTex(data);
     };
     const outTex = device.createTexture({
-      size: [W, H, 1], format: 'rgba8unorm',
+      size: [W, H, 1], format: 'rgba16float', // ★ 2.2.26：mid 输出改 f16（与产品管线一致）
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
     });
     const readTex = async (tex) => {
+      // f16 回读：8 bytes/px，解码 half → 0..255 Uint8Array（下游 lum/compare 口径不变）
       const buf = device.createBuffer({
-        size: W * 4 * H,
+        size: W * 8 * H,
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
       });
       const enc = device.createCommandEncoder();
-      enc.copyTextureToBuffer({ texture: tex }, { buffer: buf, bytesPerRow: W * 4 }, [W, H]);
+      enc.copyTextureToBuffer({ texture: tex }, { buffer: buf, bytesPerRow: W * 8 }, [W, H]);
       device.queue.submit([enc.finish()]);
       await buf.mapAsync(GPUMapMode.READ);
       const arr = new Uint8Array(buf.getMappedRange());
-      const out = new Uint8Array(arr);
+      const out = new Uint8Array(W * H * 4);
+      const halfToFloat = (h) => {
+        const s = h < 0, e = (h & 0x7c00) >>> 10, f = h & 0x03ff;
+        let v;
+        if (e === 0) v = (f / 1024) * Math.pow(2, -14);
+        else if (e === 31) v = f ? NaN : Infinity;
+        else v = (1 + f / 1024) * Math.pow(2, e - 15);
+        return s ? -v : v;
+      };
+      for (let p = 0, o = 0; p < W * H; p++, o += 4) {
+        const b = p * 8;
+        out[o] = Math.max(0, Math.min(255, Math.round(halfToFloat((arr[b] | (arr[b + 1] << 8))) * 255)));
+        out[o + 1] = Math.max(0, Math.min(255, Math.round(halfToFloat((arr[b + 2] | (arr[b + 3] << 8))) * 255)));
+        out[o + 2] = Math.max(0, Math.min(255, Math.round(halfToFloat((arr[b + 4] | (arr[b + 5] << 8))) * 255)));
+        out[o + 3] = 255;
+      }
       buf.unmap(); buf.destroy();
       return out;
     };
@@ -208,7 +224,7 @@ window.__run = async () => {
     //     ★ 2.2.18（P3-E）：相位数 3 → 6（MAXT=6），覆盖 6× 对齐 / 5.76× 分数倍率
     //     最坏单对 6 个内部相位（filmBufs[5] / bgB6s[5] / 输出纹理第 6 张）。
     const extraOuts = [0, 1, 2, 3, 4, 5].map(() => device.createTexture({
-      size: [W, H, 1], format: 'rgba8unorm',
+      size: [W, H, 1], format: 'rgba16float', // ★ 2.2.26：mid 输出改 f16
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
     }));
     const PH = [0.15, 0.3, 0.5, 0.68, 0.84, 0.93];
@@ -327,7 +343,7 @@ window.__run = async () => {
     const bigA = mkBig(0), bigB = mkBig(1);
     const bigStatic = mkBig(0);
     const out720 = device.createTexture({
-      size: [TW, TH, 1], format: 'rgba8unorm',
+      size: [TW, TH, 1], format: 'rgba16float', // ★ 2.2.26：mid 输出改 f16
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
     });
     const med = (a) => { const s = [...a].sort((x, y) => x - y); return s[Math.floor(s.length / 2)]; };
@@ -353,6 +369,22 @@ window.__run = async () => {
     }
     results.perfFull720 = med(fullTimes);
     results.perfStaticSkip720 = med(staticTimes);
+
+    // ★ 2.2.29：线性光 flow 估计 A/B 锚点 —— 静态对（flow=0）下 mid 必须与
+    //   sRGB 模式逐位一致：flowout 直采 sRGB 源纹理、mid 保持 sRGB 编码，
+    //   trunk 侧的解码对零流场完全无影响。这是 #2-B「主管线契约不动」的
+    //   数值防线；动对（flow≠0）输出允许有差异（那是本功能的预期收益）。
+    const rtLin = await createRT(device, {
+      w: W, h: H, weightsBin: bin, weightsManifest: manifest,
+      textureInput: true, textureOutput: true, sparseRefine: true,
+      linearFlow: true,
+    });
+    rtLin.prepPair(tSkip, tSkip); rtLin.runT(0.5, outTex);
+    await device.queue.onSubmittedWorkDone();
+    const midLinL = lum(await readMid());
+    results.linearFlowStaticAB = compare(midSkipL, midLinL);
+
+    rtLin.destroy();
 
     rt720.destroy(); bigA.destroy(); bigB.destroy(); bigStatic.destroy(); out720.destroy();
     rtNoRefine.destroy(); tA.destroy(); tB.destroy(); tSkip.destroy();
@@ -391,6 +423,9 @@ window.__run = async () => {
   check('refine A/B（sparseRefine off vs on，max ≤ 6/255）',
     r.refineAB.max <= 6 && r.refineAB.mean <= 1.0,
     `max=${r.refineAB.max.toFixed(1)}/255 mean=${r.refineAB.mean.toFixed(2)}/255`);
+  check('linearFlow 静态锚点（sRGB vs 线性光，静态对必须逐位一致）',
+    r.linearFlowStaticAB.max <= 1 && r.linearFlowStaticAB.mean <= 0.5,
+    `max=${r.linearFlowStaticAB.max.toFixed(1)}/255 mean=${r.linearFlowStaticAB.mean.toFixed(2)}/255`);
   check('时序一致性：同对帧重复生成逐位一致（max ≤ 6/255）',
     r.determinism.max <= 6,
     `max=${r.determinism.max.toFixed(1)}/255 mean=${r.determinism.mean.toFixed(2)}/255`);

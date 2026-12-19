@@ -29,7 +29,7 @@ const localeEn = JSON.parse(read('_locales/en/messages.json'));
 test('2.2.14（C3）rife-rt：submit 计数覆盖生产路径，多相位单 submit 只记一次', () => {
   const statsAt = rifeRtSrc.indexOf('const stats = { submits: 0, pairs: 0, phases: 0 };');
   assert.ok(statsAt > 0, 'createRT 需建立 stats 计数对象');
-  assert.ok(rifeRtSrc.includes('setStatic, pollStatic, pollStaticRaw, stats };'), 'rt 返回对象暴露 stats');
+  assert.ok(rifeRtSrc.includes('setStatic, pollStatic, pollStaticRaw, stats, linearFlow };'), 'rt 返回对象暴露 stats');
 
   // recordMulti：唯一 submit 前计数一次，phases 按 ts.length 累计
   const rmAt = rifeRtSrc.indexOf('function recordMulti(a, b, ts, outTexs, timedSlot, tsEndTs) {');
@@ -188,7 +188,7 @@ test('2.2.14（C3）video：输入计时探针、占空比累加与重置/销毁
   const resetBody = videoSrc.slice(resetAt, videoSrc.indexOf('\n  }', resetAt));
   assert.ok(resetBody.includes('this._resetRifeDuty();'), '状态重置清占空比');
   assert.ok(resetBody.includes('this._rifeInTimes = [];'), '状态重置清输入耗时窗口');
-  const tierAt = videoSrc.indexOf('_stepRifeTier(fps, budget, mid, why) {');
+  const tierAt = videoSrc.indexOf('_rifeOnTierChange(why) {');
   const tierBody = videoSrc.slice(tierAt, videoSrc.indexOf('\n  }', tierAt));
   assert.ok(tierBody.includes('this._resetRifeDuty();'), '换档清占空比窗口');
 
@@ -287,7 +287,7 @@ test('2.2.14（C3）video：readDiagnostics().rife 字段补全（VM 行为）',
 
 test('2.2.14（C3）_noteRifeGpuMs 占空比：窗口满 1s 计算忙时占比并滚动', () => {
   const s = videoSrc.indexOf('  _noteRifeGpuMs(gpuMs) {');
-  const e = videoSrc.indexOf('  _stepRifeTier(fps, budget, mid, why) {', s);
+  const e = videoSrc.indexOf('  _rifeOnTierChange(why) {', s);
   const block = videoSrc.slice(s, e).replace('  _noteRifeGpuMs(gpuMs) {', '  function _noteRifeGpuMs(gpuMs) {');
   let now = 0;
   const ctx = {

@@ -62,26 +62,35 @@ window.__run = async () => {
       return mkTex(data);
     };
     const outTex = device.createTexture({
-      size: [W, H, 1], format: 'rgba8unorm',
+      size: [W, H, 1], format: 'rgba16float', // ★ 2.2.26：mid 输出改 f16（与产品管线一致）
       usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
     });
     const readCenterRegion = async (r) => {
+      // f16 回读：8 bytes/px，先全图解码 half → 0..255，再按全图坐标取中心区
       const buf = device.createBuffer({
-        size: W * 4 * H,
+        size: W * 8 * H,
         usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
       });
       const enc = device.createCommandEncoder();
-      enc.copyTextureToBuffer({ texture: outTex }, { buffer: buf, bytesPerRow: W * 4 }, [W, H]);
+      enc.copyTextureToBuffer({ texture: outTex }, { buffer: buf, bytesPerRow: W * 8 }, [W, H]);
       device.queue.submit([enc.finish()]);
       await buf.mapAsync(GPUMapMode.READ);
-      // 按全图坐标落位，调用方可直接用 (y*W+x)*4 索引
       const arr = new Uint8Array(buf.getMappedRange());
       const out = new Uint8Array(W * H * 4);
-      for (let y = H / 2 - r; y <= H / 2 + r; y++) {
-        for (let x = W / 2 - r; x <= W / 2 + r; x++) {
-          const i = (y * W + x) * 4;
-          out[i] = arr[i]; out[i + 1] = arr[i + 1]; out[i + 2] = arr[i + 2]; out[i + 3] = arr[i + 3];
-        }
+      const halfToFloat = (h) => {
+        const s = h < 0, e = (h & 0x7c00) >>> 10, f = h & 0x03ff;
+        let v;
+        if (e === 0) v = (f / 1024) * Math.pow(2, -14);
+        else if (e === 31) v = f ? NaN : Infinity;
+        else v = (1 + f / 1024) * Math.pow(2, e - 15);
+        return s ? -v : v;
+      };
+      for (let p = 0, o = 0; p < W * H; p++, o += 4) {
+        const b = p * 8;
+        out[o] = Math.max(0, Math.min(255, Math.round(halfToFloat((arr[b] | (arr[b + 1] << 8))) * 255)));
+        out[o + 1] = Math.max(0, Math.min(255, Math.round(halfToFloat((arr[b + 2] | (arr[b + 3] << 8))) * 255)));
+        out[o + 2] = Math.max(0, Math.min(255, Math.round(halfToFloat((arr[b + 4] | (arr[b + 5] << 8))) * 255)));
+        out[o + 3] = 255;
       }
       buf.unmap(); buf.destroy();
       return out;

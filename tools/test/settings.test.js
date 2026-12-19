@@ -77,8 +77,8 @@ const manifest = JSON.parse(read('manifest.json'));
 
 // ---------- P0-2：单一来源 ----------
 test('schema 版本与默认值自洽', () => {
-  assert.equal(S.CURRENT_SETTINGS_VERSION, 20);
-  assert.equal(S.DEFAULT_SETTINGS._version, 20);
+  assert.equal(S.CURRENT_SETTINGS_VERSION, 23);
+  assert.equal(S.DEFAULT_SETTINGS._version, 23);
   assert.equal(S.DEFAULT_SETTINGS.presetByMode.bt2446a, 'highDynamic');
   assert.equal(S.DEFAULT_SETTINGS.bt2446a.targetWhite, 1.4);
   assert.equal(S.DEFAULT_SETTINGS.outputGain, 1.0);
@@ -125,7 +125,7 @@ test('v12 → v13：旧默认 sdr / 被夹过的 1.25 被修正', () => {
   assert.equal(s.canvasMode, 'auto');
   assert.equal(s.bt2446a.targetWhite, 1.4);
   assert.equal(s.bt2446a.targetMid, 0.50);
-  assert.equal(s._version, 20);
+  assert.equal(s._version, 23);
 });
 
 test('v12 → v13：手调过的白点不被覆盖', () => {
@@ -164,7 +164,7 @@ test('v5 老配置链式迁移到当前版本且幂等', () => {
     presetByMode: { bt2446a: 'faithful' },
     bt2446a: { peakBrightness: 1.7, boost: 1, midToneLift: 0.35 },
   });
-  assert.equal(once._version, 20);
+  assert.equal(once._version, 23);
   const twice = S.migrateSettings(once);
   assert.deepEqual(twice, once);
 });
@@ -176,7 +176,7 @@ test('v13 → v14：twoLayer 指针改指 highDynamic，观感值原样保留', 
     presetByMode: { power: 'standard', bt2446a: 'twoLayer' },
     bt2446a: { exposure: 0, saturation: 1.12, targetWhite: 1.45, targetMid: 0.48 },
   });
-  assert.equal(s._version, 20);
+  assert.equal(s._version, 23);
   assert.equal(s.presetByMode.bt2446a, 'highDynamic');
   assert.equal(s.presetByMode.power, 'standard', '另一个模式的指针不应被动');
   assert.equal(s.bt2446a.targetWhite, 1.45, '观感应保留，不回灌 1.40');
@@ -2628,7 +2628,7 @@ test('P3-7 行为：v7 旧配置的取帧方式经完整迁移链抬到 auto 且
   assert.equal(s.cropTopPx, 3);
   const s2 = S.migrateSettings(s);
   assert.equal(s2.capturePath, 'auto');
-  assert.equal(s._version, 20);
+  assert.equal(s._version, 23);
 });
 
 test('P3-7 行为：非法枚举值退回默认，合法枚举值保留', () => {
@@ -3369,12 +3369,12 @@ test('帧插值：从高级设置拎出，位于取帧方式下方、高级面�
   const capture = popupHtml.indexOf('id="capture-section"');
   const section = popupHtml.indexOf('id="frame-interp-section"');
   const select = popupHtml.indexOf('id="frame-interpolation"');
-  const downscale = popupHtml.indexOf('id="rife-downscale"');
+  const downscale = popupHtml.indexOf('id="rife-quality-mode"');
   const maxFps = popupHtml.indexOf('id="rife-max-fps"');
   const advanced = popupHtml.indexOf('id="advanced-panel"');
   assert.ok(capture > 0 && section > capture, '帧插值板块应紧跟取帧方式板块');
   assert.ok(select > section && select < advanced, '帧插值下拉应在高级设置面板之外');
-  assert.ok(downscale > section && downscale < advanced, 'RIFE 降采样开关应随板块拎出');
+  assert.ok(downscale > section && downscale < advanced, 'RIFE 画质档应随板块拎出');
   assert.ok(maxFps > section && maxFps < advanced, 'RIFE 最高帧率应随板块拎出');
 });
 
@@ -3579,7 +3579,7 @@ test('全局推荐行为：应用后预设与曲线一致，saturation 不写入
   return p;
 });
 
-test('全局推荐行为：勾选 RIFE 附加项时叠加帧插值与 720p 限制（2.1+）', () => {
+test('全局推荐行为：勾选 RIFE 附加项时叠加帧插值与 720p 档（2.1+→2.2.28）', () => {
   const start = popup.indexOf('  // ★ 全局推荐设置：先让用户确认两个物理事实');
   const end = popup.indexOf('  // ★ 刷新 SDR 滑块的读数');
   assert.ok(start > 0 && end > start);
@@ -3587,7 +3587,7 @@ test('全局推荐行为：勾选 RIFE 附加项时叠加帧插值与 720p 限�
 
   const ctx = {
     HDRSettings: S,
-    settings: S.normalizeSettings({ frameInterpolation: 0, rifeDownscale: false }),
+    settings: S.normalizeSettings({ frameInterpolation: 0, rifeQualityMode: 'original' }),
     el: {
       applyRecommendedStatus: { textContent: '' },
       recommendedError: { textContent: '', hidden: true },
@@ -3607,7 +3607,7 @@ test('全局推荐行为：勾选 RIFE 附加项时叠加帧插值与 720p 限�
   return ctx.fn(1000, 35, { rife: true, rifeDownscale: true }).then((ok) => {
     assert.equal(ok, true);
     assert.equal(ctx.settings.frameInterpolation, S.FRAME_INTERPOLATION_MODES.indexOf('rife'), '直接切到 rife 枚举索引');
-    assert.equal(ctx.settings.rifeDownscale, true, '720p 限制开启');
+    assert.equal(ctx.settings.rifeQualityMode, '720p', '720p 档开启');
     assert.match(ctx.el.applyRecommendedStatus.textContent, /已开启 RIFE/);
     assert.match(ctx.el.applyRecommendedStatus.textContent, /720p/);
   });
@@ -6009,7 +6009,10 @@ test('回归 1.3.16 行为：单次绘制闸去重，四处热路径优化结构
 
   const renderers = readRenderers();
   assert.match(renderers, /_drawOnce\(record = false\) \{/, 'P3: 必须有单次绘制闸');
-  assert.match(renderers, /this\._onPlay = \(\) => this\._requestRepaint\(\);/);
+  // 2.2.32：_onPlay/_onSeeked 增加 _rifeResumePending 标记（跨暂停状态作废），
+  //   但事件处理器仍必须经 _requestRepaint 绘制闸，不得绕过。
+  assert.match(renderers, /this\._onPlay = \(\) => \{[\s\S]{0,120}?this\._requestRepaint\(\);/);
+  assert.match(renderers, /this\._rifeResumePending = true;/);
   assert.doesNotMatch(renderers, /this\._on(Play|Pause|Seeked) = \(\) => this\._renderFrame\(\);/,
     'P3: 事件处理器不得绕过绘制闸');
 
@@ -7340,7 +7343,8 @@ test('2.1 P0-2：缩放/色域/帧插值默认值为下标 0，normalize 只接�
   assert.equal(S.DEFAULT_SETTINGS.scaleAlgorithm, 0);
   assert.equal(S.DEFAULT_SETTINGS.gamutMapping, 0);
   assert.equal(S.DEFAULT_SETTINGS.frameInterpolation, 0);
-  assert.equal(S.DEFAULT_SETTINGS.rifeDownscale, true, '1080p RIFE 实测超阈值，默认降采样保证 rife 开箱即用');
+  assert.equal(S.DEFAULT_SETTINGS.rifeQualityMode, '1080p', '2.2.28：三档画质档默认 1080p（1080p 基准 + 自适应升降）');
+  assert.equal(S.DEFAULT_SETTINGS.rifeLinearFlow, false, '2.2.29：线性光 flow 估计默认关（行为与原版一致，A/B 由用户显式开启）');
   assert.equal(S.DEFAULT_SETTINGS.rifeMaxFps, 60);
   assert.deepEqual([...S.SCALE_ALGORITHMS], ['box', 'lanczos', 'bicubic']);
   assert.deepEqual([...S.GAMUT_MAPPINGS], ['off', 'clip', 'compress']);
@@ -7361,12 +7365,12 @@ test('2.1 P0-2：缩放/色域/帧插值默认值为下标 0，normalize 只接�
 
   // 合法下标必须保留 —— 此前 popup 写入字符串，被 normalize 丢弃导致功能不可达
   let n = S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
-    scaleAlgorithm: 2, gamutMapping: 1, frameInterpolation: 2, rifeDownscale: true,
+    scaleAlgorithm: 2, gamutMapping: 1, frameInterpolation: 2, rifeQualityMode: '720p',
   }));
   assert.equal(n.scaleAlgorithm, 2);
   assert.equal(n.gamutMapping, 1);
   assert.equal(n.frameInterpolation, 2);
-  assert.equal(n.rifeDownscale, true, 'rifeDownscale=true 应保留');
+  assert.equal(n.rifeQualityMode, '720p', 'rifeQualityMode=720p 应保留');
 
   // ★ 2.1：rifeMaxFps 越界夹紧（导入快照可能是任意值）
   n = S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
@@ -7396,12 +7400,40 @@ test('2.1 P0-2：缩放/色域/帧插值默认值为下标 0，normalize 只接�
   // 旧 UI 口径的字符串 / 越界值一律回落默认 0，不允许脏值穿透
   n = S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
     scaleAlgorithm: 'lanczos', gamutMapping: 'clip', frameInterpolation: 'rife',
-    rifeDownscale: 'yes',
+    rifeQualityMode: 'yes',
   }));
   assert.equal(n.scaleAlgorithm, 0);
   assert.equal(n.gamutMapping, 0);
   assert.equal(n.frameInterpolation, 0);
-  assert.equal(n.rifeDownscale, true, 'rifeDownscale 非布尔回落默认（true）');
+  assert.equal(n.rifeQualityMode, '1080p', 'rifeQualityMode 非法值回落默认（1080p）');
+
+  // ★ 2.2.27→2.2.28：旧布尔 rifeDownscale 迁移 —— true→720p（锁 720p 省算力）、
+  //   false→original（源分辨率）；新枚举值优先于旧键
+  n = S.normalizeSettings({ rifeDownscale: true });
+  assert.equal(n.rifeQualityMode, '720p', '旧 rifeDownscale=true 迁移为 720p');
+  n = S.normalizeSettings({ rifeDownscale: false });
+  assert.equal(n.rifeQualityMode, 'original', '旧 rifeDownscale=false 迁移为 original');
+  n = S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
+    rifeQualityMode: 'original', rifeDownscale: true,
+  }));
+  assert.equal(n.rifeQualityMode, 'original', '新枚举值优先于旧布尔');
+
+  // ★ 2.2.29：线性光 flow 估计 —— 布尔白名单（true/false 保留，脏值回落默认）
+  n = S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
+    rifeLinearFlow: true,
+  }));
+  assert.equal(n.rifeLinearFlow, true, 'rifeLinearFlow=true 应保留');
+  n = S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
+    rifeLinearFlow: 'yes',
+  }));
+  assert.equal(n.rifeLinearFlow, false, 'rifeLinearFlow 非法值回落默认（false）');
+
+  // ★ 2.2.29：v22→v23 迁移 —— 旧配置缺该键一律落默认 false（行为与原版一致）
+  const migrated = S.migrateSettings({ _version: 22, frameInterpolation: 2 });
+  assert.equal(migrated._version, 23);
+  assert.equal(migrated.rifeLinearFlow, false, 'v22 迁移补默认 false');
+  const migratedOn = S.migrateSettings({ _version: 22, frameInterpolation: 2, rifeLinearFlow: true });
+  assert.equal(migratedOn.rifeLinearFlow, true, 'v22 已存 true 原样保留');
 
   n = S.normalizeSettings(Object.assign(S.deepClone(S.DEFAULT_SETTINGS), {
     scaleAlgorithm: 3, gamutMapping: -1, frameInterpolation: 1.5,

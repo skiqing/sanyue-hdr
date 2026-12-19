@@ -215,7 +215,7 @@ test('行为：schema 默认 denoise 关 + 强度 0.6（噪声 vs 颗粒不可�
 test('行为：v19 迁移只补缺省，不动既有参数', () => {
   // v18 直跳：补缺省
   const s = S.migrateSettings({ _version: 18, deband: { threshold: 0.02 } });
-  assert.equal(s._version, 20);
+  assert.equal(s._version, 23);
   assert.equal(s.denoise.enabled, false, '缺省补默认（关）');
   assert.equal(s.denoise.strength, 0.6, '缺省补默认（0.6）');
   assert.equal(s.deband.threshold, 0.02, '既有参数不动');
@@ -229,7 +229,7 @@ test('行为：v19 迁移只补缺省，不动既有参数', () => {
   assert.equal(s3.denoise.strength, 0.6);
   // 幂等：再迁一次不炸不丢
   const s4 = S.migrateSettings(s3);
-  assert.equal(s4._version, 20);
+  assert.equal(s4._version, 23);
   assert.equal(s4.denoise.enabled, false);
   assert.equal(s4.denoise.strength, 0.6);
 });

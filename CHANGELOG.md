@@ -8,6 +8,147 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [2.2.32] — 2026-12-19
+
+修复暂停后恢复播放时的拖影/黑屏。
+
+### 根因
+1. `_rifeFrameTexForDraw` 在暂停时返回 null 退回实时取帧路径 —— 暂停帧的 external texture 已失效（copy 路径也可能读到空帧），实测画出全黑（探针亮像素数 0）；恢复瞬间画面突变 = 感知上的拖影。
+2. 暂停期间 presenter 的 rAF 循环完全停止（`&& !video.paused`），WebGPU 交换链无提交即被回收，即使有暂停重绘也只画一次，随后又黑。
+3. 跨暂停状态作废只靠 rVFC `now` 差 >250ms，短暂停/时基跳变会漏判 → 拿暂停前旧 prev 插出新帧 = 双重曝光。
+
+### 修复（`src/content/video.js`）
+- `_rifeFrameTexForDraw` 暂停分支改为冻结在最后 mid（无 mid 则退回 prev 源帧），不再返回 null。
+- `_rifePresentTick` 暂停时低频（200ms）定格重绘，阻止交换链回收；循环续订允许暂停态。
+- `_onPause` 同步补一帧定格（不等 rAF），消除暂停瞬间闪黑。
+- `_onPlay` / `_onSeeked` 置 `_rifeResumePending`，`_rifeOnSourceTick` 首拍据此无条件作废 prev/mid/slots（OR 原 250ms 兜底）。
+
+### 验证
+- `npm test` 561/561、`npm run lint` 0。
+- 真机暂停/恢复探针（`pause-resume-probe.js`，移动方块素材）：暂停期间画面定格在暂停瞬间（亮像素 72、质心 28 恒定，无黑帧）；恢复后质心 28→30→31→…→50 连续平滑，无双块/无黑帧，拖影消除。
+
+---
+
+## [2.2.31] — 2026-12-19
+
+修复 2.2.29 线性光 flow 引入的 RT 缓存 key 不对称（抖动仍存在）与 2.2.28 画质档空转档清空状态。
+
+### 根因
+1. **RT 缓存 key 不对称（2.2.29）**：`ensureRT` 写入 key 带 `:lin` 后缀（线性光开启时），但 `findReadyRT`（`isReady()` 的底层）与 `getRuntimeInfo` 仍用无后缀 key。线性光开启时 `isReady()` 找不到已建好的 `:lin` RT → 渲染侧永远停在 warming 分支不生成 mid → 退回实时源帧（25fps@60Hz 的 2:3 规律性抖动）。调优缓存 key 带 `|lin` 也导致同一网格被重复调优（实测出现两次「首次调优」）。
+2. **1080p 档空转 -1 档（2.2.28）**：`_rifeFactorFor` 的 1080p 分支 `floorIdx = -1`，但 `idx=-1` 与 `idx=0` 系数相同（mult 同为 1）——0→-1 分辨率不变，却触发 `_rifeOnTierChange('up')` 清空 mid/槽位队列/carry，默认配置下每个会话启动都发生一次可见卡顿（日志「升回 720p/1080p」但输入未变）。
+（上一轮 clamp 修复在 `_rifeFactorFor` 上采样，与本根因无关，故抖动未消。）
+
+### 修复
+- `src/content/rife.js`：新增 `rtCacheKey(w, h)` 统一入口（含 `:lin` 后缀），`findReadyRT` 与 `getRuntimeInfo` 改用同一 key。
+- `src/content/video.js`：1080p 档 `floorIdx = 0`（下限收紧到基准档，不留空转 -1）。
+- `tools/test/stage4-release.test.js`：新增两条锚点（key 同源 / floorIdx=0）。
+
+### 验证
+- `npm test` 561/561、`npm run lint` 0。
+- 真机探针（CfT + WebGPU）：默认 1080p 档 720p 源 tier 稳定 0、无「输入升回」空转日志、状态 active；线性光开启（全新配置、先加载设置后播放）正常就绪 active（gpuMs ~18–21ms）。
+
+---
+
+## [2.2.30] — 2026-12-19
+
+修复 1080p/720p 画质档对低于基准的源上采样导致运动物体剧烈抖动。
+
+### 根因
+2.2.28 把默认画质档从「自动」（720p 基准）改成「1080p」（1080p 基准）后，`_rifeFactorFor` 的 1080p 档对长边介于 1080 与 1920 之间的源（如 720p 1280×720、810p 1440×810）算出 `factor > 1` 的上采样系数：纹理放大到 1920×1088，但 `contentW/contentH` 仍按源尺寸填 1280×720 → padding 黑边 → RIFE 在带黑边纹理上估 flow → 运动物体剧烈抖动。720p 档对 540p 源（960×540）同样上采样 1.333。
+
+### 修复（`src/content/video.js`）
+基准系数 clamp 到 ≤1——源已低于基准档时直喂（factor=1），绝不上采样：
+```js
+// 1080p 档
+baseFactor = Math.min(1, Math.min(1920 / w, 1080 / h));
+// 720p 档
+baseFactor = Math.min(1, Math.min(1280 / w, 720 / h));
+```
+
+### 验证
+- `npm test` 561/561（新增 clamp 锚点）、`npm run lint` 0、`npm run check` 质量门禁全 PASS。
+- CfT 真机 E2E：720p 源 @ 1080p 档 → 输入 1280×720（不再上采样）；1440p 源 @ 1080p 档 → 输入 1920×1088（正常降采样）；零错误。
+
+---
+
+## [2.2.29] — 2026-12-19
+
+RIFE 线性光 flow 估计（opt-in，默认关）。
+
+### 功能
+设置中新增「线性光 flow 估计」复选框（仅 rife 模式可勾）。开启后 prep shader 在解码 sRGB → linear 光后再喂 trunk，修复 gamma 曲线对渐变/暗部区域运动「掰弯」导致的 flow 精度损失。flowout/refine 仍采样 sRGB 源纹理、mid 保持 sRGB 编码——主管线契约零改动。
+
+### 实现
+- 四个 prep 生成器（`wgslPrepFull/Quarter/FullTex/QuarterTex`）加 `lin` 参数：线性化点就是 prep shader 本身（WGSL_S2L 解码片段折进 prep，**零额外 pass**）。
+- `createRT` 加 `linearFlow` option；RT/tune 缓存 key 按 flag 分叉（`:lin` / `|lin`）。
+- schema v22→v23：`rifeLinearFlow` 默认 false；迁移缺键落 false。
+- parity 新增静态锚点：静态对（flow=0）两模式 mid 逐位一致（max=0.0/255）。
+
+### A/B 结论
+合成渐变对 + p720-25 真实相邻帧上画质中性（RIFE v7-small flow 足够鲁棒，mid 差异 mean 0.0028）。功能保留、默认关——plumbing 全验证、理论正确、成本≈0，用户遇渐变素材可显式开启实测。
+
+### 验证
+`npm test` 561/561、`npm run lint` 0、`npm run check` 全 PASS；CfT 真机 E2E 三阶段 PASS（关→开→关，持久化回读一致，零错误）。
+
+---
+
+## [2.2.28] — 2026-12-19
+
+RIFE 画质档更名与基准调整。
+
+### 变更
+- 「自动」→「1080p」：基准从 720p 改为 1080p（`min(1920/w, 1080/h)`，长边 >1080 触发），GPU 余量充足时逐级升回、不足时自动降档。
+- 「流畅优先」→「720p」：语义不变（锁 720p 基准，只降不升）。
+- 「原画」不变。档位顺序：原画 / 1080p / 720p，默认选中 1080p。
+- settings 版本 21→22，迁移 `auto`→`1080p`、`smooth`→`720p`；旧布尔 `rifeDownscale:true`→`720p`。
+- 诊断标签阈值重排（新增 1080p/540p 档）。
+
+### 验证
+`npm test` 561/561、`npm run lint` 0、`npm run check` exit 0；CfT 真机 E2E 用 2560×1440 素材跑通四阶段（原画 20.4ms / 720p 8.9ms / 1080p 19.0ms / v21 旧枚举迁移回读一致），零错误。
+
+---
+
+## [2.2.27] — 2026-12-19
+
+RIFE 画质档三档位设置。
+
+### 功能
+将原有「RIFE 降至 720p（省算力）」布尔开关改为三档位下拉：「原画」「自动」「流畅优先」，默认选中「自动」。
+
+| 档位 | RIFE 输入策略 |
+|---|---|
+| 原画 | 源分辨率直喂，不做降采样与自适应降档（半速应急保留） |
+| 自动（默认） | 长边 >720 的源先降到 720p，GPU 余量充足时逐级升回、不足时自动降档 |
+| 流畅优先 | 长边 >720 的源锁定 720p 且只降不升，预算击穿立刻降 |
+
+### 实现
+- schema `rifeQualityMode` 枚举 `original/auto/smooth`（默认 auto），版本 20→21 迁移（旧 `rifeDownscale:true`→smooth、false→original）。
+- `tierIdx` 语义扩展：-1=原生（仅 auto 可达）、0=模式基准、1..3=降档。
+- popup 选择器三 option + 推荐对话框附加项 + 成功提示；双语 locale 同步。
+
+### 验证
+`npm test` 561/561、`npm run lint` 0、`npm run check` exit 0（parity 48/48 零偏移）；真机 E2E 四阶段 PASS（旧布尔迁移端到端落 smooth + 持久化回读一致）。
+
+---
+
+## [2.2.26] — 2026-12-19
+
+RIFE 自适应分辨率档 + 切镜保护。
+
+### 功能
+- **自适应质量档**：RIFE 输入按 GPU 余量在四档阶梯（`TIER_MULT=[1, 2/3, 1/2, 1/3]`）间双向升降，带回滞（升 3 决策窗口 / 降 2 窗口 / 严重超标立即降 / 换档 3s 冷却）。
+- **切镜保护**：64×36 缩略图 MAD>20 且变化>0.35 双条件 AND 检测硬切，切镜帧跳过 RIFE 避免 ghosting。
+
+### 实现
+- `_rifeFactorFor` 抽取系数计算（`_ensureRifeTextures` 与档位预热共用，防分叉）。
+- `_noteRifeGpuMs` 决策：严重超标（半速路 mid>limit×2）→ 立即降档；低帧率路超标 → 回滞降档；余量充足 → 升档（过冷却）。
+- `_rifeOnTierChange` 跨档 prewarm 继承调优；`_rifeSceneCutCheck` 切镜检测。
+
+### 验证
+`npm test` 561/561、`npm run lint` 0、`npm run check` exit 0（parity 48/48 零偏移）；真机 E2E PASS（切镜命中、标签正确、零错误、GPU ~8ms tier0 不降档）。
+
+---
+
 ## [2.2.25] — 2026-12-19
 
 RIFE head 卷积内核算力优化（P4-A）第一步：重写 4×4 stride2 deconv 内核（`block0.lastconv`，96→5）。在保持输出逐位等价的前提下，1440×1088 实测该段约降至原来的 1/5（S0 归因：0.148 → 0.025ms/相位，−83%），对应 profileT 口径 head 卷积 0.872 → 0.651ms（−25%）；其余卷积层（cb0–cb7）内核未改动。
