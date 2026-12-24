@@ -442,8 +442,8 @@ test('2.2.24 源码锚点：滑动窗口并发编译 + GPU 分块让出 + 预热
   assert.ok(/&& !this\._rifeWarming/.test(video), '_rifePresentActive 预热期必须退回实时源帧');
   assert.ok(/R\.isReady\(this\.device, this\._rifeTexW, this\._rifeTexH\)/.test(video)
     && /R\.prewarm\(this\.device, this\._rifeTexW, this\._rifeTexH\)/.test(video));
-  assert.ok(/if \(this\._rifeWarming\) \{\r?\n\s*this\._rifeWarming = false;\r?\n\s*this\._rifeHasPrev = false;/.test(video),
-    '预热就绪后须从当前帧重建 prev');
+  assert.ok(/if \(this\._rifeWarming\) \{\r?\n\s*this\._rifeWarming = false;\r?\n\s*this\._rifeWarmingAt = 0;\r?\n\s*this\._rifeHasPrev = false;/.test(video),
+    '预热就绪后须清计时并从当前帧重建 prev');
 });
 
 test('源码锚点：controller 申请 subgroups/timestamp-query；tuneConvRB 支持 shouldStop', () => {

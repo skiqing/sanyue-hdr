@@ -43,7 +43,9 @@ function extractMethod(src, name) {
 
 const methodDefs = ['_rifeFpsCapGate', '_closeRifeForFpsCap', '_resumeRifeFromFpsCap', '_estimateSrcFps',
   // ★ 2.2.15（P0）：跟随刷新率上限辅助
-  '_rifeFollowRefresh', '_rifeFollowPending', '_rifeFollowWaiting', '_rifeEffectiveMaxFps']
+  '_rifeFollowRefresh', '_rifeFollowPending', '_rifeFollowWaiting', '_rifeEffectiveMaxFps',
+  // ★ 2026-12-23（P0-A）：倍率播放壁钟源帧率口径
+  '_rifeRateAwareEnabled', '_rifePlaybackRate', '_rifeWallSrcFps']
   .map((n) => extractMethod(videoSrc, n))
   .join(',\n');
 
@@ -73,11 +75,15 @@ function makeSelf(overrides, logs) {
     _mediaDtMin: 0,
     _rifeFpsCapped: false,
     _rifeFpsCappedLogged: false,
+    _rifeCapSticky: false,
+    _rifeCapStickyLogged: false,
     _rifeCapFps: 0,
     _rifeCapLowSince: 0,
     _rifeCapLimit: 0,
     _rifeFollowWaitAt: 0,
     _presentFps: 0,
+    _drawFpsNow: 0,            // ★ 2.2.36（P0-C）：实测绘制节拍（门禁恢复判据）
+    _rifeMissWinTimes: [],     // ★ 2.2.36（P0-C）：3s miss 窗口（恢复要求为空）
     _rifeEpoch: 0,
     _rifeMidTex: 'mid-tex',
     _rifeMidW: 1280,
@@ -90,6 +96,7 @@ function makeSelf(overrides, logs) {
     _rifeActiveLogged: true,
     _rifeGpuTimes: [1.2, 1.3],
     _rifeHalfRate: true,
+    _stepRifeTier: () => {},   // ★ 2.2.33：振荡锁死时降档（测试桩，不实际切档）
     __clock: clock,
   };
   return sandbox.__makeSelf(Object.assign(base, overrides || {}));
@@ -156,10 +163,11 @@ test('行为：30fps 源不触发上限（正常插帧）', () => {
   assert.equal(logs.length, 0);
 });
 
-test('行为：恢复只看窗口实测帧率，且需持续 2s 低于上限-5（迟滞防抖）', () => {
+test('行为：恢复需源帧率持续 2s 低于上限-5，且呈现节奏确认恢复（迟滞防抖）', () => {
   const logs = [];
   const self = makeSelf({ _srcFps: 0, _mediaDtMin: 1 / 60 }, logs);
   assert.equal(runGate(self), true);
+  self._drawFpsNow = 60;   // ★ 2.2.36（P0-C）：RIFE 关闭后实测绘制节拍恢复到 60（替代 rAF 口径）
 
   // 1) 窗口内 min dt 偶发隔帧变成 1/30：_srcFps 仍是 60 —— 不得恢复
   //    （旧实现拿 _mediaDtMin 判恢复，会在这里恢复后 15ms 再关闭，画面抖动）
@@ -184,7 +192,7 @@ test('行为：恢复只看窗口实测帧率，且需持续 2s 低于上限-5�
   self._srcFps = 60;
   self._mediaDtMin = 1 / 60;
   assert.equal(runGate(self), true);
-  assert.equal(self._rifeCapLowSince, 0, '回到高帧率应清迟滞计时');
+  assert.equal(self._rifeCapStableSince, 0, '呈现节奏回落应清恢复计时');
 
   // 5) 再次 30fps 并持续 2s → 恢复
   self._srcFps = 30;
@@ -206,6 +214,71 @@ test('行为：恢复只看窗口实测帧率，且需持续 2s 低于上限-5�
   assert.match(logs[logs.length - 1], /RIFE 已自动关闭：源帧率 60fps ≥ 上限 60fps/);
 });
 
+test('行为：绘制节拍未恢复（被 RIFE 负载压住）/miss 窗口未干净时不恢复 —— 防开/关振荡', () => {
+  const logs = [];
+  const self = makeSelf({ _srcFps: 0, _mediaDtMin: 1 / 60 }, logs);
+  assert.equal(runGate(self), true);
+  // 源帧率 30fps 持续偏低 5s（旧口径会恢复），但实测绘制节拍仍被压到 30fps
+  self._srcFps = 30;
+  self._mediaDtMin = 1 / 30;
+  self._presentFps = 60;    // rAF 刷新率仍“看起来”是 60 —— 旧判据被它骗过
+  self._drawFpsNow = 30;
+  self.__clock.t += 5000;
+  assert.equal(runGate(self), true, '绘制节拍 30 < 上限-5 → 即使源帧率持续偏低也不恢复');
+  assert.equal(self._rifeFpsCapped, true, '保持关闭（源帧节奏稳定，好过开/关跳变）');
+  // 绘制节拍恢复但 3s miss 窗口未干净 → 仍不恢复（miss 是「真信号」的另一半条件）
+  self._drawFpsNow = 60;
+  self._rifeMissWinTimes = [self.__clock.t - 500];
+  assert.equal(runGate(self), true, 'miss 窗口非空 → 不恢复');
+  self._rifeMissWinTimes = [];
+  assert.equal(runGate(self), true, '刚恢复绘制节拍未满 2s → 保持关闭');
+  self.__clock.t += 2100;
+  assert.equal(runGate(self), false, '绘制节拍恢复 + miss 窗口干净 + 持续 2s → 恢复插帧');
+  assert.equal(self._rifeFpsCapped, false);
+});
+
+test('行为：恢复后 4s 内反复命中上限 → 振荡锁死，_resetRifeState 解除', () => {
+  const logs = [];
+  const self = makeSelf({ _srcFps: 0, _mediaDtMin: 1 / 60 }, logs);
+  // 第 1 次关闭 → 恢复（呈现 60fps；恢复计时从首次满足条件的调用起算）
+  assert.equal(runGate(self), true);
+  self._srcFps = 30;
+  self._mediaDtMin = 1 / 30;
+  self._drawFpsNow = 60;
+  assert.equal(runGate(self), true, '恢复计时起点（未满 2s）');
+  self.__clock.t += 2100;
+  assert.equal(runGate(self), false, '第 1 次恢复');
+  // 恢复后 1s 再次命中上限（第 1 个振荡周期，迟滞窗口升到 4s）
+  self._srcFps = 0;
+  self._mediaDtMin = 1 / 60;
+  self.__clock.t += 1000;
+  assert.equal(runGate(self), true);
+  assert.equal(self._rifeCapStableMs, 4000, '振荡一次 → 恢复窗口升档');
+  // 第 2 个振荡周期 → 锁死（恢复窗口已升档到 4s）
+  self._srcFps = 30;
+  self._mediaDtMin = 1 / 30;
+  self._drawFpsNow = 60;
+  assert.equal(runGate(self), true, '恢复计时起点（升档后未满 4s）');
+  self.__clock.t += 4100;
+  assert.equal(runGate(self), false, '第 2 次恢复');
+  self._srcFps = 0;
+  self._mediaDtMin = 1 / 60;
+  self.__clock.t += 1000;
+  assert.equal(runGate(self), true, '第 3 次关闭');
+  assert.equal(self._rifeCapSticky, true, '反复振荡 → 锁死');
+  assert.ok(logs.some((l) => /开\/关反复振荡/.test(l)), '振荡锁死应打日志（随后还有常规关闭日志）');
+  // 锁死后即使源帧率/绘制节拍都满足恢复条件也不再恢复
+  self._srcFps = 30;
+  self._mediaDtMin = 1 / 30;
+  self._drawFpsNow = 60;
+  self.__clock.t += 10000;
+  assert.equal(runGate(self), true, '锁死期间不恢复（保持稳定源帧节奏）');
+  assert.equal(self._rifeFpsCapped, true);
+  // 源码锚点：设置作废路径解除锁死
+  assert.ok(videoSrc.includes('this._rifeCapSticky = false;'),
+    '_resetRifeState 必须能解除振荡锁死');
+});
+
 test('行为：上限 30 时 30fps 关闭、24fps 正常、25fps 持续 2s 才恢复（边界）', () => {
   const logs = [];
   const s30 = makeSelf({ settings: { rifeMaxFps: 30 }, _mediaDtMin: 1 / 30 }, logs);
@@ -213,9 +286,10 @@ test('行为：上限 30 时 30fps 关闭、24fps 正常、25fps 持续 2s 才�
   assert.equal(s30._rifeCapFps, 30);
   const s24 = makeSelf({ settings: { rifeMaxFps: 30 }, _mediaDtMin: 1 / 24 }, logs);
   assert.equal(runGate(s24), false, '24fps < 30 → 插入');
-  // 25fps 恰在迟滞边界 25 → 需持续 2s 才恢复
+  // 25fps 恰在迟滞边界 25 → 需持续 2s 才恢复（实测绘制节拍 30fps 已恢复）
   s30._srcFps = 25;
   s30._mediaDtMin = 1 / 25;
+  s30._drawFpsNow = 30;
   assert.equal(runGate(s30), true);
   s30.__clock.t += 2100;
   assert.equal(runGate(s30), false, '25fps ≤ 上限-5 持续 2s → 恢复');
@@ -277,7 +351,7 @@ test('源码锚点：命中上限真正关闭而非只跳过；在途生成按�
   // 在途生成：调用前捕获代号，then 里比对
   const callAt = videoSrc.indexOf('generateMid(this.device, prevTex, currTex');
   assert.ok(callAt > 0, '找到 generateMid 调用');
-  const seg = videoSrc.slice(callAt - 400, callAt + 900);
+  const seg = videoSrc.slice(callAt - 900, callAt + 1400);
   assert.match(seg, /const rifeEpoch = this\._rifeEpoch \|\| 0;/, '调用前捕获代号');
   assert.match(seg, /if \(\(this\._rifeEpoch \|\| 0\) !== rifeEpoch\) return;/, 'then 里丢弃过期结果');
   assert.ok(videoSrc.indexOf('const rifeEpoch = this._rifeEpoch || 0;') < callAt,

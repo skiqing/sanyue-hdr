@@ -16,8 +16,35 @@ let _initKey = '';
 let _initDevice = null;
 let _initFailedAt = 0;
 let _initFailLogged = false;
+let _ctxInvalidated = false;         // ★ 2026-12-22：扩展上下文已失效 → 永久停试
+let _ctxInvalidatedLogged = false;
 // 初始化失败后的退避重试间隔（权重 fetch/编译失败不应变成每帧重试）
 const INIT_RETRY_MS = 30000;
+
+// 初始化失败后的退避窗口（prewarm / ensureRT 共用同一口径）
+function initBackedOff() {
+  // ★ 2026-12-22：扩展重载/更新后旧页面上下文永久失效 —— 不再周期重试
+  if (_ctxInvalidated) return true;
+  return !!_initFailedAt && performance.now() - _initFailedAt < INIT_RETRY_MS;
+}
+
+// ★ 2026-12-22：扩展上下文是否已失效（chrome.runtime 不可用 / runtime.id 变空）。
+//   真实 Chrome content script 的 runtime 一定有 id；扩展重载后旧页面里该
+//   上下文永久失效（抛 "Extension context invalidated."），只有刷新页面才恢复。
+//   单测桩只提供 getURL、不带 id 字段 —— 保持兼容按「仍有效」处理。
+function extensionContextGone() {
+  try {
+    if (typeof chrome === 'undefined') return false;
+    if (!chrome.runtime) return true;
+    if (!('id' in chrome.runtime)) return false;
+    return !chrome.runtime.id;
+  } catch { return true; }
+}
+
+function isContextInvalidatedError(e) {
+  const msg = e && (e.message != null ? e.message : e);
+  return /extension context invalidated/i.test(String(msg));
+}
 
 // 权重缓存：2.9MB 每次重建都 fetch 是纯浪费（分辨率切换会触发重建）
 const _weightCache = { bin: null, manifest: null };
@@ -28,6 +55,12 @@ function detectF16(device) {
     const caps = device.features;
     return caps.has('shader-f16');
   } catch { return false; }
+}
+
+// dataset 逃逸阀统一读取：受限环境/无 document 时一律视为未设置。
+function datasetFlag(name) {
+  try { return globalThis.document?.documentElement?.dataset?.[name] || ''; }
+  catch { return ''; }
 }
 
 // 加载权重（Chrome 扩展内 fetch；成功后缓存，失败留给退避逻辑重试）
@@ -79,9 +112,7 @@ function noteTuneInfo(key, status, desc, ms) {
 }
 
 function convTuneDatasetFlag() {
-  try {
-    return globalThis.document?.documentElement?.dataset?.rifeTune || '';
-  } catch { return ''; }
+  return datasetFlag('rifeTune');
 }
 
 function convTuneTimeoutMs() {
@@ -113,7 +144,10 @@ function sanitizeConvTune(raw, co, hasSubgroups) {
   if (!raw || typeof raw !== 'object') return null;
   const wgx = raw.wgx == null ? 8 : Number(raw.wgx);
   const wgy = raw.wgy == null ? 8 : Number(raw.wgy);
-  if ((wgx !== 8 && wgx !== 16) || (wgy !== 8 && wgy !== 16)) return null;
+  // ★ 2026-12-22：v4 内核族含 16×4（大网格/高分辨率下 tile 更小、并行度更高，
+  //   实测 1080p 120×68 网格可能胜出），wgy 白名单须包含 4；其余族仍只允许 8/16。
+  const wgyOk = wgy === 8 || wgy === 16 || (!!raw.v4 && wgy === 4);
+  if ((wgx !== 8 && wgx !== 16) || !wgyOk) return null;
   const slab = Number(raw.slab);
   if (!Number.isInteger(slab) || slab < 1 || slab > 32) return null;
   let tune;
@@ -185,6 +219,11 @@ function sanitizeConvTune(raw, co, hasSubgroups) {
   return tune;
 }
 
+// conv 内核描述里的 workgroup 后缀（两处共用，避免口径漂移）
+function describeConvWg(t) {
+  return t.wgx ? ' · wg' + t.wgx + 'x' + (t.wgy || 8) : '';
+}
+
 function describeS2Tune(s2) {
   if (!s2) return '';
   if (s2.v4) {
@@ -198,11 +237,11 @@ function describeS2Tune(s2) {
 function describeConvTune(t) {
   if (t.v4) {
     return 'v4 coc' + t.coc + '/slab' + t.slab
-      + (t.wgx ? ' · wg' + t.wgx + 'x' + (t.wgy || 8) : '')
+      + describeConvWg(t)
       + (t.s2 ? ' · ' + describeS2Tune(t.s2) : '');
   }
   return 'coc' + t.coc + '/slab' + t.slab
-    + (t.wgx ? ' · wg' + t.wgx + 'x' + (t.wgy || 8) : '')
+    + describeConvWg(t)
     + (t.sg ? ' · sg' : '') + (t.w4 ? ' · w4' : '') + (t.v2 ? '/v2' : '')
     + (t.s2 ? ' · ' + describeS2Tune(t.s2) : '');
 }
@@ -320,6 +359,15 @@ async function ensureConvTune(device, w, h, manifest, lin = false) {
   }
   const tune = sanitizeConvTune(best, co, hasSg);
   if (!tune) {
+    // ★ 2026-12-22：无效结果不再静默 —— 记下候选/校验参数，便于定位选中了
+    //   哪个变体、为何被拒（旧实现只记 status=invalid 无日志，问题被藏住）。
+    if (!timedOut && !tuneFailed) {
+      const rb = best && typeof best === 'object' ? best : {};
+      console.warn('[HDR Vision] RIFE 卷积内核调优结果未通过校验（已回退默认内核）: '
+        + JSON.stringify({ coc: rb.coc, slab: rb.slab, wgx: rb.wgx, wgy: rb.wgy,
+          v4: !!rb.v4, sg: !!rb.sg, w4: !!rb.w4, v2: !!rb.v2, ms: rb.ms })
+        + ' · co=' + co + ' subgroups=' + !!hasSg);
+    }
     noteTuneInfo(key, timedOut ? 'timeout' : (tuneFailed ? 'fail' : 'invalid'), '', null);
     _tuneMem.set(key, null);
     return null;
@@ -346,9 +394,20 @@ const _initFlights = [];      // [{ device, key, promise }] 同键单飞（不�
 //   （线性光 flow 开启时带 ':lin' 后缀）。旧实现 findReadyRT / getRuntimeInfo
 //   仍用无后缀 key，导致 isReady 找不到 ':lin' RT → 渲染侧永远停在 warming 不生成
 //   （退回实时源帧 = 规律性抖动），且调优/统计缓存键对不上。
+// ★ 2026-12-19 重评备注：':lin' 分叉保留、默认关；线性光只在暗部带噪渐变
+//   有小幅收益，亮部/云纹/边缘持平或变差，未重新验证前不要默认开。
 function rtCacheKey(w, h) {
   const lin = (globalThis.document?.documentElement?.dataset?.rifeLinearFlow || '') === '1';
   return w + 'x' + h + (lin ? ':lin' : '');
+}
+
+// RT 查找统一入口：当前实例快路径 + 多尺寸缓存；调用方决定是否提升为当前 _rt。
+function findCachedRT(device, key) {
+  if (_rt && _rtDevice === device && _rtKey === key) return _rt;
+  for (const e of _rtCache) {
+    if (e.device === device && e.key === key) return e.rt;
+  }
+  return null;
 }
 
 // ★ 2.2.23：初始化/首次调优与播放解耦 —— 供渲染器非阻塞预热。
@@ -357,11 +416,7 @@ function rtCacheKey(w, h) {
 //   不阻塞调用方；渲染器在预热期间继续实时源帧渲染，就绪后再从当前帧起插。
 function findReadyRT(device, w, h) {
   const key = rtCacheKey(w, h);
-  if (_rt && _rtDevice === device && _rtKey === key) return _rt;
-  for (const e of _rtCache) {
-    if (e.device === device && e.key === key) return e.rt;
-  }
-  return null;
+  return findCachedRT(device, key);
 }
 
 function isReady(device, w, h) {
@@ -372,7 +427,7 @@ function prewarm(device, w, h) {
   if (!device || !(w > 0) || !(h > 0)) return false;
   if (findReadyRT(device, w, h)) return true;
   if (!detectF16(device)) return false;   // 无 shader-f16：不预热也不刷日志
-  if (_initFailedAt && performance.now() - _initFailedAt < INIT_RETRY_MS) return false;
+  if (initBackedOff()) return false;
   const p = ensureRT(device, w, h);
   if (p && typeof p.catch === 'function') p.catch(() => {});
   return false;
@@ -383,17 +438,15 @@ async function ensureRT(device, w, h) {
   //   线性化改变 trunk 输入分布，RT 管线与调优缓存都按它分叉
   const lin = (globalThis.document?.documentElement?.dataset?.rifeLinearFlow || '') === '1';
   const key = w + 'x' + h + (lin ? ':lin' : '');
-  if (_rt && _rtDevice === device && _rtKey === key) return _rt;
-  for (const e of _rtCache) {
-    if (e.device === device && e.key === key) {
-      _rt = e.rt; _rtKey = key; _rtDevice = device;
-      return e.rt;
-    }
+  const cached = findCachedRT(device, key);
+  if (cached) {
+    _rt = cached; _rtKey = key; _rtDevice = device;
+    return cached;
   }
   if (_initPromise && _initDevice === device && _initKey === key) return _initPromise;
   for (const f of _initFlights) if (f.device === device && f.key === key) return f.promise;
   // 失败退避：权重/编译错误不应每帧重试刷屏
-  if (_initFailedAt && performance.now() - _initFailedAt < INIT_RETRY_MS) return null;
+  if (initBackedOff()) return null;
 
   _initKey = key;
   _initDevice = device;
@@ -445,6 +498,20 @@ async function ensureRT(device, w, h) {
       return rt;
     } catch (e) {
       if (_rtKey === key && _rtDevice === device) { _rt = null; _rtKey = ''; _rtDevice = null; }
+      // ★ 2026-12-22：扩展已更新/重载 —— 旧页面扩展上下文失效不是 RIFE 故障。
+      //   旧实现按「RIFE 初始化失败，30s 后重试」处理：退避计时到点又重试、
+      //   每次都抛同一个 Extension context invalidated，页面长期停在帧混合且
+      //   误导排查方向。这里识别后一次性停试，仅提示刷新页面。
+      if (isContextInvalidatedError(e) || extensionContextGone()) {
+        _ctxInvalidated = true;
+        _initFailedAt = 0;
+        if (!_ctxInvalidatedLogged) {
+          _ctxInvalidatedLogged = true;
+          console.info('[HDR Vision] 扩展已更新或重载，旧页面停止初始化 RIFE'
+            + '（保持当前渲染，刷新页面后恢复）');
+        }
+        return null;
+      }
       _initFailedAt = performance.now();
       if (!_initFailLogged) {
         _initFailLogged = true;
@@ -511,9 +578,7 @@ function ensureMidTex(device, w, h) {
 
 // 静态早退的运行时逃逸阀（对齐 data-rife-no-fuse 的取证开关）
 function staticSkipDisabled() {
-  try {
-    return (globalThis.document?.documentElement?.dataset?.rifeStaticSkip || '') === '0';
-  } catch { return false; }
+  return datasetFlag('rifeStaticSkip') === '0';
 }
 
 // 静态探针采样节奏：静态场景持续存在，决策迟一帧无感；读回 + 微任务开销减半。
@@ -530,9 +595,7 @@ let _fullStaticArmed = false;
 const FULL_STATIC_VERDICTS = 10;
 
 function _fullStaticMode() {
-  try {
-    return (globalThis.document?.documentElement?.dataset?.rifeStaticSkip || '') === 'full';
-  } catch { return false; }
+  return datasetFlag('rifeStaticSkip') === 'full';
 }
 
 function _noteFullStatic(staticNow) {
@@ -544,9 +607,19 @@ function _noteFullStatic(staticNow) {
 // ★ 2.2.2：GPU 计时探针逃逸阀 —— dataset.rifeGpuProbe='wall' 回到旧的墙钟口径
 //   （含队列前序/同步往返；现场对比「探针污染」或驱动时间戳异常时兜底用）。
 function gpuProbeWallMode() {
-  try {
-    return (globalThis.document?.documentElement?.dataset?.rifeGpuProbe || '') === 'wall';
-  } catch { return false; }
+  return datasetFlag('rifeGpuProbe') === 'wall';
+}
+
+// 墙钟兜底 + pass 级时间戳优先：两路生成共用同一解析口径。
+function resolveGpuMs(wall, timed) {
+  return Promise.all([wall, timed ? timed.gpuMs : null])
+    .then(([wallMs, tsMs]) => (typeof tsMs === 'number' && Number.isFinite(tsMs) ? tsMs : wallMs))
+    .catch(() => null);
+}
+
+// 静态判定的 skip 值（受 dataset 逃逸阀约束），两路生成共用。
+function staticSkipFrom(st) {
+  return st && !staticSkipDisabled();
 }
 
 // prepPair + runT（每对帧调用一次 trunk + 一次 head）
@@ -583,9 +656,7 @@ async function generateMid(device, prevTex, currTex, w, h, outTex) {
     const wall = (device.queue.onSubmittedWorkDone
       ? device.queue.onSubmittedWorkDone()
       : Promise.resolve()).then(() => performance.now() - t0).catch(() => null);
-    const done = Promise.all([wall, timed ? timed.gpuMs : null])
-      .then(([wallMs, tsMs]) => (typeof tsMs === 'number' && Number.isFinite(tsMs) ? tsMs : wallMs))
-      .catch(() => null);
+    const done = resolveGpuMs(wall, timed);
     return {
       mid,
       done: done.then((gpuMs) => {
@@ -596,7 +667,7 @@ async function generateMid(device, prevTex, currTex, w, h, outTex) {
           if (sample) {
             rt.pollStatic().then((st) => {
               if (st !== null) {
-                const skip = st && !staticSkipDisabled();
+                const skip = staticSkipFrom(st);
                 rt.setStatic(skip);
                 // ★ 2.2.16：全图挂起只允许 dataset.rifeStaticSkip='full' 显式开启。
                 //   旧实现无条件按 skip 武装 _fullStaticArmed，默认设置下也会在
@@ -641,9 +712,7 @@ async function generateMids(device, prevTex, currTex, w, h, ts, outTexs) {
     const wall = (device.queue.onSubmittedWorkDone
       ? device.queue.onSubmittedWorkDone()
       : Promise.resolve()).then(() => performance.now() - t0).catch(() => null);
-    const done = Promise.all([wall, timed ? timed.gpuMs : null])
-      .then(([wallMs, tsMs]) => (typeof tsMs === 'number' && Number.isFinite(tsMs) ? tsMs : wallMs))
-      .catch(() => null);
+    const done = resolveGpuMs(wall, timed);
     return {
       mids: outTexs.slice(0, ts.length),
       done: done.then((gpuMs) => {
@@ -652,7 +721,7 @@ async function generateMids(device, prevTex, currTex, w, h, ts, outTexs) {
           if (sample) {
             rt.pollStatic().then((st) => {
               if (st !== null) {
-                const skip = st && !staticSkipDisabled();
+                const skip = staticSkipFrom(st);
                 rt.setStatic(skip);
                 // ★ 2.2.16：全图挂起只允许 dataset.rifeStaticSkip='full' 显式开启。
                 //   旧实现无条件按 skip 武装 _fullStaticArmed，默认设置下也会在
@@ -691,6 +760,8 @@ function destroy() {
   _initDevice = null;
   _initFailedAt = 0;
   _initFailLogged = false;
+  _ctxInvalidated = false;          // ★ 2026-12-22：模块销毁/测试复位清失效标记
+  _ctxInvalidatedLogged = false;
   _midTexDevice = null;
   _midTexW = 0;
   _midTexH = 0;
@@ -722,14 +793,8 @@ function getRuntimeInfo(device, w, h) {
         }
       }
     }
-    let rt = null;
     const key = rtCacheKey(w, h);
-    if (_rt && _rtDevice === device && _rtKey === key) rt = _rt;
-    if (!rt) {
-      for (const e of _rtCache) {
-        if (e.device === device && e.key === key) { rt = e.rt; break; }
-      }
-    }
+    const rt = findCachedRT(device, key);
     const st = rt && rt.stats;
     const stats = st
       ? { submits: st.submits || 0, pairs: st.pairs || 0, phases: st.phases || 0 }

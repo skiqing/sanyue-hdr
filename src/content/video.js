@@ -90,11 +90,105 @@ const _RIFE_MAX_PHASES = 6;
 // ★ 2.2.16：弹性槽位队列上限（最多约两对的多相位槽位；远超正常 ±1 槽抖动缓冲）
 // ★ 2.2.18（P3-E）：6× 一对 6–7 槽 → 上限 10 → 12，容得下两对（6+6）
 const _RIFE_SLOT_QUEUE_MAX = 12;
+// ★ 2.2.36（P0-A）：绘制 trace 环形缓冲上限（60fps × 10s，足够覆盖一次降档/预热窗口）
+const _RIFE_DRAW_TRACE_MAX = 600;
+// ★ 2.2.38（P1-D）：预热（内核调优）超时上限 —— 实测 1080p/720p/540p 调优 5.6–6.3s，
+//   取 2 倍余量 12s；超时说明调优失败/设备错配，直接降级帧混合给出结论，
+//   不再无限 30fps 兜底或 2s 冷却循环重试（原 8s 看门狗在真机负载下还会误报）。
+const _RIFE_WARM_TIMEOUT_MS = 12000;
+// ★ 2026-12-23（P0-A/B）：倍率播放与可见性挂起 ——
+//   · 倍率播放：源帧到达节奏 = 媒体帧率 × playbackRate（壁钟源帧率），RIFE 的目标/上限/
+//     呈现压力/GPU 预算统一按壁钟口径；非 1× 禁用半速（避免跳对破坏相位规划）；
+//   · 可见性：整窗隐藏/最小化显式挂起（清连续性/决策窗口、停呈现循环，不暂停播放），
+//     恢复重建并给 300ms 宽限（恢复瞬态空槽不计 miss）；
+//   · rAF 停摆兜底：播放中呈现拍间隔 >500ms 视作一次停摆恢复（覆盖隐藏未触发事件）；
+//   · 运行时逃逸阀：dataset.rifeRateAware='0'（旧倍速口径）、dataset.rifeVisSuspend='0'。
+const _RIFE_PRESENT_STALL_MS = 500;
+const _RIFE_RESUME_GRACE_MS = 300;
+// ★ 2026-12-24：时基槽位规划（按源帧到达间隔 Δm 落媒体时间网格）——
+//   一对源帧产出多少槽由本对跨度 Δm 决定：槽数 = Δm × outMediaFps（+ 网格边界），
+//   与 rVFC 是否丢帧/跳帧无关；Δm 恒定时与 _planRifePair(mEff) 逐对同构。
+//   逃逸阀 dataset.rifeTimePlan='0' 回退旧固定 mEff 规划（含丢帧 0.97 退让）。
+const _RIFE_TIME_QUEUE_MAX = 6;        // 时基模式队列上限（可容纳 3–4 槽跳帧对 + 余槽）
+const _RIFE_TIME_LEAD_SLOTS = 2;       // 重建后首批槽启动 lead（推后 2 个输出槽周期，约 33ms）
+const _RIFE_TIME_MAX_SPAN = 0.5;       // 单对最大媒体跨度（秒）；超过按不连续重建
 // ★ 2.2.26：显式质量档阶梯（模块级 —— _stepRifeTier 与 _ensureRifeTextures 共用）。
 //   Q0 画质基准实测 sharp 细节保留：基准档 0.63–0.69 / 720p 0.41–0.45 / 480p
 //   0.28–0.48 / 360p 0.34–0.44；PSNR 因「模糊奖励」随降档反而升高，不能当判据。
 //   基准档（原生 / 长边>1440 强制 720p / 降采样开关）之下逐级 720p → 480p → 360p。
 const TIER_MULT = [1, 2 / 3, 1 / 2, 1 / 3];
+
+// ★ 2026-12-23：切镜检测 GPU 异步化 —— 旧实现每源帧在主线程用 2D canvas
+//   drawImage(1080p)+getImageData 同步回读 64×36 缩略图（微基准 p50 4.3ms /
+//   p99 24–25ms），周期性拖慢主线程并把 rAF 节拍打成 25–30ms + 4–8ms 成对
+//   （约 133ms 一次），快速摇镜时表现为 7.5Hz 周期性微顿。
+//   新路径：compute shader 直接在 RIFE 输入纹理（prev/curr，rgba8unorm）上
+//   按 64×36 网格 4×4 子采样，用原子累加把 mad / changed / 亮度相关统计写入
+//   32 字节 storage buffer，再异步 mapAsync 读回；不碰主线程像素回读。
+const _RIFE_CUT_WGSL = `
+const CUT_W: u32 = 64u;
+const CUT_H: u32 = 36u;
+
+struct CutUbo {
+  cw: f32,
+  ch: f32,
+  pad0: f32,
+  pad1: f32,
+};
+
+@group(0) @binding(0) var prevTex: texture_2d<f32>;
+@group(0) @binding(1) var currTex: texture_2d<f32>;
+@group(0) @binding(2) var<uniform> ubo: CutUbo;
+@group(0) @binding(3) var<storage, read_write> stats: array<atomic<u32>, 8>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let cx = gid.x;
+  let cy = gid.y;
+  if (cx >= CUT_W || cy >= CUT_H) { return; }
+  let cw = ubo.cw;
+  let ch = ubo.ch;
+  let x0 = f32(cx) * cw / f32(CUT_W);
+  let x1 = f32(cx + 1u) * cw / f32(CUT_W);
+  let y0 = f32(cy) * ch / f32(CUT_H);
+  let y1 = f32(cy + 1u) * ch / f32(CUT_H);
+  var sa = vec3<f32>(0.0, 0.0, 0.0);
+  var sb = vec3<f32>(0.0, 0.0, 0.0);
+  let maxX = max(i32(cw) - 1, 0);
+  let maxY = max(i32(ch) - 1, 0);
+  for (var sy: i32 = 0; sy < 4; sy = sy + 1) {
+    for (var sx: i32 = 0; sx < 4; sx = sx + 1) {
+      let u = (f32(sx) + 0.5) / 4.0;
+      let v = (f32(sy) + 0.5) / 4.0;
+      let ix = clamp(i32(floor(x0 + (x1 - x0) * u)), 0, maxX);
+      let iy = clamp(i32(floor(y0 + (y1 - y0) * v)), 0, maxY);
+      let coord = vec2<i32>(ix, iy);
+      sa = sa + textureLoad(prevTex, coord, 0).rgb;
+      sb = sb + textureLoad(currTex, coord, 0).rgb;
+    }
+  }
+  let a = sa * (255.0 / 16.0);
+  let b = sb * (255.0 / 16.0);
+  let d = (abs(b.x - a.x) + abs(b.y - a.y) + abs(b.z - a.z)) / 3.0;
+  atomicAdd(&stats[0], u32(round(d * 16.0)));
+  if (d > 30.0) { atomicAdd(&stats[1], 1u); }
+  let ar = u32(round(a.x));
+  let ag = u32(round(a.y));
+  let ab = u32(round(a.z));
+  let br = u32(round(b.x));
+  let bg = u32(round(b.y));
+  let bb = u32(round(b.z));
+  let ya = (77u * ar + 150u * ag + 29u * ab) >> 8u;
+  let yb = (77u * br + 150u * bg + 29u * bb) >> 8u;
+  atomicAdd(&stats[2], ya);
+  atomicAdd(&stats[3], yb);
+  atomicAdd(&stats[4], ya * ya);
+  atomicAdd(&stats[5], yb * yb);
+  atomicAdd(&stats[6], ya * yb);
+  atomicAdd(&stats[7], 1u);
+}
+`;
+const _RIFE_CUT_GPU_TIMEOUT_MS = 35;
 
 class VideoRenderer {
   constructor(shared, video, settings) {
@@ -214,6 +308,15 @@ class VideoRenderer {
     this._rifeEpoch = 0;              // 生成代号：关闭/重置使在途 generateMid 结果作废
     this._rifeCapLowSince = 0;        // 关闭态下窗口帧率持续偏低的起始时刻（恢复迟滞）
     this._rifeCapLimit = 0;           // ★ 2.2.15：关闭时的有效上限（跟随刷新率后上限变化可立即恢复）
+    // ★ 2.2.33：恢复迟滞升级 + 振荡锁死（弱 GPU 上 RIFE 负载把呈现压到源帧率时，
+    //   闸门会在开/关间 ~3s 周期振荡，运动物体在源帧节奏与插值节奏间跳变 = 抖动）
+    this._rifeCapStableSince = 0;     // 呈现节奏确认恢复后的持续计时起点
+    this._rifeCapStableMs = 2000;     // 恢复所需持续时长（反复振荡时逐级拉长）
+    this._rifeResumeAt = 0;           // 最近一次恢复插帧的时刻（振荡计数基准）
+    this._rifeCapCycles = 0;          // 恢复后 4s 内再次命中上限的次数
+    this._rifeCapSticky = false;      // 振荡锁死：保持关闭直到设置/状态作废
+    this._rifeCapStickyLogged = false;// 振荡锁死日志只打一次
+    this._rifePresPressSince = 0;     // 呈现压力持续计时（降档迟滞，_notePresentPressure）
     this._rifeFollowWaitAt = 0;       // ★ 2.2.15：跟随刷新率等待实测呈现帧率的起始时刻
     // ★ 2.2.7：60fps 呈现调度 —— 源帧 tick 画延迟一帧的源帧，rAF 在源帧中点画 mid。
     //   旧实现只在 rVFC 回调里画，30fps 源只能输出 30 次/秒（且每次都画上一对 mid，
@@ -246,8 +349,39 @@ class VideoRenderer {
     this._rifeNextSlotAt = 0;         // 下一个输出槽位的时刻（rAF ts 时基，ms）
     this._rifeSnapLastAt = 0;         // ★ 2.2.17：整数拍（snap）模式上次呈现时刻
     this._rifeGenPending = false;     // ★ 2.2.17：rVFC 记下的延后生成请求（P3-B）
-    this._rifeLateSlots = 0;          // 迟到/回退槽位计数（诊断）
-    this._rifePublishedSeq = 0;       // 已发布 pair 对应的源帧序号
+    this._rifeLateSlots = 0;          // rAF 停顿/迟到槽位计数（★ 2.2.36 P0-C 起仅诊断，不参与决策）
+    this._rifeWarmingAt = 0;         // ★ 2.2.35/2.2.38：预热计时起点（P1-D：仅等首轮调优，超时→degrade）
+    // ★ 2.2.36（P0-A）：观测重建 —— 绘制 trace / miss / 节奏统计（决策与探针的唯一 ground truth）
+    this._rifeDrawTrace = [];         // 环形 trace：{ t, k:0=src/1=mid, f:0=hold/1=真纹理, miss:0/1 }
+    this._rifeDrawTraceIdx = 0;       // 环写下标（满 _RIFE_DRAW_TRACE_MAX 后覆盖最旧）
+    this._rifeMissMid = 0;            // mid 槽缺席次数（队列空 / 占位未回填 → 兜底绘制）
+    this._rifeMissSrc = 0;            // source 槽缺席次数（异常态，理想恒 0）
+    this._rifeMissCut = 0;            // ★ 2.2.37：切镜占位 hold 次数（预期行为，不计容量缺席）
+    this._rifeDrawTimes = [];         // 最近 60 次绘制时间戳（drawFps 窗口）
+    this._rifeDrawMids = [];          // 与 _rifeDrawTimes 对齐：1=真 mid 绘制，0=非 mid/hold
+    this._rifeLastShownTex = null;    // 上一已显示纹理（P0-B hold 基准；P0-A 仅记录）
+    this._rifeSlotStarved = false;    // 槽位持续缺席 → 停插帧（P0-C：原画档出口，sticky 到 reset）
+    this._rifeTierLatchedByMiss = false; // miss 驱动降档锁存（P0-C：锁存期禁止自动升档）
+    // ★ 2.2.36（P0-C）：决策收敛 —— miss 窗口 + 一次性锁存 + 真实绘制节拍
+    this._rifeMissWinTimes = [];      // 3s 滚动窗口内的「缺席事件段」时刻（≥3 判撑不住）
+    this._rifeMissActed = false;      // 本窗口已触发过降档动作（防同一窗口重复动作）
+    this._rifeMissAtHealth = 0;       // 上次健康检查时的 _rifeMissBurstCount 快照（算增量）
+    // ★ 2.2.37：缺席按「事件段」计数 —— 连续缺席帧（空队列卡顿一次持续几十 ms）
+    //   合并为 1 段；被正常绘制（命中/切镜 hold）隔开才算新的一段。单次卡顿突发
+    //   不再误触发降档/starved（真机：L 一次 ~50ms 卡顿 3 连 miss 曾触发降档，
+    //   K 6.5s 内 2 次孤立 miss 触发 starved）。持续撑不住 = 3s 内 ≥3 段。
+    this._rifeMissBurstCount = 0;     // 缺席事件段累计计数（诊断 + 健康窗口增量）
+    this._rifeDrawWasMiss = false;    // 上一次绘制是否是缺席（连续 miss 合并同一段）
+    this._rifeCleanAt = 0;            // 最近一次进入「窗口干净」的时间（升档解锁 60s 计时基准）
+    this._rifeTierUpTried = false;    // 已试过「解锁升档」（升后若再 miss → 本会话禁升）
+    this._rifeTierUpBan = false;      // 本会话永久禁自动升档（升后再次 miss）
+    this._drawTimes = [];             // 最近 60 次成功绘制时刻（真实绘制节拍）
+    this._drawFpsNow = 0;             // 实测绘制帧率（_drawOnce 更新；门禁恢复/呈现压力判据）
+    // 稳态标志：本区间（换档/关闭/复位以来）至少发布过一对槽位。首次建流/预热
+    // 完成到首对发布之间的空队列不算 miss（启动抖动），避免误降档/误 starved。
+    this._rifePairSeen = false;
+    this._rifeSteadySince = 0;        // 本区间首对发布时刻（1s 稳态宽限期，吃掉建流 ramp）
+    this._rifePairSeq = 0;            // ★ 2.2.36（P0-B）：pair 序号（槽位占位与生成结果的配对键）
     this._rifeBgCache = [];           // copy 布局绑定组小缓存（源/mid 纹理交替绑定）
     // ★ 2.2.9：按实际呈现节奏跳过无法上屏的相位 —— rAF 间隔中位数换算实测
     //   呈现帧率（60Hz 屏 ≈ 60fps）；有效输出高于它时钳到呈现帧率、只生成能
@@ -258,6 +392,32 @@ class VideoRenderer {
     this._rifePresentClamped = false; // 有效输出被呈现帧率钳制（诊断）
     this._rifePresentAligned = false; // 有效输出抬高到呈现帧率分频以消除抖动（诊断）
     this._rifePresentPaused = false;  // 呈现帧率不足以插帧 → 暂挂 RIFE 呈现
+    // ★ 2026-12-21（P0-B）：暂停定格改独立 200ms 定时器看护（停 60Hz rAF 空转）
+    this._rifePausedTimer = 0;        // 暂停期定格重绘定时器句柄
+    this._rifePausedDrawAt = 0;       // 暂停定格上次绘制时刻（ms）
+    this._rifePausedDraws = 0;        // 暂停定格绘制累计（诊断）
+    // ★ 2026-12-23（P0-A/B）：倍率口径 + 可见性挂起/停摆恢复状态
+    this._rifeLoopTickAt = 0;         // 上一次 rAF 呈现拍时刻（停摆检测基准）
+    this._rifeHiddenAt = 0;           // 最近一次隐藏挂起时刻（0=当前可见/未挂起）
+    this._rifeStallAt = 0;            // 最近一次 rAF 停摆恢复时刻（诊断）
+    this._rifeResumeGraceUntil = 0;   // 恢复宽限截止（宽限内空槽不计 miss 事件）
+    this._rifeRateTargetKey = '';     // 倍速目标日志去重键
+    this._rifeActualSrcHeld = 0;      // ★ 2026-12-23（P0-A）：浏览器丢帧时采用的实测源帧到达率（0=用理论壁钟值）
+    this._rifeActualSrcUpCount = 0;   // 实测到达率回升确认计数（连续 3 窗口才抬高）
+    this._rifeRateChangeHandler = null;   // video ratechange 监听引用（停渲染对称移除）
+    this._rifeVisibilityHandler = null;   // document visibilitychange 监听引用
+    // ★ 2026-12-24：时基槽位规划状态（按源帧到达间隔 Δm 落媒体时间网格）
+    this._rifePrevMt = -1;            // _rifePrevTex（A 帧）的媒体时间（秒）
+    this._rifeOutAnchorMt = 0;        // 下一个未消费输出网格点（媒体时间；0=未锚定）
+    this._rifeTimePlanActive = false; // 上一对是否用时基规划（诊断/队列/预算口径）
+    this._rifeGenPairId = 0;          // 当前在途生成对应的 pairId
+    this._rifeGenPairWallMs = 0;      // 本对壁钟跨度（ms，供 GPU 预算按跨度折算）
+    this._rifeTimeLeadPending = true; // 下一次时基发布是否给予启动 lead
+    this._rifeLeadUntil = 0;          // 启动 lead 截止时刻（ms；此前只画实时源帧）
+    this._rifeLeadCount = 0;          // 启动 lead 次数（诊断）
+    this._rifeMissLate = 0;           // 孤立生成迟到（占位未回填但生成在途；不计 miss burst）
+    this._rifeLatePairId = 0;         // 连续迟到判定：当前 pair
+    this._rifeLateCount = 0;          // 连续迟到判定：同对迟到槽数
     // ★ 2.2.9：HDR 主管线 pass 级 GPU 计时（诊断归因 HDR 效果 vs RIFE 各占多少）
     this._mainGpuTq = null;
     this._mainGpuResolve = null;
@@ -283,16 +443,27 @@ class VideoRenderer {
     this._rifeStageBindTex = null;
     this._rifeInputPath = '';       // 最近一次取帧实际走的路径（'ext' 零拷贝 / 'copy' staging；诊断）
     this._rifeTierIdx = 0;           // 慢 GPU 自适应质量档（0=基准档 1=720p 2=480p 3=360p）
+    // ★ 2.2.36（P0-C）：首次建纹理前也按设置初始化（原画档 = 非自适应，防启动早期误降档）
+    this._rifeTierAdaptive = (settings?.rifeQualityMode || '1080p') !== 'original';
     this._rifeTierUpStreak = 0;      // ★ 2.2.26：连续余量窗口计数（升档回滞）
     this._rifeTierDownStreak = 0;    // ★ 2.2.26：连续超标窗口计数（降档回滞）
     this._rifeTierCooldownUntil = 0; // ★ 2.2.26：换档后 3s 冷却截止（防 flap）
+    this._rifePrewarmTierIdx = -1;   // ★ 2.2.40（P2-F）：已发起后台预 warm 的下一档索引（-1=未）
     this._rifeCutCount = 0;          // ★ 2.2.26：切镜保护命中次数（诊断）
     this._rifeCutPrev = null;        // ★ 2.2.26：上一源帧 64×36 灰度缩略图
+    this._rifeCutPrevMt = -1;        // ★ 2026-12-22：上一缩略图对应的源帧 mediaTime（丢帧守卫）
+    this._rifeSrcMt = -1;            // ★ 2026-12-22：当前源帧 tick 的 mediaTime（rVFC metadata）
     this._rifeCutCanvas = null;      // 缩略图 canvas（惰性创建）
     this._rifeCutCtx = null;
     this._rifeCutBlocked = false;    // 跨域污染等：永久停用切镜检测
     this._rifeCutTaintLogged = false;
     this._rifeCutLogged = false;     // 「检测到切镜」一次性日志
+    // ★ 2026-12-23：切镜 GPU 异步检测资源（设备级管线 + 3 槽读回环），惰性初始化
+    this._rifeCutGpu = null;
+    this._rifeCutGpuInit = null;
+    this._rifeCutGpuFailed = false;
+    this._rifeCutUboData = null;
+    this._rifeCutGpuSubmits = 0;
     this._rifeContentW = 0;         // 内容在纹理中的实际宽度（UV 修正用）
     this._rifeContentH = 0;         // 内容在纹理中的实际高度（UV 修正用）
     // ★ 2.2.14（C3）：诊断补全 —— 输入重采样 GPU 计时探针 / CPU 开销 / submit 计数 / 占空比
@@ -395,6 +566,9 @@ class VideoRenderer {
     //   估法：相邻回调的 mediaTime 差值最小者就是 1/源帧率（丢帧只会让差值翻倍，
     //   不会变小），比「回调率 ÷ 倍速」稳，不受我们掉队影响。
     this._srcFps = 0;
+    // ★ 2026-12-23（P0-A）：丢帧保护计数 —— 连续窗口最小 media 差值为稳定帧间隔
+    //   整数倍（2–8×）时不立即改写源帧率，连续 3 窗口才认定源帧率真的变了。
+    this._srcRateGuardCount = 0;
     this._mediaDtMin = 0;
     this._lastMediaTime = -1;
     // ★ 2.2.4：已采到的有效 mediaTime 差值个数（帧率上限起播判定用：样本
@@ -443,15 +617,22 @@ class VideoRenderer {
     //   首拍据此无条件作废在途对。
     this._onPlay = () => {
       this._rifeResumePending = true;   // 下一源帧 tick 作废跨暂停状态
+      this._stopRifePausedKeepalive();  // ★ P0-B：恢复播放 → 停定格定时器
+      this._resetRifeDecisionWindows(); // ★ P0-A：暂停/恢复 = 新基线，清压力/miss/节拍窗口
       this._requestRepaint();
     };
-    // ★ 2.2.32：暂停时同步画一帧定格（rAF 的 _requestRepaint 要等下一拍，
-    //   这 16ms 内 WebGPU 交换链可能已被回收 → 暂停瞬间闪一帧黑）。
+    // ★ 2.2.32 + P0-B：暂停时同步画一帧定格，之后由 200ms 定时器低频维持（不再 60Hz rAF）；
+    //   P0-A：暂停/结束不是性能压力 —— 清决策窗口并刷新预热计时，停 rAF 呈现循环。
     this._onPause = () => {
-      this._rifePausedDrawAt = 0;   // 允许定格节流首拍立即画
+      this._rifePausedDrawAt = 0;       // 允许定格首拍立即画
+      this._resetRifeDecisionWindows();
+      this._stopRifePresenter();
       this._requestRepaint();
-      this._drawOnce();             // 同步补一帧，不等 rAF
+      this._drawOnce();                 // 同步补一帧，不等 rAF
+      this._startRifePausedKeepalive();
     };
+    // ★ P0-B：视频自然结束同样进入定格空闲态（ended 不保证触发 pause 事件）
+    this._onEnded = () => { this._onPause(); };
     this._onSeeked = () => {
       this._rifeResumePending = true;   // seek 同样是画面不连续
       this._requestRepaint();
@@ -1076,9 +1257,10 @@ class VideoRenderer {
 
     this.settings = settings;
     this.probe = probeSource(this.video);
-    // ★ 2.1→2.2.27：RIFE 画质档变化 → 作废在途的 RIFE 状态（降级标志 / GPU 探针 /
-    //   中间帧 / 档位决策），否则切档后仍会看到旧档读数，新路径永远不会被尝试。
-    if (prev.rifeQualityMode !== settings.rifeQualityMode) this._resetRifeState();
+    // ★ 2.2.39：RIFE 基线（画质档/上限/跟随/倍率/插帧）变化 → 作废全量状态
+    if (prev.rifeQualityMode !== settings.rifeQualityMode || prev.rifeMaxFps !== settings.rifeMaxFps
+      || prev.rifeFollowRefresh !== settings.rifeFollowRefresh || prev.rifeMultiplier !== settings.rifeMultiplier
+      || prev.frameInterpolation !== settings.frameInterpolation) this._resetRifeState();
     this.sourceIsHDR = this.probe.isHDR;
     // 阶段 2：设置更新重置降档（用户改设置 = 新的手动基线）
     this._resetAutoDegrade();
@@ -1450,6 +1632,9 @@ class VideoRenderer {
       if (drawn && record) {
         this._framesDrawn++;
         this._recordRenderCost(performance.now() - t0);
+        // ★ 2.2.36（P0-C）：真实绘制节拍 —— 含 RIFE 槽位绘制与非 RIFE（rVFC 直接）绘制，
+        //   门禁恢复 / 呈现压力用它做唯一「绘制是否跟上」的判据（替代 rAF 刷新率口径）
+        if (typeof this._noteDrawCadence === 'function') this._noteDrawCadence();
       }
       return drawn;
     } finally {
@@ -1467,6 +1652,25 @@ class VideoRenderer {
       this._repaintHandle = 0;
       this._drawOnce();
     });
+  }
+
+  // ★ 2.2.36（P0-C）：真实绘制节拍（最近 60 次成功绘制的实际帧率）。
+  //   与 _presentFps（rAF 回调刷新率，60Hz 屏恒 60）不同：RIFE 槽位绘制 /
+  //   rVFC 直接绘制都会计入，画布实际输出节奏掉下去（或暂停/降级改走源帧）时
+  //   这个数会如实反映。
+  _noteDrawCadence() {
+    // ★ P0-A：暂停/结束定格重绘不计入真实绘制节拍（否则 5fps 会被压力判据误读）
+    if (this.video && this._rifeMediaIdle()) return;
+    // ★ 2026-12-23（P0-B）：隐藏/停摆期间的残余绘制同样不计入节拍（恢复窗口不被污染）
+    if (this._rifeDisplayHidden() || this._rifePresentStalled(performance.now())) return;
+    const now = performance.now();
+    const arr = this._drawTimes || (this._drawTimes = []);
+    arr.push(now);
+    if (arr.length > 60) arr.shift();
+    if (arr.length >= 2) {
+      const span = arr[arr.length - 1] - arr[0];
+      this._drawFpsNow = span > 0 ? Math.min(240, ((arr.length - 1) * 1000) / span) : 0;
+    }
   }
 
   // ★ 1.2.51：DPR 变化（拖到另一块屏 / 系统缩放改了）不会触发 video 的 resize，
@@ -1513,8 +1717,16 @@ class VideoRenderer {
 
     this.video.addEventListener('play', this._onPlay);
     this.video.addEventListener('pause', this._onPause);
+    this.video.addEventListener('ended', this._onEnded);
     this.video.addEventListener('seeked', this._onSeeked);
     this.video.addEventListener('loadeddata', this._onLoadedData);
+    // ★ 2026-12-23（P0-A/B）：倍速切换重新按新壁钟源帧率规划；页面隐藏/恢复显式挂起与重建
+    this._rifeRateChangeHandler = () => this._onRateChange();
+    this.video.addEventListener('ratechange', this._rifeRateChangeHandler);
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      this._rifeVisibilityHandler = () => this._onVisibilityChange();
+      document.addEventListener('visibilitychange', this._rifeVisibilityHandler);
+    }
 
     if ('requestVideoFrameCallback' in HTMLVideoElement.prototype) {
       this._renderWithVideoFrameCallback();
@@ -1540,18 +1752,22 @@ class VideoRenderer {
         //   交给 60Hz rAF 循环统一驱动（源帧/mid 交替 = 30fps 源输出 60fps）；
         //   未激活时保持旧路径，本次回调直接画一帧。
         this._rifeOnSourceTick(now);
-        if (this._rifePresentActive()) {
-          // ★ 2.2.17（P3-B）：生成提交延后到 rAF 循环本拍呈现绘制之后 ——
-          //   rVFC 里同步 submit 的 trunk+heads（5–9ms GPU）会排在随后 rAF 的
-          //   呈现 blit 前，偶发拖长一帧；dataset.rifeGenDefer='0' 回退直接提交。
-          if (this._rifeGenDeferEnabled() && typeof requestAnimationFrame === 'function') {
-            this._rifeGenPending = true;
+        // ★ 2026-12-21（P0-A）：暂停/结束/未就绪 = 空闲态，rVFC 偶发回调（暂停 seek 等）
+        //   也不推进 RIFE 状态、不记绘制节拍、不发起生成；重绘由 _onPause/_onSeeked 负责。
+        if (!this._rifeMediaIdle()) {
+          if (this._rifePresentActive()) {
+            // ★ 2.2.17（P3-B）：生成提交延后到 rAF 循环本拍呈现绘制之后 ——
+            //   rVFC 里同步 submit 的 trunk+heads（5–9ms GPU）会排在随后 rAF 的
+            //   呈现 blit 前，偶发拖长一帧；dataset.rifeGenDefer='0' 回退直接提交。
+            if (this._rifeGenDeferEnabled() && typeof requestAnimationFrame === 'function') {
+              this._rifeGenPending = true;
+            } else {
+              this._maybeGenerateRifeMid();
+            }
           } else {
+            this._drawOnce(true);
             this._maybeGenerateRifeMid();
           }
-        } else {
-          this._drawOnce(true);
-          this._maybeGenerateRifeMid();
         }
       } catch (e) {
         this._noteCallbackError(e);
@@ -1581,8 +1797,14 @@ class VideoRenderer {
         // ★ 1.2.55：必须与 rVFC 同序（先记账再画），否则采样口径差 1 帧，
         //   速率差会恒定偏 0.5 帧/秒，正好压在告警阈值上。
         this._noteFrameMetadata(null, now);
-        this._drawOnce(true);
-        this._maybeGenerateRifeMid();
+        if (!this._rifeMediaIdle()) {
+          this._drawOnce(true);
+          this._maybeGenerateRifeMid();
+        } else if (!this._rifePausedDrawAt || now - this._rifePausedDrawAt >= 200) {
+          // ★ 2026-12-21（P0-A）：暂停/结束 → 200ms 低频定格重绘（不计帧数/节拍），不生成
+          this._rifePausedDrawAt = now;
+          this._drawOnce(false);
+        }
       } catch (e) {
         this._noteCallbackError(e);
       }
@@ -1665,7 +1887,9 @@ class VideoRenderer {
   //   （original=原生 / 1080p·720p 的超标源=真 1080p/720p）；1..3 = 降档。
   //   各档基准系数：original=1（不做降采样也不做自适应）；1080p 的
   //   >1080 源 = 真 1080p（fit 进 1920×1080）；720p 的 >720 源 = 真 720p。
-  _rifeFactorFor(w, h) {
+  // ★ 2.2.40（P2-F）：tierIdxOverride 仅计算指定档位尺寸（预 warm 下一档用），
+  //   不写回实例档位派生字段；缺省保持原行为（同时刷新 floor/adaptive）。
+  _rifeFactorFor(w, h, tierIdxOverride) {
     const longEdge = Math.max(w, h);
     const mode = this.settings?.rifeQualityMode || '1080p';
     let baseFactor = 1;
@@ -1692,9 +1916,14 @@ class VideoRenderer {
       baseFactor = Math.min(1, Math.min(1280 / w, 720 / h));
       floorIdx = 0;
     }
-    this._rifeTierFloorIdx = floorIdx;
-    this._rifeTierAdaptive = adaptive;
-    const idx = adaptive ? (this._rifeTierIdx || 0) : 0;
+    const override = typeof tierIdxOverride === 'number' && Number.isFinite(tierIdxOverride);
+    if (!override) {
+      this._rifeTierFloorIdx = floorIdx;
+      this._rifeTierAdaptive = adaptive;
+    }
+    const idx = adaptive
+      ? (override ? tierIdxOverride : (this._rifeTierIdx || 0))
+      : 0;
     const mult = idx >= 0 ? TIER_MULT[Math.min(idx, TIER_MULT.length - 1)] : 1;
     const factor = baseFactor * mult;
     return {
@@ -1810,6 +2039,10 @@ class VideoRenderer {
     this._rifeTexW = texW;
     this._rifeTexH = texH;
     this._rifeHasPrev = false;   // 尺寸变化后上一帧失效
+    this._rifeLastShownTex = null; // ★ 2.2.36（P0-B）：尺寸变化后旧纹理不能再 hold
+    this._rifePairSeen = false;    // ★ 2.2.36（P0-C）：重建纹理后重新计稳态
+    this._rifeSteadySince = 0;
+    if (this._rifeCutGpu) this._rifeCutGpu.bindCache = [];   // ★ 2026-12-23：旧纹理 view 绑定作废
   }
 
   // 把 <video> 当前帧写进 RIFE 输入纹理。跨域等失败返回 false（本帧不生成）。
@@ -2092,11 +2325,22 @@ class VideoRenderer {
   //   估计 —— 60fps 源起播几帧后就会被关闭，不必先启动 RIFE（首次还要白跑
   //   数秒调优）。还没有采样时退回上一个窗口的 _srcFps。
   _estimateSrcFps() {
+    const prev = this._srcFps || 0;
     if (this._mediaDtMin > 0) {
-      const est = Math.round(1 / this._mediaDtMin);
-      if (est > 0 && est < 1000) return est;
+      let est = Math.round(1 / this._mediaDtMin);
+      if (est > 0 && est < 1000) {
+        // ★ 2026-12-23（P0-A）：浏览器丢帧（倍率播放/解码跟不上）时窗口内最小
+        //   media 差值变成 2/30、3/30…，直接换算会把源帧率误判成 15/10；
+        //   若恰为稳定帧间隔整数倍（2–8×）则沿用上一稳定帧率。
+        if (prev > 0 && est < prev) {
+          const ratio = prev / est;
+          const rk = Math.round(ratio);
+          if (rk >= 2 && rk <= 8 && Math.abs(ratio - rk) <= 0.15) est = prev;
+        }
+        return est;
+      }
     }
-    return this._srcFps || 0;
+    return prev;
   }
 
   // ★ 2.2.8：有效输出目标（不参考显示器刷新率）。
@@ -2109,8 +2353,21 @@ class VideoRenderer {
     const rawMul = Number(this.settings?.rifeMultiplier);
     const mul = Number.isFinite(rawMul) && rawMul >= 1 ? Math.min(4, rawMul) : 2;
     const limit = this._rifeEffectiveMaxFps();
-    const src = this._estimateSrcFps() || 0;
-    let out = src > 0 ? src * mul : 0;
+    // ★ 2026-12-23（P0-A）：源帧率改壁钟口径（媒体帧率 × playbackRate）——
+    //   输出目标/上限钳制/对齐抬升/相位规划全部随之正确（0.5×→30fps、1.5×→60fps 均匀相位）。
+    //   若浏览器丢帧导致实际回调率低于理论壁钟值，相位按实际到达率规划（每对多补 mid）
+    //   以保持目标输出不变（_rifeActualSrcFps；无丢帧时与理论值一致）。
+    const wallTheo = this._rifeWallSrcFps();
+    // ★ 2026-12-24：时基规划可用时输出目标按理论壁钟源帧率规划（丢帧由时基网格
+    //   按 Δm 自动补槽，不再用实测回调率退让 0.97）；媒体时间不可用/逃逸阀回退旧口径。
+    const timeMode = (typeof this._rifeTimePlanAvailable === 'function' && this._rifeTimePlanAvailable());
+    const src = timeMode ? wallTheo : this._rifeActualSrcFps(wallTheo);
+    const rate = this._rifePlaybackRate();
+    // 丢帧自适应（实测到达率低于理论壁钟值）时：mEff 保持整数倍率（每对槽数规整、
+    //   多相位负载低），输出目标取 实际到达 × 倍率 × 0.97（3% 余量：过产由呈现侧
+    //   自适应队列上限 3 槽吸收，欠产才是 miss 的根因）；恢复理论到达率后自动回常规。
+    const adaptive = !timeMode && src > 0 && src < wallTheo - 0.01;
+    let out = src > 0 ? (adaptive ? src * mul * 0.97 : src * mul) : 0;
     if (limit > 0 && out > limit) out = limit;
     // ★ 2.2.9：按实际呈现节奏跳过无法上屏的相位。
     //   present = rAF 间隔中位数换算的实测呈现帧率（_notePresentTick）。目标
@@ -2135,7 +2392,7 @@ class VideoRenderer {
     //   跟随刷新率且抬不上去（如 144Hz 上 24×4=96 需 6×）时退回不高于原目标、
     //   能整除呈现的最大分频（96 → 72），消除 1.25/1.5 槽抖动。
     //   逃逸阀与高侧钳制共用 dataset.rifePresentClamp='0'。
-    if (!clampOff && present >= 24 && src > 0 && out > 0 && !presentClamped) {
+    if (!clampOff && present >= 24 && src > 0 && out > 0 && !presentClamped && !adaptive) {
       const cap = limit > 0 ? Math.min(limit, present) : present;
       if (cap > out + 0.01) {
         const ratio = present / out;
@@ -2168,13 +2425,14 @@ class VideoRenderer {
         }
       }
     }
-    const mEff = src > 0 ? out / src : 0;
+    const mEff = src > 0 ? (adaptive ? mul : out / src) : 0;
     if (!(src > 0) || !(mEff > 1.02)) {
       this._rifeOutFps = 0;
       this._rifeOutPeriod = 0;
       this._rifeEffMul = 1;
       this._rifePresentClamped = presentClamped;
       this._rifePresentAligned = false;
+      this._rifeRateTargetKey = '';
       // 呈现帧率不高于源帧率（后台节流/低刷屏）：插帧没有可显示的槽位，
       //   暂挂 RIFE 呈现、退回实时源帧；呈现节奏恢复后下一轮自动解除。
       if (presentClamped) this._pauseRifeForPresent();
@@ -2186,18 +2444,45 @@ class VideoRenderer {
       this._rifeSlots = [];
       this._rifeSlotIdx = 0;
       this._rifePairReady = false;
+      this._rifeLastShownTex = null;   // ★ 2.2.36（P0-B）：重排后旧帧不再作为 hold 基准
     }
     this._rifeOutFps = out;
     this._rifeOutPeriod = 1000 / out;
     this._rifeEffMul = mEff;
     this._rifePresentClamped = presentClamped;
     this._rifePresentAligned = presentAligned;
+    // ★ 2026-12-23（P0-A）：倍速口径诊断日志（仅在目标变化时打一次，1× 不打；
+    //   壁钟源帧率已达上限时由 _rifeFpsCapGate 打关闭日志，这里不重复刷倍速目标）
+    if (rate !== 1 && !(limit > 0 && wallTheo >= limit)) {
+      const key = rate + '|' + Math.round(src * 10) + '|' + Math.round(out * 10) + '|' + Math.round(mEff * 100);
+      if (this._rifeRateTargetKey !== key) {
+        this._rifeRateTargetKey = key;
+        const dropped = Math.abs(src - wallTheo) > 0.5;
+        console.info('[HDR Vision] RIFE 倍速 ' + rate + '×：源 ' + Math.round(src) + 'fps'
+          + (dropped ? '（实测；理论 ' + Math.round(wallTheo) + 'fps）' : '')
+          + ' → 输出 ' + Math.round(out) + 'fps（有效倍率 ' + mEff.toFixed(2) + '×）');
+      }
+    } else {
+      this._rifeRateTargetKey = '';
+    }
     return { src, out, mEff, period: 1000 / out, mul, limit, presentFps: present, presentClamped, presentAligned };
   }
 
   // ★ 2.2.9：实测呈现节奏（rAF 间隔中位数 → 帧率）。呈现循环每拍调用；长间隔
   //   （后台节流/卡顿 >120ms）丢弃窗口重采，避免把暂停误当低刷新率。
-  _notePresentTick(now) {
+  _notePresentTick(now, prevLoopAt) {
+    // ★ 2026-12-23（P0-B）：隐藏期间不采样呈现节奏（恢复后重新起窗口）
+    if (this._rifeDisplayHidden()) return;
+    // ★ 2026-12-23（P0-B）：rAF 停摆（>500ms 无呈现拍）→ 一次隐藏式挂起清理 + 恢复宽限。
+    //   仅当呈现循环本应运行时才判（预热/降级/关闭/暂停后的首拍不是停摆）。
+    const prevLoop = (typeof prevLoopAt === 'number') ? prevLoopAt : (this._rifeLoopTickAt || 0);
+    const followSamplingChk = this._rifeFpsCapped && this._rifeFollowRefresh()
+      && Number(this.settings?.frameInterpolation) === 2;
+    const expectLoop = this._rifePresentActive() || this._rifePresentPaused || followSamplingChk;
+    if (expectLoop && !this._rifeMediaIdle() && prevLoop > 0
+      && now - prevLoop > _RIFE_PRESENT_STALL_MS) {
+      this._rifeHandleStall(now);
+    }
     const prev = this._presentTickAt || 0;
     this._presentTickAt = now;
     if (!(prev > 0) || !(now > prev)) return;
@@ -2217,6 +2502,389 @@ class VideoRenderer {
       if (Math.abs(fps - n) <= n * 0.03) { fps = n; break; }
     }
     this._presentFps = fps;
+    // ★ 2.2.36（P0-C）：每拍检查 miss 窗口（唯一降档触发信号）；呈现压力改用真实绘制节拍
+    this._rifeNoteSlotHealth();
+    this._notePresentPressure();
+    // ★ 2.2.40（P2-F）：稳态 5s 无 miss → 后台预 warm 下一档网格（降档切换免调优空窗）
+    this._maybePrewarmNextRifeTier();
+  }
+
+  // ★ 2026-12-21（P0-A）：媒体空闲判定 —— 暂停/结束/未就绪/停帧速率 0 都视为「不播放」。
+  //   空闲不是性能压力：压力/健康/miss/预 warm/生成入口必须先过此门禁。
+  _rifeMediaIdle() {
+    const v = this.video;
+    if (!v) return true;
+    if (v.paused === true || v.ended === true) return true;
+    if (typeof v.readyState === 'number' && v.readyState < 2) return true;
+    if (typeof v.playbackRate === 'number' && v.playbackRate === 0) return true;
+    return false;
+  }
+
+  // ★ 2026-12-21（P0-A）：暂停/恢复转换清决策窗口（避免跨暂停旧窗口立即动作/污染节拍），
+  //   并刷新预热计时起点（暂停跨 >12s 恢复首拍不误判「调优超时」）。
+  _resetRifeDecisionWindows() {
+    this._rifePresPressSince = 0;
+    this._rifeMissWinTimes = [];
+    this._rifeMissAtHealth = this._rifeMissBurstCount || 0;
+    this._rifeMissActed = false;
+    this._rifeDrawWasMiss = false;
+    this._rifeDrawTimes = [];
+    this._rifeDrawMids = [];
+    this._rifeCleanAt = 0;
+    this._drawTimes = [];
+    this._drawFpsNow = 0;
+    this._presentTickAt = 0;
+    this._presentDts = [];
+    if (this._rifeWarming) this._rifeWarmingAt = performance.now();
+  }
+
+  // ★ 2026-12-23（P0-A）：倍率播放口径 —— 源帧到达节奏 = 媒体帧率 × playbackRate（壁钟源帧率）。
+  //   RIFE 输出目标/上限闸门/呈现压力/GPU 预算全部按壁钟源帧率计算。
+  //   dataset.rifeRateAware='0' 是运行时逃逸阀（退回旧媒体帧率口径做真机/单测 A/B）。
+  _rifeRateAwareEnabled() {
+    try { return (document?.documentElement?.dataset?.rifeRateAware || '') !== '0'; } catch { return true; }
+  }
+
+  // ★ 2026-12-23（P0-B）：可见性挂起逃逸阀（'0' 时不按隐藏挂起、不做停摆恢复）。
+  _rifeVisSuspendEnabled() {
+    try { return (document?.documentElement?.dataset?.rifeVisSuspend || '') !== '0'; } catch { return true; }
+  }
+
+  // ★ 2026-12-24：时基槽位规划开关（'0' 回退固定 mEff + 丢帧 0.97 退让）。
+  _rifeTimePlanEnabled() {
+    try { return (document?.documentElement?.dataset?.rifeTimePlan || '') !== '0'; } catch { return true; }
+  }
+
+  // 媒体时间可用（本轮 tick 已取到非负媒体时间）时才启用时基；否则走固定规划回退。
+  _rifeTimePlanAvailable() {
+    if (typeof this._rifeTimePlanEnabled === 'function' && !this._rifeTimePlanEnabled()) return false;
+    const mt = this._rifeSrcMt;
+    return typeof mt === 'number' && mt >= 0;
+  }
+
+  // 播放倍率（非法/0 → 1；0 由 _rifeMediaIdle 处理）。夹到 0.05×–16× 防异常值爆炸。
+  _rifePlaybackRate() {
+    if (this._rifeRateAwareEnabled && !this._rifeRateAwareEnabled()) return 1;
+    const r = Number(this.video && this.video.playbackRate);
+    return Number.isFinite(r) && r > 0 ? Math.min(16, Math.max(0.05, r)) : 1;
+  }
+
+  // 壁钟源帧率（Hz）：每对源帧的理论到达率。0 = 媒体帧率未知。
+  _rifeWallSrcFps() {
+    const media = this._estimateSrcFps() || this._srcFps || 0;
+    return media > 0 ? media * this._rifePlaybackRate() : 0;
+  }
+
+  // ★ 2026-12-23（P0-A）：实际源帧到达率 —— 倍率播放时若浏览器解码/呈现跟不上
+  //   （rVFC 回调率 _cbFps 明显低于理论壁钟值），按实际每对到达率规划相位（增加每对
+  //   mid 数）以保证输出目标不变、不出现持续性槽位缺席。无 rVFC / 数据不足 / 暂停后
+  //   残余窗口（过低值）一律退回理论值；采用值带 6% 死区防每秒窗口噪声重排相位。
+  _rifeActualSrcFps(theo) {
+    if (!(theo > 0)) return 0;
+    if (this._rifeRateAwareEnabled && !this._rifeRateAwareEnabled()) return theo;
+    try {
+      if (!this.video || typeof this.video.requestVideoFrameCallback !== 'function') return theo;
+    } catch { return theo; }
+    const cb = Number(this._cbFps) || 0;
+    // 无采样窗口 / 暂停恢复等污染窗口（远低于理论）：不采用
+    if (!(cb > 0) || cb < theo * 0.25) return theo;
+    // 恢复正常（回到理论值附近）：回到理论口径（95% 阈值 + 连续确认，避免在边界反复切换）
+    if (cb >= theo * 0.95) {
+      this._rifeActualSrcHeld = 0;
+      this._rifeActualSrcUpCount = 0;
+      return theo;
+    }
+    const held = this._rifeActualSrcHeld || 0;
+    if (!(held > 0)) {
+      this._rifeActualSrcHeld = cb;     // 首次检测到丢帧：立即采用（防欠产）
+      this._rifeActualSrcUpCount = 0;
+      return cb;
+    }
+    // 继续走低立即跟随（防欠产 → 槽位缺席）；回升需连续 3 窗口确认
+    // （防单窗口波动抬高 src 造成欠产；欠产会 miss，过产由自适应队列上限吸收）
+    if (cb < held * 0.99) {
+      this._rifeActualSrcHeld = cb;
+      this._rifeActualSrcUpCount = 0;
+      return cb;
+    }
+    if (cb > held * 1.12) {
+      this._rifeActualSrcUpCount = (this._rifeActualSrcUpCount || 0) + 1;
+      if (this._rifeActualSrcUpCount >= 3) {
+        this._rifeActualSrcHeld = cb;
+        this._rifeActualSrcUpCount = 0;
+        return cb;
+      }
+      return held;
+    }
+    this._rifeActualSrcUpCount = 0;
+    return held;
+  }
+
+  // 后台标签/最小化/整窗遮挡（Chrome 原生遮挡 → hidden）。部分遮挡无法用标准 API 判断。
+  _rifeDisplayHidden() {
+    if (this._rifeVisSuspendEnabled && !this._rifeVisSuspendEnabled()) return false;
+    try {
+      if (typeof document === 'undefined') return false;
+      return document.hidden === true || document.visibilityState === 'hidden';
+    } catch { return false; }
+  }
+
+  // visibility 仍 visible 但 rAF 停摆 >500ms（部分遮挡/节流兜底）。只在 RIFE 呈现循环
+  //   本应运行时才算停摆（RIFE 已关闭/降级时循环本来就不跑，不能误报）。
+  _rifePresentStalled(now) {
+    if (this._rifeVisSuspendEnabled && !this._rifeVisSuspendEnabled()) return false;
+    if (this._rifeMediaIdle() || this._rifeDisplayHidden()) return false;
+    const last = this._rifeLoopTickAt || 0;
+    if (!(last > 0)) return false;
+    const followSampling = this._rifeFpsCapped && this._rifeFollowRefresh()
+      && Number(this.settings?.frameInterpolation) === 2;
+    if (!(this._rifePresentActive() || this._rifePresentPaused || followSampling)) return false;
+    const t = (typeof now === 'number') ? now : performance.now();
+    return t - last > _RIFE_PRESENT_STALL_MS;
+  }
+
+  // ★ 2026-12-23（P0-A/B）：清跨不连续的对状态（暂停/seek/倍率切换/隐藏恢复/停摆/源帧断链共用）。
+  //   槽位/mid/prev/carry 全作废并递增 epoch（作废在途生成/切镜判定）。
+  _resetRifePairContinuity() {
+    this._rifeHasPrev = false;
+    this._rifeLastShownTex = null;
+    this._rifePairSeen = false;
+    this._rifeSteadySince = 0;
+    this._rifeMidTex = null;
+    this._rifeMidTexs = [];
+    this._rifeSlots = [];
+    this._rifeSlotIdx = 0;
+    this._rifePairReady = false;
+    this._rifePairTexB = null;
+    this._rifeMidPending = false;
+    this._rifeMidShown = false;
+    this._rifeOutCarry = 0;
+    this._rifeNextSlotAt = 0;
+    this._rifeSnapLastAt = 0;
+    this._rifeGenPending = false;
+    this._rifeActualSrcHeld = 0;   // 实测源帧到达率随不连续作废
+    this._rifeActualSrcUpCount = 0;
+    if (typeof this._resetRifeTimePlan === 'function') this._resetRifeTimePlan();     // ★ 2026-12-24：时基锚点/prevMt/lead/迟到判定作废
+    this._rifeEpoch = (this._rifeEpoch || 0) + 1;
+  }
+
+  // ★ 2026-12-23（P0-B）：隐藏/停摆挂起 —— 清连续性/决策窗口、停 rAF；不暂停视频、
+  //   不改 tier/latched/halfRate/starved（性能能力保留），预热计时刷新（隐藏期不计入 12s）。
+  _rifeSuspendForHidden(opts) {
+    if (this._rifeVisSuspendEnabled && !this._rifeVisSuspendEnabled()) return;
+    const stall = !!(opts && opts.stall);
+    const now = (opts && typeof opts.now === 'number' && opts.now > 0) ? opts.now : performance.now();
+    if (stall) this._rifeStallAt = now;
+    else this._rifeHiddenAt = now;
+    this._rifeResumePending = true;
+    this._resetRifePairContinuity();
+    this._resetRifeDecisionWindows();
+    this._rifeSlots = [];
+    this._rifePairSeen = false;
+    this._rifeSteadySince = 0;
+    if (this._rifeWarming) this._rifeWarmingAt = now;
+    this._stopRifePresenter();
+    if (!stall) {
+      console.info('[HDR Vision] 页面隐藏：挂起 RIFE（暂停生成/呈现，保留播放）');
+    }
+  }
+
+  // ★ 2026-12-23（P0-B）：切回可见 —— 按不连续重建；预热计时刷新并给 300ms 恢复宽限
+  //   （宽限内空槽只画实时源帧，不计 miss）。不累加隐藏期缺席。
+  _rifeResumeFromHidden() {
+    if (this._rifeVisSuspendEnabled && !this._rifeVisSuspendEnabled()) return;
+    const now = performance.now();
+    this._rifeHiddenAt = 0;
+    this._rifeResumePending = true;
+    this._resetRifeDecisionWindows();
+    if (this._rifeWarming) this._rifeWarmingAt = now;
+    this._rifePairSeen = false;
+    this._rifeSteadySince = 0;
+    this._rifeResumeGraceUntil = now + _RIFE_RESUME_GRACE_MS;
+    this._rifeLoopTickAt = now;   // 恢复首拍不被误判停摆
+    if (!this._rifeMediaIdle() && this._rifePresentActive()) {
+      this._ensureRifePresenter();
+      this._requestRepaint();
+    }
+    console.info('[HDR Vision] 切回前台：重建 RIFE（源帧连续，不累加隐藏期缺席）');
+  }
+
+  // ★ 2026-12-23（P0-B）：rAF 停摆（>500ms 无呈现拍）恢复 —— 复用隐藏挂起清理进入
+  //   恢复态；不置 hidden 标记，不打断视频播放。
+  _rifeHandleStall(now) {
+    if (this._rifeVisSuspendEnabled && !this._rifeVisSuspendEnabled()) return;
+    const t = (typeof now === 'number' && now > 0) ? now : performance.now();
+    this._rifeSuspendForHidden({ stall: true, now: t });
+    this._rifeResumePending = true;
+    this._rifeResumeGraceUntil = t + _RIFE_RESUME_GRACE_MS;
+    if (this._rifeWarming) this._rifeWarmingAt = t;
+    this._rifeLoopTickAt = t;
+    console.info('[HDR Vision] RIFE 呈现停摆（>' + _RIFE_PRESENT_STALL_MS
+      + 'ms 无呈现拍）：重建插帧状态（不累计停摆期缺席）');
+  }
+
+  // ★ 2026-12-23（P0-A）：播放倍率切换 —— 解除旧上限锁存/清窗口与连续性，按新壁钟源帧率
+  //   重排。不改 tier/latched/starved；半速在非 1× 禁用（回 1× 后由 gpu 预算重判）。
+  _onRateChange() {
+    if (this.destroyed) return;
+    if (this._rifeRateAwareEnabled && !this._rifeRateAwareEnabled()) return;
+    this._rifeResumePending = true;
+    this._resetRifeDecisionWindows();
+    this._resetRifePairContinuity();
+    this._rifeFpsCapped = false;
+    this._rifeFpsCappedLogged = false;
+    this._rifeCapFps = 0;
+    this._rifeCapCycles = 0;
+    this._rifeCapStableSince = 0;
+    this._rifeCapSticky = false;
+    this._rifeCapStickyLogged = false;
+    this._rifeCapLimit = 0;
+    this._rifeCapStableMs = 2000;
+    this._rifeHalfRate = false;
+    this._rifeActiveLogged = false;
+    this._rifeRateTargetKey = '';
+    // 倍率切换 = 连续性的重建点，给 300ms 宽限避免重排空槽被记为 miss 事件
+    this._rifeResumeGraceUntil = performance.now() + _RIFE_RESUME_GRACE_MS;
+    if (!this._rifeMediaIdle() && !this._rifeDisplayHidden() && this._rifePresentActive()) {
+      this._ensureRifePresenter();
+    }
+  }
+
+  // ★ 2026-12-23（P0-B）：页面可见性事件 —— hidden 显式挂起，visible 重建。
+  _onVisibilityChange() {
+    if (this.destroyed || !this.isRendering) return;
+    if (this._rifeVisSuspendEnabled && !this._rifeVisSuspendEnabled()) return;
+    if (this._rifeDisplayHidden()) this._rifeSuspendForHidden();
+    else this._rifeResumeFromHidden();
+  }
+
+  // ★ 2.2.36（P0-C）：画质档是否自适应（原画档 = 分辨率锁原生、不做降档）。
+  //   双保险：_rifeTierAdaptive 由 _rifeFactorFor 计算，首次建纹理前也按设置判断，
+  //   防止启动早期（未 ensure 纹理）把原画档当自适应档降档/加脏 tier 索引。
+  _rifeAdaptiveMode() {
+    if (this._rifeTierAdaptive === false) return false;
+    return (this.settings?.rifeQualityMode || '1080p') !== 'original';
+  }
+
+  // ★ 2.2.36（P0-C）：槽位健康窗口 —— 3s 滚动窗口累计 _rifeMissMid 增量（miss 时刻表）。
+  //   窗口内 ≥2 次缺席判「当前档撑不住」→ _rifeMissAction（自适应档降一档并锁存；
+  //   原画档 starved 停插帧）。窗口干净（连续 3s 无 miss）→ 记 _rifeCleanAt（升档
+  //   解锁 60s 计时基准）。同一窗口只动作一次（_rifeMissActed 锁），换档/关闭/复位清窗口。
+  //   ★ 稳态门控：首次建流/预热/暂挂/降级/starved 期间（或本区间还没发布过槽位）
+  //   的空队列 miss 不计入（启动空队列不是「生成迟到」）。
+  _rifeNoteSlotHealth() {
+    const nowBursts = this._rifeMissBurstCount || 0;
+    const now = performance.now();
+    // ★ P0-A：暂停/结束/未就绪 = 空闲态，不累计 miss 窗口、不动作（只同步快照）
+    if (this._rifeMediaIdle()) {
+      this._rifeMissAtHealth = nowBursts;
+      return { count: 0, delta: 0, clean: false };
+    }
+    // ★ 2026-12-23（P0-B）：隐藏/停摆期间冻结 miss 窗口（恢复后不把旧窗口残留当新缺席）
+    if (this._rifeDisplayHidden() || this._rifePresentStalled(now)) {
+      this._rifeMissAtHealth = nowBursts;
+      return { count: 0, delta: 0, clean: false };
+    }
+    // 稳态门控 + 1s 建流宽限期：预热/首对发布/重新建流前几拍的空队列与 mid 未及
+    // 回填是 ramp 噪声（实测每次调优后 ~100ms 内有数个 miss），不计入降档窗口。
+    if (!this._rifePairSeen || this._rifeWarming || this._rifePresentPaused
+      || this._rifeDegraded || this._rifeSlotStarved
+      || !(this._rifeSteadySince > 0) || now - this._rifeSteadySince < 1000) {
+      this._rifeMissAtHealth = nowBursts;
+      return { count: 0, delta: 0, clean: false };
+    }
+    const times = this._rifeMissWinTimes || (this._rifeMissWinTimes = []);
+    while (times.length && now - times[0] > 3000) times.shift();
+    const last = this._rifeMissAtHealth || 0;
+    const delta = nowBursts >= last ? nowBursts - last : 0;
+    this._rifeMissAtHealth = nowBursts;
+    if (delta > 0) {
+      for (let i = 0; i < delta; i++) times.push(now);
+      this._rifeCleanAt = 0;
+    } else if (!times.length && !this._rifeCleanAt) {
+      this._rifeCleanAt = now;
+    }
+    const count = times.length;
+    if (count >= 3 && !this._rifeMissActed) {
+      this._rifeMissActed = true;
+      this._rifeMissAction('槽位缺席事件 ' + count + ' 段（3s 内）');
+    } else if (!count && this._rifeMissActed) {
+      this._rifeMissActed = false;
+    }
+    return { count, delta, clean: count === 0 };
+  }
+
+  // ★ 2.2.36（P0-C）：统一降档动作 —— miss 窗口命中 / 绘制节拍不足都走这里。
+  //   · 自适应档：降一档并置锁存 _rifeTierLatchedByMiss（锁存期禁止自动升档；
+  //     解锁 = 连续 60s 无 miss 且 gpuMs 中位 < limit×0.35，见 _noteRifeGpuMs）；
+  //     若本次会话已试过解锁升档（_rifeTierUpTried）→ 再 miss 则永久禁升（_rifeTierUpBan）。
+  //   · 原画档（_rifeTierAdaptive === false，分辨率锁原生）：无降档空间，关闭插帧
+  //     保持稳定源帧节奏（_rifeSlotStarved sticky 到 _resetRifeState）。
+  _rifeMissAction(why) {
+    if (this._rifeMediaIdle()) return;   // ★ P0-A：暂停/结束不是性能压力
+    // ★ 2026-12-23（P0-B）：隐藏/停摆冻结态不动作
+    if (this._rifeDisplayHidden() || this._rifePresentStalled(performance.now())) return;
+    if (this._rifeDegraded || this._rifePresentPaused || this._rifeWarming) return;
+    if (!this._rifeAdaptiveMode()) {
+      if (this._rifeSlotStarved) return;
+      this._rifeSlotStarved = true;
+      this._closeRifeForFpsCap();   // 清 mid/槽位/prev/停呈现循环、作废在途生成
+      console.info('[HDR Vision] RIFE 槽位持续缺席（' + why + '），原画档停止插帧保持源帧节奏；'
+        + '切换 1080p 自适应/调整帧率上限后自动解除');
+      return;
+    }
+    if (this._rifeSlotStarved) return;
+    // ★ 2026-12-23（P0-A）：壁钟源帧率口径（倍率播放时预算/降档日志与目标输出对齐）
+    const fps = this._rifeWallSrcFps() || 30;
+    const gt = this._rifeGpuTimes || [];
+    let mid = 0;
+    if (gt.length) {
+      const sorted = gt.slice().sort((a, b) => a - b);
+      mid = sorted[sorted.length >> 1];
+    }
+    this._rifeTierLatchedByMiss = true;
+    if (this._rifeTierUpTried) this._rifeTierUpBan = true;   // 升档后再次缺席 → 本会话禁升
+    this._stepRifeTier(fps, 1000 / fps, mid, why);
+  }
+
+  // ★ 2.2.36（P0-C）：呈现压力降档 —— 用真实绘制节拍（_drawFpsNow）替代 rAF 口径
+  //   presentFps（rAF 在 60Hz 屏恒 60，画布 30fps 复制时也不变 → 旧判据形同虚设）。
+  //   drawFps < 目标（src×mul）×0.9 持续 1s 且 RIFE GPU 中位 >4ms → 走同一降档动作。
+  _notePresentPressure() {
+    // ★ P0-A：暂停/结束的定格节拍（~5fps）不是「绘制撑不住」，不得触发降档
+    if (this._rifeMediaIdle()) { this._rifePresPressSince = 0; return; }
+    // ★ 2026-12-23（P0-B）：隐藏/停摆期间冻结压力计时
+    if (this._rifeDisplayHidden() || this._rifePresentStalled(performance.now())) {
+      this._rifePresPressSince = 0;
+      return;
+    }
+    if (!this._rifeAdaptiveMode()) { this._rifePresPressSince = 0; return; }
+    if (this._rifeDegraded || this._rifePresentPaused || this._rifeWarming) return;
+    if (this._rifeSlotStarved) { this._rifePresPressSince = 0; return; }
+    // ★ 2026-12-23（P0-A）：目标改壁钟输出目标（已含倍率/上限/呈现钳制）；0 = 未规划，不判压力
+    const target = this._rifeOutFps || 0;
+    if (!(target > 0)) { this._rifePresPressSince = 0; return; }
+    const drawFps = this._drawFpsNow || 0;
+    // 启动期绘制节拍还未测出（<2 次成功绘制）：不判压力，避免误降档
+    if (!(drawFps > 0) || drawFps >= target * 0.9) {
+      this._rifePresPressSince = 0;
+      return;
+    }
+    const gt = this._rifeGpuTimes || [];
+    if (gt.length < 4) return;
+    const sortedGt = gt.slice().sort((a, b) => a - b);
+    const med = sortedGt[sortedGt.length >> 1];
+    if (!(med > 4)) { this._rifePresPressSince = 0; return; }
+    const now = performance.now();
+    if (!this._rifePresPressSince) this._rifePresPressSince = now;
+    // ★ 2.2.37：持续 2s 才动作 —— _drawFpsNow 是最近 60 次绘制（~1s）滑窗，
+    //   单次瞬态卡顿（~100ms 主线程停顿）会让滑窗在随后 ~1s 都偏低，1s 门槛
+    //   会被单次卡顿误触发降档（真机实测：绘制节拍 51fps 误降一档）。2s 要求
+    //   至少两段连续节拍不足，才是真撑不住。
+    if (now - this._rifePresPressSince >= 2000) {
+      this._rifePresPressSince = 0;
+      this._rifeMissAction('绘制节拍 ' + drawFps.toFixed(0) + 'fps 低于目标 ' + target.toFixed(0) + 'fps');
+    }
   }
 
   // ★ 2.2.9：呈现帧率不足以插帧时暂挂 RIFE 呈现，清掉旧对（prev/slots/在途结果），
@@ -2235,12 +2903,79 @@ class VideoRenderer {
     this._rifeDrawTex = null;
     this._rifeOutCarry = 0;
     this._rifeHasPrev = false;      // 恢复后重新建立 prev，避免跨暂停重影
+    this._rifeLastShownTex = null;  // ★ 2.2.36（P0-B）：暂挂后不再 hold 旧画面
     this._rifeWarming = false;
+    this._rifeWarmingAt = 0;
     this._rifeSrcTickAt = 0;
     this._rifeNextSlotAt = 0;
     this._rifeSnapLastAt = 0;
     this._rifeGenPending = false;
     this._rifeEpoch = (this._rifeEpoch || 0) + 1;
+    // ★ 2.2.36（P0-C）：暂挂 = 新基线，清 miss 窗口/动作锁（避免恢复后旧缺席立刻动作）
+    this._rifeMissWinTimes = [];
+    this._rifeMissAtHealth = this._rifeMissBurstCount || 0;
+    this._rifeMissActed = false;
+    this._rifeCleanAt = 0;
+    this._rifeDrawWasMiss = false;
+    this._rifePairSeen = false;
+    this._rifeSteadySince = 0;
+  }
+
+  // ★ 2026-12-24：时基槽位规划 —— 按本对源帧实际媒体跨度 Δm = tB − tA 落均匀网格。
+  //   输出时间轴是媒体时间上的均匀网格，槽间距 Pm = rate / out（媒体秒；等价
+  //   outMedia = out/rate 帧/媒体秒）。落在 (tA, tB] 的每个网格点输出一个槽：
+  //     · 网格点在 (tA, tB) 内 → mid 槽，phase = (g − tA) / Δm（相对 A→B 的插值位置）
+  //     · 网格点命中 tB（±tol）→ source 槽（真实源帧 B，不依赖 GPU）
+  //   Δm 恒定为 1/mediaFps 时与 _planRifePair(mEff) 逐对同构；Δm 变大（浏览器丢帧/
+  //   busy 跳拍）时自动多补槽，平均槽率恒等于 out（壁钟），与 rVFC 丢帧无关。
+  //   返回 null = 跨度异常/参数不可用，由调用方回退固定规划或按不连续重建。
+  _planRifePairByTime(tA, tB, out, rate) {
+    if (!(out > 0) || !(rate > 0)) return null;
+    if (!(tA >= 0) || !(tB > tA)) return null;
+    const span = tB - tA;
+    if (!(span > 0) || span > _RIFE_TIME_MAX_SPAN) return null;
+    const pm = rate / out;
+    if (!(pm > 0)) return null;
+    const eps = Math.min(span * 0.02, pm * 0.05);
+    const tol = Math.max(1e-4, pm * 0.02);
+    let g = this._rifeOutAnchorMt || 0;
+    if (!(g > 0)) g = tA;
+    // 跳过已过期/落回起点的网格点（浮点误差/重置后残留）
+    let skipped = 0;
+    while (g <= tA + eps && skipped++ < 64) g += pm;
+    if (!(g > tA)) g = tA + pm;
+    const entries = [];
+    const phases = [];
+    let guard = 0;
+    while (g < tB - eps && guard++ < 32) {
+      if (phases.length < _RIFE_MAX_PHASES) {
+        const phase = (g - tA) / span;
+        if (phase > 0 && phase < 1) {
+          entries.push({ type: 'mid', idx: phases.length, phase });
+          phases.push(phase);
+        }
+      }
+      g += pm;
+    }
+    // 网格点命中 tB（±tol）→ 用真实源帧 B 作槽；否则锚点留给下一对
+    if (g >= tB - tol && g <= tB + tol) {
+      entries.push({ type: 'source' });
+      g += pm;
+    }
+    // 极端低输出率：本对无网格点（entries 空）也返回对象，由调用方仅推进 prev
+    return { entries, phases, carry: 0, span, nextAnchor: g, timeBase: true };
+  }
+
+  // ★ 2026-12-24：清时基锚点/prevMt/lead/迟到判定（连续性重建时调用）。
+  _resetRifeTimePlan() {
+    this._rifePrevMt = -1;
+    this._rifeOutAnchorMt = 0;
+    this._rifeGenPairId = 0;
+    this._rifeGenPairWallMs = 0;
+    this._rifeTimeLeadPending = true;
+    this._rifeLeadUntil = 0;
+    this._rifeLatePairId = 0;
+    this._rifeLateCount = 0;
   }
 
   // ★ 2.2.8：一对源帧的输出槽位相位规划。相位从 carry 起按 d=1/mEff 递增，
@@ -2270,6 +3005,93 @@ class VideoRenderer {
     return { entries, phases, carry };
   }
 
+  // ★ 2.2.36（P0-B）：源槽独立发布 —— 每个新源帧（B = currTex）在「拷贝完成、
+  //   发起 GPU 生成之前」就把本对槽位入队，源槽与 mid 生成彻底解耦：
+  //     · source 条目 → { kind:'source', tex: currTex, pairId }（B 纹理按时上屏，不等 mid）
+  //     · mid 条目    → { kind:'mid', tex: null, pairId, idx, phase } 占位
+  //   这样 GPU 慢时 mid 没赶在槽位时刻前算完，源帧 B 仍按原节奏上屏；
+  //   未回填的 mid 占位由呈现侧 hold 上一已显示帧（A,A,B 二拍），而不是画最新
+  //   源帧 B（旧实现画 prevTex：swap 后它就是 B = 提前显示未来帧、下一槽再画 B
+  //   = 跳进+冻结）。生成完成后用 _fillRifePairMids(pairId, mids) 迟到回填。
+  //   上一对未消费的槽（含未回填占位）保留在前（≤ _RIFE_SLOT_QUEUE_MAX），
+  //   时间轴连续不跳。返回本对 pairId。
+  _publishRifePairSlots(plan, currTex, opts) {
+    const pairId = (this._rifePairSeq = (this._rifePairSeq || 0) + 1);
+    const cut = !!(opts && opts.cut);
+    // ★ 2026-12-24：时基规划随发布提交锚点并标记模式（固定规划回退时清标记）
+    if (plan && plan.timeBase) {
+      this._rifeTimePlanActive = true;
+      this._rifeOutAnchorMt = plan.nextAnchor;
+    } else {
+      this._rifeTimePlanActive = false;
+    }
+    this._rifeOutCarry = plan.carry;
+    this._rifePairTexB = currTex;
+    if (!this._rifePairSeen) this._rifeSteadySince = performance.now();
+    this._rifePairSeen = true;   // ★ 2.2.36（P0-C）：本区间已有槽位发布 → 进入稳态
+    const descs = plan.entries.map((e) => {
+      if (e.type === 'source') return { kind: 'source', tex: currTex, pairId };
+      const d = { kind: 'mid', tex: null, pairId, idx: e.idx, phase: e.phase };
+      // ★ 2.2.37：切镜占位永不回填 —— 标 cut 让呈现侧按「有意 hold」处理，
+      //   不计入容量缺席（否则每次切镜都触发降档/starved：真机素材 cutCount=3
+      //   → 3 次降档 → 一路降到帧混合）
+      if (cut) d.cut = true;
+      return d;
+    });
+    // 弹性保留：未消费槽（旧 mid / 旧占位 / 旧源槽）在前，上限保护防积压。
+    // ★ 2026-12-23（P0-A）：丢帧自适应（3% 余量过产）时上限收紧到 3 槽，避免积压
+    //   带来 200ms 延迟；超出即丢最旧槽（呈现侧仍按 outPeriod 实时抽槽）。
+    // ★ 2026-12-24：时基规划（跳帧对一次 3–4 槽 + 上一对余槽）队列上限 6 槽吸收突发；
+    //   固定规划回退保持原自适应 3 槽 / 常规上限。
+    const qMax = this._rifeTimePlanActive
+      ? _RIFE_TIME_QUEUE_MAX
+      : (((this._rifeActualSrcHeld || 0) > 0) ? 3 : _RIFE_SLOT_QUEUE_MAX);
+    const carrySlots = [];
+    if (this._rifeSlotIdx < this._rifeSlots.length) {
+      const rest = this._rifeSlots.slice(this._rifeSlotIdx).filter(Boolean);
+      const keep = Math.max(0, qMax - descs.length);
+      for (const d of rest.slice(Math.max(0, rest.length - keep))) carrySlots.push(d);
+    }
+    this._rifeSlots = carrySlots.concat(descs);
+    this._rifeSlotIdx = 0;
+    this._rifePairReady = false;   // mid 尚未生成完成（占位未回填）
+    this._rifeMidTexs = [];
+    this._rifeMidPending = true;
+    this._rifeMidShown = false;
+    // ★ 2026-12-24：连续性重建后的首个时基对给启动 lead —— 推后 2 个输出槽周期再消费，
+    //   让首批（可能是 3–4 张）mid 有生成提前量；稳态产出=消费，lead 不衰减。
+    if (this._rifeTimePlanActive && this._rifeTimeLeadPending) {
+      this._rifeTimeLeadPending = false;
+      let leadOff = false;
+      try { leadOff = (document?.documentElement?.dataset?.rifeTimeLead || '') === '0'; } catch {}
+      if (!leadOff) {
+        const pms = this._rifeOutPeriod || 16.67;
+        this._rifeLeadUntil = performance.now() + _RIFE_TIME_LEAD_SLOTS * pms;
+        this._rifeLeadCount = (this._rifeLeadCount || 0) + 1;
+      }
+    }
+    return pairId;
+  }
+
+  // ★ 2.2.36（P0-B）：迟到回填 —— GPU 生成完成后按 pairId 找仍在队列中未消费的
+  //   mid 占位，把对应相位纹理 mids[idx] 填进去。已被消费的占位不回填：该槽已经
+  //   以 hold 兜底上屏（miss 已计数），结果不追着往画面上补、不污染下一对。
+  //   返回回填数量（0 = 全部迟到/无占位）。
+  _fillRifePairMids(pairId, mids) {
+    let filled = 0;
+    const slots = this._rifeSlots || [];
+    for (let i = this._rifeSlotIdx || 0; i < slots.length; i++) {
+      const d = slots[i];
+      if (!d || d.kind !== 'mid' || d.pairId !== pairId || d.tex || d.cut) continue;
+      const t = mids[d.idx];
+      if (!t) continue;
+      d.tex = t;
+      filled++;
+    }
+    if (filled) this._rifePairReady = true;
+    return filled;
+  }
+
   // 关闭 RIFE 插帧：作废 mid / 绑定组 / prev 与在途生成，渲染侧下一帧自然
   //   退回原始帧。mid 纹理由渲染器自持（_rifeOutTex），这里只解除引用。
   _closeRifeForFpsCap() {
@@ -2282,12 +3104,14 @@ class VideoRenderer {
     this._rifeBindGroupTexH = 0;
     this._rifeHasPrev = false;
     this._rifeWarming = false;
+    this._rifeWarmingAt = 0;
     this._rifeActiveLogged = false;
     this._rifeGpuTimes = [];
     this._rifeHalfRate = false;
     this._rifeCapLowSince = 0;
     this._rifeCapLimit = 0;
     this._rifeFollowWaitAt = 0;
+    this._rifeLastShownTex = null;   // ★ 2.2.36（P0-B）：关闭后不再 hold 旧画面
     // ★ 2.2.7：呈现调度与延迟源帧绑定组一并清掉（不能停在旧 prev/旧 mid 上）
     // ★ 2.2.8：多相位队列/纹理/相位余数/输出槽时钟一并作废
     this._rifeMidPending = false;
@@ -2305,6 +3129,9 @@ class VideoRenderer {
     this._rifePairTexB = null;
     this._rifeDrawTex = null;
     this._rifeOutCarry = 0;
+    // ★ 2026-12-24：关闭/暂挂 = 新基线，时基锚点/prevMt/lead/迟到判定一并作废
+    if (typeof this._resetRifeTimePlan === 'function') this._resetRifeTimePlan();
+    this._rifeTimePlanActive = false;
     this._rifeNextSlotAt = 0;
     this._rifeSnapLastAt = 0;
     this._rifeGenPending = false;
@@ -2319,6 +3146,16 @@ class VideoRenderer {
     // 代号递增：在途 generateMid 的 then 回调比对后丢弃结果（否则会把 mid
     //   写回，关闭后画面又跳回旧的插值帧）
     this._rifeEpoch = (this._rifeEpoch || 0) + 1;
+    this._rifeCapStableSince = 0;   // ★ 2.2.33：恢复迟滞计时随关闭作废
+    this._rifeResumeAt = 0;
+    // ★ 2.2.36（P0-C）：关闭态 = 新基线，清 miss 窗口/动作锁（sticky/starved 标志不清）
+    this._rifeMissWinTimes = [];
+    this._rifeMissAtHealth = this._rifeMissBurstCount || 0;
+    this._rifeMissActed = false;
+    this._rifeCleanAt = 0;
+    this._rifeDrawWasMiss = false;
+    this._rifePairSeen = false;
+    this._rifeSteadySince = 0;
   }
 
   // 从帧率上限关闭态恢复插帧（清迟滞计时/日志标志，再次命中上限会重新打日志）
@@ -2329,8 +3166,16 @@ class VideoRenderer {
     this._rifeCapLowSince = 0;
     this._rifeCapLimit = 0;
     this._rifeFollowWaitAt = 0;
+    // ★ 2.2.33：恢复时刻留痕（入口分支据此计振荡）；呈现迟滞计时清零重计；
+    //   锁死解除（上限抬高/设置无效等合法恢复路径走到这里时一并清掉）
+    this._rifeResumeAt = performance.now();
+    this._rifeCapStableSince = 0;
+    this._rifeCapSticky = false;
+    const rateR = (typeof this._rifePlaybackRate === 'function') ? this._rifePlaybackRate() : 1;
+    const rateNoteR = rateR !== 1 && typeof fps === 'number' && fps > 0
+      ? '（' + Math.round((fps / rateR) * 10) / 10 + 'fps × ' + rateR + '×）' : '';
     console.info('[HDR Vision] RIFE 恢复插帧：源帧率 ' + (fps || '未知')
-      + 'fps' + (limit > 0 ? ' 低于上限 ' + limit + 'fps' : '（上限设置无效）'));
+      + 'fps' + rateNoteR + (limit > 0 ? ' 低于上限 ' + limit + 'fps' : '（上限设置无效）'));
   }
 
   // ★ 2.2.15（P0）：是否跟随实测呈现帧率作为 RIFE 上限/输出口径
@@ -2383,37 +3228,74 @@ class VideoRenderer {
         this._resumeRifeFromFpsCap(0, 0);
         return false;
       }
-      const stable = this._srcFps || 0;
+      // ★ 2026-12-23（P0-A）：恢复判定同样用壁钟源帧率（媒体帧率 × 倍率）
+      const stable = (this._srcFps || 0) * ((typeof this._rifePlaybackRate === 'function') ? this._rifePlaybackRate() : 1);
+      // ★ 2.2.33：振荡锁死 —— 反复「恢复→又关闭」= 弱 GPU 撑不住当前负载，
+      //   保持稳定的源帧节奏，好过 ~3s 周期的开/关跳变（运动物体抖动）。
+      //   锁死期间不恢复（上限抬高等一切恢复路径都挡）；设置变更/状态作废
+      //   （_resetRifeState）解除。上限设置缺失（limit<=0）等设置级异常仍立即恢复。
+      if (this._rifeCapSticky) return true;
       // ★ 2.2.15：跟随刷新率时上限随呈现变化（移到 120Hz 屏/切显示模式）。
       //   上限抬高且实测源帧率已明显低于新上限 → 立即恢复，不等 2s 迟滞。
+      //   注意：振荡场景里「抬高」是呈现从被压住的 30fps 恢复到 60fps 造成的
+      //   假抬高 —— 若无锁死检查它会绕过迟滞直接恢复，重新点燃振荡。
       if (this._rifeCapLimit > 0 && limit > this._rifeCapLimit
         && stable > 0 && stable <= limit - 5) {
         this._resumeRifeFromFpsCap(stable, limit);
         return false;
       }
-      if (stable > 0 && stable <= limit - 5) {
+      // ★ 2.2.36（P0-C）：恢复条件用真信号 —— 实测绘制节拍（_drawFpsNow，非 rAF 刷新率）
+      //   回到上限附近且 3s miss 窗口干净；否则 RIFE 负载仍压着呈现，恢复只会再关闭。
+      const drawFps = this._drawFpsNow || 0;
+      const missWin = (this._rifeMissWinTimes || []).length;
+      if (stable > 0 && stable <= limit - 5 && drawFps >= limit - 5 && missWin === 0) {
         const now = performance.now();
-        if (!this._rifeCapLowSince) this._rifeCapLowSince = now;
-        // 连续 2s 偏低才恢复：单个掉帧窗口（1s）不足以解除关闭
-        if (now - this._rifeCapLowSince >= 2000) {
+        if (!this._rifeCapStableSince) this._rifeCapStableSince = now;
+        // 持续满 _rifeCapStableMs 才恢复（反复振荡时该窗口被入口分支逐级拉长）
+        if (now - this._rifeCapStableSince >= (this._rifeCapStableMs || 2000)) {
           this._resumeRifeFromFpsCap(stable, limit);
           return false;
         }
       } else {
-        this._rifeCapLowSince = 0;
+        this._rifeCapStableSince = 0;
       }
       return true;
     }
-    const est = this._estimateSrcFps();
+    // ★ 2026-12-23（P0-A）：进入判定用壁钟源帧率（倍率播放时源帧到达节奏 = 媒体帧率 × 倍率；
+    //   2×@60Hz → 60fps 自动关闭；60fps 源 @0.5× → 30fps 不关闭，正常插帧）
+    const mediaSrc = this._estimateSrcFps() || 0;
+    const rate = (typeof this._rifePlaybackRate === 'function') ? this._rifePlaybackRate() : 1;
+    const est = mediaSrc > 0 ? mediaSrc * rate : 0;
     if (limit > 0 && est > 0 && est >= limit) {
+      // ★ 2.2.33：振荡计数 —— 上次恢复后 4s 内再次命中上限 = 当前负载撑不住。
+      //   第 2 次起进入锁死（恢复需等设置/状态作废解除）；超过 4s 属正常起伏，
+      //   计数与迟滞窗口复位。
+      const nowCap = performance.now();
+      if (this._rifeResumeAt && nowCap - this._rifeResumeAt < 4000) {
+        this._rifeCapCycles = (this._rifeCapCycles || 0) + 1;
+        if (this._rifeCapCycles >= 2 && !this._rifeCapSticky) {
+          this._rifeCapSticky = true;
+          this._rifeCapStickyLogged = true;
+          console.info('[HDR Vision] RIFE 开/关反复振荡（弱 GPU 撑不住当前负载），'
+            + '锁定关闭保持稳定源帧节奏；调整画质档/帧率上限后自动解除');
+          // ★ 2.2.33：振荡 = 当前分辨率撑不住，直接降一档给 RIFE 腾余量。
+          //   sticky 保持关闭，降档在设置变更恢复插帧时生效（低分辨率 = 有余量 = 不再振荡）。
+          this._stepRifeTier(est, 1000 / est, 0, '振荡锁死：降档腾余量');
+        }
+        this._rifeCapStableMs = Math.min(8000, (this._rifeCapStableMs || 2000) * 2);
+      } else {
+        this._rifeCapCycles = 0;
+        this._rifeCapStableMs = 2000;
+      }
       this._rifeCapFps = est;
       this._rifeFpsCapped = true;
       this._closeRifeForFpsCap();
       this._rifeCapLimit = limit;
       if (!this._rifeFpsCappedLogged) {
         this._rifeFpsCappedLogged = true;
-        console.info('[HDR Vision] RIFE 已自动关闭：源帧率 ' + est
-          + 'fps ≥ 上限 ' + limit + 'fps（不插帧）');
+        console.info('[HDR Vision] RIFE 已自动关闭：源帧率 ' + est + 'fps'
+          + (rate !== 1 ? '（' + mediaSrc + 'fps × ' + rate + '×）' : ' ')
+          + '≥ 上限 ' + limit + 'fps（不插帧）');
       }
       return true;
     }
@@ -2426,6 +3308,7 @@ class VideoRenderer {
     return !this.destroyed && this.isRendering
       && this.settings?.frameInterpolation >= 2 && !this._rifeDegraded
       && !this._rifeFpsCapped && !this._rifePresentPaused && !this._rifeWarming
+      && !this._rifeSlotStarved   // ★ 2.2.36（P0-C）：原画档槽位持续缺席 → 停插帧保源帧节奏
       && this.hdrMode <= 0 && !this._rifeCorsBlocked
       && !_gpuErrorStorm(this.device);
   }
@@ -2458,6 +3341,21 @@ class VideoRenderer {
   //   推进源帧序号、刷新有效输出目标（倍率 × 源帧率，受最高帧率上限钳制）、
   //   确保呈现循环在跑；相位规划与 mid 生成由随后的 _maybeGenerateRifeMid 完成。
   _rifeOnSourceTick(now) {
+    // ★ P0-A：暂停/结束/未就绪时不推进源帧状态、不起呈现循环（恢复由 _onPlay 首拍重新进入）
+    if (this._rifeMediaIdle()) return;
+    // ★ 2026-12-23（P0-B）：页面隐藏期间不推进源帧状态/不发起生成
+    if (this._rifeDisplayHidden()) return;
+    // ★ 2026-12-22：本拍源帧身份（rVFC metadata.mediaTime）—— 切镜检测据此识别
+    //   「源帧被跳过」（相邻缩略图不是相邻帧）而放弃硬切判定，防误判切镜。
+    this._rifeSrcMt = (typeof this._lastMediaTime === 'number') ? this._lastMediaTime : -1;
+    // ★ 2026-12-24：rVFC 不可用（rAF 回退路径）时用 video.currentTime 作媒体时间兜底
+    if (!(this._rifeSrcMt >= 0)) {
+      try {
+        if (this.video && typeof this.video.currentTime === 'number' && this.video.currentTime >= 0) {
+          this._rifeSrcMt = this.video.currentTime;
+        }
+      } catch { /* ignore */ }
+    }
     if (!this._rifePresentActive()) {
       // ★ 2.2.15（P0）：跟随刷新率时即使 RIFE 因上限关闭也保持 rAF 采样 ——
       //   呈现刷新率变化（如窗口移到 120Hz 屏）时由 _rifeFpsCapGate 立即恢复
@@ -2468,28 +3366,20 @@ class VideoRenderer {
       return;
     }
     const t = (typeof now === 'number' && now > 0) ? now : performance.now();
+    // ★ 2026-12-23（P0-B）：rAF 停摆（隐藏未触发事件/部分遮挡）由源帧 tick 触发恢复清理
+    if (this._rifePresentStalled(t)) this._rifeHandleStall(t);
     const prevAt = this._rifeSrcTickAt;
-    // ★ 2.2.32：_onPlay/_onSeeked 显式打标 OR 旧的 >250ms 时基兜底 ——
+    // ★ 2026-12-23（P0-A）：断链阈值随倍率缩放（低速 0.25× 源帧间隔 133ms 不误判断链）
+    const rate = this._rifePlaybackRate();
+    const breakMs = Math.max(250, 250 / rate);
+    // ★ 2.2.32：_onPlay/_onSeeked 显式打标 OR 时基兜底 ——
     //   短暂停/时基跳变时 now 差可能很小，仅靠时间阈值会漏判跨暂停旧帧 →
     //   拿暂停前 prev 插出新帧 = 双重曝光拖影。标志由事件置位，首拍必清一次。
-    if (this._rifeResumePending || (prevAt > 0 && t > prevAt && t - prevAt > 250)) {
-      // 暂停/seek/切集后恢复：旧 prev/mid 与新帧不连续，整对作废重新起播
-      //   （否则会把跨暂停的旧帧当 prev，插出一帧闪回/重影）
+    if (this._rifeResumePending || (prevAt > 0 && t > prevAt && t - prevAt > breakMs)) {
+      // 暂停/seek/切集/倍率切换/隐藏恢复/停摆：旧 prev/mid 与新帧不连续，整对作废重新起播
+      //   （否则会把跨不连续的旧帧当 prev，插出一帧闪回/重影）
       this._rifeResumePending = false;
-      this._rifeHasPrev = false;
-      this._rifeMidTex = null;
-      this._rifeMidTexs = [];
-      this._rifeSlots = [];
-      this._rifeSlotIdx = 0;
-      this._rifePairReady = false;
-      this._rifePairTexB = null;
-      this._rifeMidPending = false;
-      this._rifeMidShown = false;
-      this._rifeOutCarry = 0;
-      this._rifeNextSlotAt = 0;
-      this._rifeSnapLastAt = 0;
-      this._rifeGenPending = false;
-      this._rifeEpoch = (this._rifeEpoch || 0) + 1;
+      this._resetRifePairContinuity();
     }
     this._rifeSrcTickAt = t;
     this._rifeSrcTickSeq = (this._rifeSrcTickSeq || 0) + 1;
@@ -2511,7 +3401,10 @@ class VideoRenderer {
       this._rifeLoopRunning = true;
       try {
         const now = (typeof ts === 'number') ? ts : performance.now();
-        this._notePresentTick(now);   // ★ 2.2.9：每拍采样呈现节奏（rAF 间隔）
+        // ★ 2026-12-23（P0-B）：记录呈现拍时刻并把上一拍传给 _notePresentTick 做停摆检测
+        const prevLoopAt = this._rifeLoopTickAt || 0;
+        this._rifeLoopTickAt = now;
+        this._notePresentTick(now, prevLoopAt);   // ★ 2.2.9：每拍采样呈现节奏（rAF 间隔）
         this._rifePresentTick(now);
         // ★ 2.2.17（P3-B）：本拍呈现提交已入队，再提交延后的生成（避免生成阻塞 blit）
         this._flushRifeGenPending();
@@ -2519,11 +3412,16 @@ class VideoRenderer {
         // ★ 2.2.15：跟随刷新率且因上限关闭时也继续采样（刷新率变化检测/自动恢复）
         const followSampling = this._rifeFpsCapped && this._rifeFollowRefresh()
           && Number(this.settings?.frameInterpolation) === 2;
-        // ★ 2.2.32：暂停时也续订（低频定格重绘，_rifePresentTick 内部节流 200ms），
-        //   阻止 WebGPU 交换链被回收导致暂停黑屏；恢复后由 _rifeOnSourceTick 拉回常速。
-        if (this._rifePresentActive() || this._rifePresentPaused || followSampling
-          || (this.video && this.video.paused)) {
+        // ★ 2026-12-21（P0-B）：暂停/结束不再续订 rAF —— 定格交给独立 200ms 定时器看护
+        //   （_startRifePausedKeepalive），停掉 60Hz 空转与采样；恢复由 _onPlay → 下一源帧
+        //   tick → _ensureRifePresenter 重新起链。
+        // ★ 2026-12-23（P0-B）：页面隐藏期间不续订（恢复由 visibilitychange 重建）
+        if (!this._rifeMediaIdle() && !this._rifeDisplayHidden()
+          && (this._rifePresentActive() || this._rifePresentPaused || followSampling)) {
           this._rifeRafId = requestAnimationFrame(loop);
+        } else {
+          // 呈现需求结束（预热/降级/关闭等）→ 清停摆基准，避免日后重启首拍误判停摆
+          this._rifeLoopTickAt = 0;
         }
       } finally {
         this._rifeLoopRunning = false;
@@ -2537,6 +3435,48 @@ class VideoRenderer {
       try { cancelAnimationFrame(this._rifeRafId); } catch {}
     }
     this._rifeRafId = 0;
+    // ★ 2026-12-23（P0-B）：显式停链后停摆基准归零 —— 预热/暂停/关闭等被动停链
+    //   不是 rAF 停摆，重新起链首拍不得误判（伪停摆会清状态 + 刷日志）
+    this._rifeLoopTickAt = 0;
+  }
+
+  // ★ 2026-12-21（P0-B）：暂停定格纹理 —— 最后 mid 优先，无 mid 退回 prev 源帧。
+  _rifePausedFreezeTex() {
+    if (this._rifeMidTex) return this._rifeMidTex;
+    return (this._rifeHasPrev && this._rifePrevTex) ? this._rifePrevTex : null;
+  }
+
+  // ★ 2026-12-21（P0-B）：暂停定格看护 —— 独立 200ms 定时器（~5fps）替代 60Hz rAF 续订。
+  //   只在暂停/结束、页面可见、RIFE 可用且有冻结纹理时重绘；不推进槽位/不采样/不计节拍与帧数。
+  _rifePausedKeepaliveTick() {
+    if (this.destroyed || !this.isRendering) return;
+    const v = this.video;
+    if (!v || (!v.paused && !v.ended)) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (!this._rifePresentActive()) return;
+    const tex = this._rifePausedFreezeTex();
+    if (!tex) return;
+    this._rifePausedDraws = (this._rifePausedDraws || 0) + 1;
+    this._rifePausedDrawAt = performance.now();
+    try {
+      this._rifeDrawSlot({ kind: 'mid', tex, trace: false, stat: false, paused: true });
+    } catch { /* 单帧失败不影响下一拍；交换链回收由后续拍继续兜底 */ }
+  }
+
+  _startRifePausedKeepalive() {
+    if (this._rifePausedTimer || typeof setInterval !== 'function') return;
+    if (this.destroyed || !this.isRendering) return;
+    const v = this.video;
+    if (!v || (!v.paused && !v.ended)) return;
+    this._rifePausedTimer = setInterval(() => this._rifePausedKeepaliveTick(), 200);
+  }
+
+  _stopRifePausedKeepalive() {
+    if (this._rifePausedTimer) {
+      try { clearInterval(this._rifePausedTimer); } catch { /* ignore */ }
+      this._rifePausedTimer = 0;
+    }
+    this._rifePausedDrawAt = 0;
   }
 
   // ★ 2.2.17（P3-A/P3-B）真机 A/B 逃逸阀：显式 '0' 回退 2.2.16 旧行为
@@ -2551,14 +3491,27 @@ class VideoRenderer {
   //   丢弃本次（不排队陈旧画面）；非 RIFE 状态直接清请求。
   _flushRifeGenPending() {
     if (!this._rifeGenPending) return;
+    // ★ 2026-12-23（P0-B）：空闲/隐藏/停摆/非呈现态不触发生成
+    if (this._rifeMediaIdle() || this._rifeDisplayHidden()
+      || this._rifePresentStalled(performance.now())
+      || !this._rifePresentActive()) {
+      this._rifeGenPending = false;
+      return;
+    }
+    // ★ 2026-12-24：生成在途时保留请求、下一 rAF 重试（旧实现直接清请求丢本拍源帧；
+    //   时基模式下跳拍会变大 Δm 并造成队列抽空 miss，重试可在 GPU 释放后立即补对）
+    if (this._rifeBusy) return;
     this._rifeGenPending = false;
-    if (this._rifeBusy || !this._rifePresentActive()) return;
     this._maybeGenerateRifeMid();
   }
 
   // ★ 2.2.8：呈现调度与绑定组一起作废（开关切换 / 降级 / 换源 / 关闭）
   _resetRifePresentationState() {
     this._rifeWarming = false;
+    this._rifeWarmingAt = 0;
+    this._rifeLastShownTex = null;   // ★ 2.2.36（P0-B）：呈现状态作废 → 不留 hold 基准
+    this._rifePairSeen = false;      // ★ 2.2.36（P0-C）：重新进入稳态前不计 miss
+    this._rifeSteadySince = 0;
     this._rifeDrawKind = '';
     this._rifeTexActive = false;
     this._rifeMidPending = false;
@@ -2576,6 +3529,9 @@ class VideoRenderer {
     this._rifePairTexB = null;
     this._rifeDrawTex = null;
     this._rifeOutCarry = 0;
+    // ★ 2026-12-24：关闭/暂挂 = 新基线，时基锚点/prevMt/lead/迟到判定一并作废
+    if (typeof this._resetRifeTimePlan === 'function') this._resetRifeTimePlan();
+    this._rifeTimePlanActive = false;
     this._rifeNextSlotAt = 0;
     this._rifeSnapLastAt = 0;
     this._rifeGenPending = false;
@@ -2585,7 +3541,11 @@ class VideoRenderer {
     this._rifePresentClamped = false;
     this._rifePresentAligned = false;
     this._rifePresentPaused = false;
+    this._rifePausedDrawAt = 0;     // ★ 2.2.39（P1-E）：暂停定格节流时刻随呈现状态作废
     this._rifeBgCache = [];
+    this._rifeDrawMidCount = 0;   // ★ 2.2.35：绘制计数随呈现状态复位
+    this._rifeDrawSrcCount = 0;
+    this._rifeLoopTickAt = 0;     // ★ 2026-12-23（P0-B）：呈现循环已停，停摆基准复位
     this._stopRifePresenter();
   }
 
@@ -2596,22 +3556,39 @@ class VideoRenderer {
   _rifePresentTick(ts) {
     if (!this._rifePresentActive() || !this.video) return;
     const now = (typeof ts === 'number') ? ts : performance.now();
+    // ★ 2026-12-23（P0-B）：隐藏/停摆冻结呈现抽槽（不消耗槽位、不计 miss、不提交绘制）
+    if (this._rifeDisplayHidden() || this._rifePresentStalled(now)) return;
     // ★ 2.2.32：暂停期间 WebGPU canvas 交换链内容会被浏览器回收（无提交即黑），
     //   必须持续重绘定格帧。这里只画最后 mid（_rifeFrameTexForDraw 的 paused 分支
     //   已保证），不推进槽位、不消耗 mid、不生成新帧 —— 画面停在暂停瞬间。
-    if (this.video.paused) {
-      // 定格帧低频重绘（~5fps 足够阻止交换链回收），避免暂停时 60fps 空转
+    if (this.video.paused || this.video.ended) {
+      // 定格帧低频重绘（~5fps 足够阻止交换链回收），避免暂停时 60fps 空转；
+      // ★ P0-B：暂停拍标 paused:true（不计节拍/帧数，不更新 hold 基准）
       if (!this._rifePausedDrawAt || now - this._rifePausedDrawAt >= 200) {
+        const tex = this._rifePausedFreezeTex ? this._rifePausedFreezeTex() : (this._rifeMidTex || null);
+        if (!tex) return;
         this._rifePausedDrawAt = now;
-        this._rifeDrawSlot({ kind: 'mid', tex: this._rifeMidTex || null });
+        this._rifeDrawSlot({ kind: 'mid', tex, trace: false, stat: false, paused: true });
       }
       return;
     }
     const period = this._rifeOutPeriod;
     if (!(period > 0)) {
-      // 目标未就绪（源帧率估计为空）：每拍画延迟源帧兜底
-      this._rifeDrawSlot({ kind: 'source', tex: null });
+      // 目标未就绪（源帧率估计为空）：每拍画延迟源帧兜底（不计入节奏窗口）
+      this._rifeDrawSlot({ kind: 'source', tex: null, stat: false });
       return;
+    }
+    // ★ 2026-12-24：时基模式启动 lead —— 连续性重建后的首个对先播 2 个槽周期的实时
+    //   源帧（占位不入队、不消耗队列），给首批（可能 3–4 张）mid 生成提前量；
+    //   稳态产出=消费，lead 不衰减。trace 标 lead:1（stat:false 不计 drawFps）。
+    if (this._rifeLeadUntil > 0) {
+      if (now < this._rifeLeadUntil) {
+        this._rifeDrawSlot({ kind: 'source', tex: null, lead: true, stat: false });
+        return;
+      }
+      this._rifeLeadUntil = 0;
+      this._rifeSnapLastAt = 0;
+      this._rifeNextSlotAt = now;
     }
     // ★ 2.2.17（P3-A）：呈现节拍吸附。rAF 时间戳常见 ±1–3ms 抖动，旧判定只留
     //   0.5ms 提前量 —— 提前到达的拍会整拍跳过，形成 33ms 长间隔 + 紧接 16.7ms
@@ -2621,8 +3598,10 @@ class VideoRenderer {
     const snapOn = (typeof this._rifeTickSnapEnabled === 'function') ? this._rifeTickSnapEnabled() : true;
     const pf = this._presentFps || 0;
     const presentPeriod = pf >= 24 ? 1000 / pf : 0;
+    // ★ 2026-12-23（P0-A）：同频整数拍吸附只在输出周期与呈现周期实质相等时启用
+    //   （原 8% 容差会把 55–59fps 的输出也按每 rAF 一拍消费 = 强跑 60fps → 槽位欠产 miss）
     const snap = snapOn && presentPeriod > 0
-      && Math.abs(period - presentPeriod) <= Math.max(1, presentPeriod * 0.08);
+      && Math.abs(period - presentPeriod) <= Math.max(0.05, presentPeriod * 0.01);
     if (snap) {
       const last = this._rifeSnapLastAt || 0;
       if (!last) {
@@ -2636,7 +3615,10 @@ class VideoRenderer {
     } else {
       this._rifeSnapLastAt = 0;
       if (!this._rifeNextSlotAt) this._rifeNextSlotAt = now;
-      const tol = snapOn ? Math.max(0.5, period * 0.45) : 0.5;
+      // ★ 2026-12-23（P0-A）：异频提前容差收紧 0.45→0.12 周期 —— 旧容差会让
+      //   52–58fps 的输出被提前到每个 rAF 拍消费（约 60fps 抽槽）→ 槽位欠产 miss；
+      //   收紧后按 nextSlotAt 格点真实抽槽（如 55fps 输出 1,1,…,休一拍）。
+      const tol = snapOn ? Math.max(0.5, period * 0.12) : 0.5;
       if (now + tol < this._rifeNextSlotAt) return;
       if (now - this._rifeNextSlotAt > period * 1.5) {
         // 落后超过一个槽位（后台节流/卡顿恢复）：对齐当前槽，不补画积压
@@ -2648,25 +3630,164 @@ class VideoRenderer {
     const desc = (this._rifeSlotIdx < this._rifeSlots.length)
       ? this._rifeSlots[this._rifeSlotIdx++] : null;
     if (desc && desc.tex) {
+      this._rifeDrawWasMiss = false;
+      this._rifeLatePairId = 0;   // ★ 2026-12-24：上一槽正常 → 迟到连续计数复位
+      this._rifeLateCount = 0;
       this._rifeDrawSlot(desc);
       return;
     }
-    if (desc) this._rifeLateSlots = (this._rifeLateSlots || 0) + 1;
-    const fb = (this._rifeHasPrev && this._rifePrevTex) ? this._rifePrevTex : null;
-    this._rifeDrawSlot({ kind: 'source', tex: fb });
+    // ★ 2026-12-23（P0-B）：恢复宽限（隐藏/停摆恢复后 300ms）—— 空槽只画实时源帧兜底，
+    //   不计 miss 事件/累计（trace 标 resume:1 供诊断），避免恢复瞬态污染健康窗口
+    if (now < (this._rifeResumeGraceUntil || 0)) {
+      this._rifeDrawWasMiss = false;
+      this._rifeDrawSlot({ kind: 'source', tex: null, resume: true });
+      return;
+    }
+    // ★ 2026-12-24（时基模式）：孤立生成迟到 vs 容量缺口 ——
+    //   占位未回填，但该对生成仍在途（_rifeGenPairId 匹配且 busy）、同对首次迟到、
+    //   且上一拍不是容量缺席 → 记 missLate（诊断，不计 miss burst），避免 1 拍 GPU
+    //   迟到触发 tier 降档；同对连续 ≥2 拍迟到 / 队列空 / 非时基模式仍按容量 miss 计
+    //   （持续慢 GPU 会被连续迟到 + 预算/duty 正常捕获）。
+    let lateHit = false;
+    if (desc && desc.kind === 'mid' && !desc.cut && !desc.tex
+      && this._rifeTimePlanActive && !this._rifeDrawWasMiss
+      && desc.pairId && desc.pairId === this._rifeGenPairId && this._rifeBusy) {
+      if (this._rifeLatePairId === desc.pairId) {
+        this._rifeLateCount = (this._rifeLateCount || 0) + 1;
+      } else {
+        this._rifeLatePairId = desc.pairId;
+        this._rifeLateCount = 1;
+      }
+      if (this._rifeLateCount === 1) lateHit = true;
+    }
+    if (lateHit) {
+      this._rifeMissLate = (this._rifeMissLate || 0) + 1;
+      this._rifeLateSlots = (this._rifeLateSlots || 0) + 1;
+      this._rifeDrawSlot({
+        kind: 'source', tex: this._rifeLastShownTex || null,
+        miss: 0, late: 1, slotKind: 'mid',
+      });
+      return;
+    }
+    // ★ 2.2.36（P0-A/P0-B）：miss 观测 + hold 兜底 ——
+    //   · desc==null（队列空）或 mid 占位未回填（desc.kind==='mid' 且无 tex）→ mid 缺席；
+    //     非 mid 描述符却无 tex（异常态）→ 单独计 _rifeMissSrc。
+    //   · 缺席时 hold 上一已显示帧（_rifeLastShownTex）→ 干净 A,A,B 二拍；不再画
+    //     _rifePrevTex（swap 后它就是最新源帧 B：提前显示未来帧 + 下一槽再画 B = 跳进+冻结）。
+    //   ★ 2.2.37：切镜占位（desc.cut 且未回填）是「有意不跨切镜插值」的预期 hold，
+    //     只计 _rifeMissCut（诊断），不算容量缺席 —— 不触发降档/starved。
+    const expectKind = (desc && desc.kind === 'source') ? 'source' : 'mid';
+    const cutHold = !!(desc && desc.kind === 'mid' && desc.cut && !desc.tex);
+    if (cutHold) {
+      this._rifeMissCut = (this._rifeMissCut || 0) + 1;
+    } else if (expectKind === 'mid') {
+      this._rifeMissMid = (this._rifeMissMid || 0) + 1;
+    } else {
+      this._rifeMissSrc = (this._rifeMissSrc || 0) + 1;
+    }
+    if (desc && !cutHold) this._rifeLateSlots = (this._rifeLateSlots || 0) + 1;
+    if (cutHold) {
+      this._rifeDrawWasMiss = false;   // 切镜 hold 是预期节拍，不延续容量缺席段
+    } else {
+      // ★ 2.2.37：连续缺席（同一段空队列/未回填）合并为 1 个事件段
+      if (!this._rifeDrawWasMiss) {
+        this._rifeMissBurstCount = (this._rifeMissBurstCount || 0) + 1;
+      }
+      this._rifeDrawWasMiss = true;
+    }
+    this._rifeDrawSlot({
+      kind: 'source', tex: this._rifeLastShownTex || null,
+      miss: cutHold ? 0 : 1, cut: cutHold ? 1 : 0, slotKind: expectKind,
+    });
   }
 
   _rifeDrawSlot(desc) {
     const kind = (desc && desc.kind === 'mid') ? 'mid' : 'source';
+    const pausedDraw = !!(desc && desc.paused);
+    // ★ 2.2.35：绘制计数（诊断：mid 到底有没有上屏）—— 暂停定格看护不计入
+    if (!pausedDraw) {
+      if (kind === 'mid' && desc && desc.tex) this._rifeDrawMidCount = (this._rifeDrawMidCount || 0) + 1;
+      else if (kind === 'source') this._rifeDrawSrcCount = (this._rifeDrawSrcCount || 0) + 1;
+    }
     let tex = (desc && desc.tex) || null;
     if (kind === 'mid' && !tex) tex = this._rifeMidTex || null;
     if (kind === 'source' && !tex) tex = (this._rifeHasPrev && this._rifePrevTex) ? this._rifePrevTex : null;
+    // ★ 2.2.36（P0-A）：观测重建 —— 每次绘制写 trace + 节奏窗口（唯一 ground truth）
+    if (!pausedDraw && (!desc || desc.trace !== false)) this._recordRifeDraw(desc, kind);
     this._rifeDrawKind = kind;
     this._rifeDrawTex = tex;
-    try { this._drawOnce(true); } finally {
+    try {
+      if (pausedDraw) {
+        // ★ P0-B：暂停定格重绘不计帧数/耗时/节拍（record=false），不污染 drawFps 判据
+        this._drawOnce(false);
+      } else {
+        this._drawOnce(true);
+        this._rifeLastShownTex = tex || null;
+      }
+    } finally {
       this._rifeDrawKind = '';
       this._rifeDrawTex = null;
     }
+  }
+
+  // ★ 2.2.36（P0-A）：绘制 trace 与节奏统计（供状态诊断/探针，不参与任何决策）。
+  //   trace 字段：t(ms) / k(0=source 槽、1=mid 槽，按本该出现的槽位类型记) /
+  //   f(1=绘制了槽位自带真纹理、0=兜底 hold) / miss(1=槽位缺席)。
+  _recordRifeDraw(desc, kind) {
+    const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : 0;
+    const slotKind = (desc && desc.slotKind) || kind;
+    const k = slotKind === 'mid' ? 1 : 0;
+    const f = (desc && desc.tex && !desc.miss && !desc.cut && !desc.late) ? 1 : 0;
+    const miss = (desc && desc.miss) ? 1 : 0;
+    const tr = this._rifeDrawTrace || (this._rifeDrawTrace = []);
+    const entry = { t: Math.round(now), k, f, miss };
+    if (desc && desc.cut) entry.cut = 1;   // ★ 2.2.37：切镜有意 hold（非容量缺席）
+    if (desc && desc.resume) entry.resume = 1;   // ★ 2026-12-23：恢复宽限实时源帧兜底（不计缺席）
+    if (desc && desc.late) entry.late = 1;       // ★ 2026-12-24：孤立生成迟到 hold（不计 burst）
+    if (desc && desc.lead) entry.lead = 1;       // ★ 2026-12-24：时基启动 lead 实时源帧
+    if (tr.length < _RIFE_DRAW_TRACE_MAX) {
+      tr.push(entry);
+    } else {
+      const i = this._rifeDrawTraceIdx || 0;
+      tr[i] = entry;
+      this._rifeDrawTraceIdx = (i + 1) % _RIFE_DRAW_TRACE_MAX;
+    }
+    if (desc && desc.stat === false) return;
+    const times = this._rifeDrawTimes || (this._rifeDrawTimes = []);
+    const mids = this._rifeDrawMids || (this._rifeDrawMids = []);
+    times.push(Math.round(now * 10) / 10);
+    mids.push((k === 1 && f === 1) ? 1 : 0);
+    if (times.length > 60) { times.shift(); mids.shift(); }
+  }
+
+  // ★ 2.2.36（P0-A）：最近 60 次绘制的实测节奏（drawFps）与真 mid 占比（midShare, %）
+  _rifeDrawStats() {
+    const times = this._rifeDrawTimes || [];
+    const mids = this._rifeDrawMids || [];
+    let drawFps = null;
+    if (times.length >= 2) {
+      const span = times[times.length - 1] - times[0];
+      if (span > 0) drawFps = Math.round(((times.length - 1) * 1000 / span) * 10) / 10;
+    }
+    let midShare = null;
+    if (mids.length) {
+      let c = 0;
+      for (let i = 0; i < mids.length; i++) c += mids[i];
+      midShare = Math.round((c / mids.length) * 1000) / 10;
+    }
+    return { drawFps, midShare };
+  }
+
+  // ★ 2.2.36（P0-A）：trace 快照（环形缓冲按时间顺序展开；仅 dataset.rifeTrace='1' 随状态返回）
+  _rifeTraceSnapshot() {
+    const tr = this._rifeDrawTrace || [];
+    if (tr.length < _RIFE_DRAW_TRACE_MAX) return tr.slice();
+    const i = this._rifeDrawTraceIdx || 0;
+    return tr.slice(i).concat(tr.slice(0, i));
+  }
+
+  _rifeTraceEnabled() {
+    try { return document?.documentElement?.dataset?.rifeTrace === '1'; } catch { return false; }
   }
 
   // ★ 2.2.16：按需分配第二组 mid 输出纹理（_RIFE_MAX_PHASES 张，与 A 组同规格）。
@@ -2738,7 +3859,8 @@ class VideoRenderer {
     this._rifeSlotIdx = 0;
     this._rifePairReady = true;
     this._rifePairTexB = srcTex;
-    this._rifePublishedSeq = this._rifeSrcTickSeq || 0;
+    if (!this._rifePairSeen) this._rifeSteadySince = performance.now();
+    this._rifePairSeen = true;   // ★ 2.2.36（P0-C）：静态补发槽位同样进入稳态
     this._rifeMidPending = true;
     this._rifeMidShown = false;
     return true;
@@ -2752,6 +3874,13 @@ class VideoRenderer {
     //   必须直接返回。旧实现漏了模式判断 —— 帧混合模式下仍在后台跑完整的
     //   trunk+head RIFE 生成（违背「零模型开销」且白占 GPU）。
     if (Number(this.settings?.frameInterpolation) !== 2) return;
+    // ★ P0-A：暂停/结束/未就绪不生成不预热（rVFC 回退 rAF 路径也由此兜底）
+    if (this._rifeMediaIdle()) return;
+    // ★ 2026-12-23（P0-B）：隐藏/停摆期间不生成/不预热/不判调优超时
+    if (this._rifeDisplayHidden() || this._rifePresentStalled(performance.now())) return;
+    // ★ 2.2.36（P0-C）：原画档槽位持续缺席 → 已停插帧保持源帧节奏（sticky 到 reset），
+    //   不再生成/拷贝，直到切换画质档或调整帧率上限触发 _resetRifeState。
+    if (this._rifeSlotStarved) return;
     // 一次性探测日志：真机/验收无从确认 RIFE 链路是否被触达（静默 return 多）
     if (!this._rifeProbeLogged) {
       this._rifeProbeLogged = true;
@@ -2821,7 +3950,8 @@ class VideoRenderer {
     //   RIFE dispatch 数量减半 —— AMD 驱动提交开销主导的场景（720x416 输入
     //   仍 20ms+）由此回到预算内，而不是直接放弃插值。
     this._rifeFrameIdx = (this._rifeFrameIdx + 1) & 0x7fff;
-    if (this._rifeHalfRate && (this._rifeFrameIdx & 1)) {
+    // ★ 2026-12-23（P0-A）：非 1× 倍率禁用半速（跳对会破坏 1.5×/1.25× 的逐对相位规划）
+    if (this._rifeHalfRate && this._rifePlaybackRate() === 1 && (this._rifeFrameIdx & 1)) {
       // 奇数帧不生成新 mid，也【不】清空 _rifeMidTex：渲染侧会沿用上一偶数帧
       // 的 mid（内容每 2 帧推进一次 = 平滑的半速输出）。清空会让渲染回退到
       // 外部原始帧 —— 插值帧与原始帧交替跳变，真机表现为画面闪耀。
@@ -2833,8 +3963,20 @@ class VideoRenderer {
     // ★ 2.2.8：按倍率 + 最高帧率算有效输出目标，并按输出周期规划本对源帧的相位
     const target = this._rifeUpdateTarget();
     if (!target) return;
-    const plan = this._planRifePair(target.mEff);
-    if (!plan.phases.length) return;
+    // ★ 2026-12-24：优先时基规划（按本对实际媒体跨度 Δm 落网格）；媒体时间不可用/
+    //   首对无 prev/逃逸阀时回退固定 mEff 规划。锚点在真正发布槽位时才推进。
+    const mtNow = (typeof this._rifeSrcMt === 'number') ? this._rifeSrcMt : -1;
+    const rateNow = this._rifePlaybackRate();
+    let plan = null;
+    let timePlan = false;
+    if (this._rifeTimePlanAvailable() && this._rifePrevMt >= 0 && mtNow > this._rifePrevMt) {
+      plan = this._planRifePairByTime(this._rifePrevMt, mtNow, target.out, rateNow);
+      if (plan) timePlan = true;
+    }
+    if (!plan) {
+      plan = this._planRifePair(target.mEff);
+      if (!plan.phases.length) return;
+    }
     // 16 对齐由 _ensureRifeTextures 补齐（1080 → 1088），不再因源高非
     // 16 倍数而静默放弃 —— 1080p 是最常见的分辨率，不该被无声吞掉。
     this._ensureRifeTextures(w, h);
@@ -2847,10 +3989,15 @@ class VideoRenderer {
       const ready = typeof R.isReady === 'function'
         && R.isReady(this.device, this._rifeTexW, this._rifeTexH);
       if (!ready) {
+        const nowW = performance.now();
         if (!this._rifeWarming) {
           this._rifeWarming = true;
+          this._rifeWarmingAt = nowW;   // ★ 2.2.38（P1-D）：预热计时起点（仅等首轮调优）
           this._rifeEpoch = (this._rifeEpoch || 0) + 1;   // 作废在途生成
           this._rifeHasPrev = false;
+          this._rifeLastShownTex = null;
+          this._rifePairSeen = false;
+          this._rifeSteadySince = 0;
           this._rifeMidTex = null;
           this._rifeMidTexs = [];
           this._rifeSlots = [];
@@ -2859,13 +4006,28 @@ class VideoRenderer {
           this._rifePairTexB = null;
           this._rifeOutCarry = 0;
           this._rifeGenPending = false;
+        } else if (nowW - (this._rifeWarmingAt || 0) > _RIFE_WARM_TIMEOUT_MS) {
+          // ★ 2.2.38（P1-D）：预热超时 → 直接降级帧混合，给出明确结论。
+          //   旧 2.2.35 看门狗只清 warming 进 2s 冷却循环重试：isReady 永假时
+          //   每轮照样 warming → 重新 6s 30fps 兜底，且清 warming 同 tick 又被
+          //   !ready 分支置回 true（实测真机看门狗形同虚设）。12s 仍未就绪
+          //   说明调优失败/设备错配，继续等只是无限 30fps 源帧兜底。
+          const fpsW = this._rifeWallSrcFps() || this._cbFps || 0;
+          const budgetW = fpsW > 0 ? 1000 / fpsW : 0;
+          this._rifeDegrade(fpsW, budgetW, 0, '调优超时（>' + Math.round(_RIFE_WARM_TIMEOUT_MS / 1000)
+            + 's 预热未就绪）');
+          return;
         }
         R.prewarm(this.device, this._rifeTexW, this._rifeTexH);
         return;
       }
       if (this._rifeWarming) {
         this._rifeWarming = false;
+        this._rifeWarmingAt = 0;
         this._rifeHasPrev = false;   // 预热期间画面已推进：从当前帧重新起 prev
+        this._rifeLastShownTex = null;
+        this._rifePairSeen = false;
+        this._rifeSteadySince = 0;
         this._rifeSlots = [];
         this._rifeSlotIdx = 0;
         this._rifePairReady = false;
@@ -2879,6 +4041,7 @@ class VideoRenderer {
     if (this._rifeInputCpuTimes.length > 16) this._rifeInputCpuTimes.shift();
     if (!this._rifeHasPrev) {
       this._swapRifeTextures();
+      if (mtNow >= 0) this._rifePrevMt = mtNow;
       return;
     }
     // ★ 2.2.26：切镜保护 —— 跨场景硬切时 prev/curr 毫无相似性，RIFE mid 必然是
@@ -2887,25 +4050,56 @@ class VideoRenderer {
     //   成为新场景的 prev，呈现侧自然回退真实源帧（零鬼影）。
     //   检测 = 64×36 灰度缩略图 MAD + 变化占比（drawImage 一次 + 9KB 回读，
     //   阈值取实测分离度中点：正常 max MAD 4.8 / 变化 8%，硬切 84 / 91%）。
+    const prevTex = this._rifePrevTex;
+    const currTex = this._rifeCurrTex;
+    // ★ 2026-12-23：切镜判定优先走 GPU 异步（提交 compute + mapAsync 读回，不阻塞
+    //   主线程）；管线未就绪/不可用/读回环满返回 null → 回退旧同步 CPU 检测。
+    //   异步路径下本对先按正常流程发布槽位并发起生成，判定结论在回填 mid 前合并
+    //   （切镜对丢弃 mid、占位标 cut；见下方生成结果 .then）。
+    let cutVerdict = null;
+    try { cutVerdict = this._rifeCutSubmitGpu(prevTex, currTex); } catch { cutVerdict = null; }
+    if (!cutVerdict) {
     if (this._rifeSceneCutCheck()) {
       this._rifeCutCount = (this._rifeCutCount || 0) + 1;
-      this._swapRifeTextures();   // 当前帧成为新场景的 prev
-      this._rifePairReady = false;
+      // ★ 2.2.36（P0-B）：切镜同样发本对槽位 —— 源槽带 B（新场景首帧）按时上屏，
+      //   mid 占位永不回填 → 呈现侧 slot1 hold(上一帧 A) / slot2 B，天然「不跨切镜
+      //   插帧」，不再因整对不发布而冻结/退回旧兜底。随后 swap：B 成为新场景 prev。
+      this._publishRifePairSlots(plan, this._rifeCurrTex, { cut: true });
       this._rifeOutCarry = 0;
+      this._swapRifeTextures();   // 当前帧成为新场景的 prev
+      if (mtNow >= 0) this._rifePrevMt = mtNow;
+      this._rifePairReady = false;
       if (!this._rifeCutLogged) {
         this._rifeCutLogged = true;
         console.info('[HDR Vision] RIFE 检测到场景切换，跳过本对插值（切镜不出 mid，避免鬼影）');
       }
       return;
     }
-    const prevTex = this._rifePrevTex;
-    const currTex = this._rifeCurrTex;
+    }
+    // ★ 2026-12-24：时基规划本对无 mid（极低输出率/整对只含源帧槽）：不发 GPU 生成，
+    //   发布槽位（若有）并推进 prev/锚点。
+    if (timePlan && !plan.phases.length) {
+      if (plan.entries.length) this._publishRifePairSlots(plan, currTex);
+      else { this._rifeTimePlanActive = true; this._rifeOutAnchorMt = plan.nextAnchor; }
+      this._rifePairReady = true;
+      this._rifeMidPending = false;
+      this._swapRifeTextures();
+      if (mtNow >= 0) this._rifePrevMt = mtNow;
+      return;
+    }
     const outTexs = this._pickRifeOutTexs(plan.phases.length);
     if (outTexs.length < plan.phases.length) return;
+    // ★ 2.2.36（P0-B）：源槽独立发布 —— 先发本对槽位（source 带 B 纹理、mid 占位），
+    //   再发起生成；mid 迟到只影响占位是否被回填，不再延迟/作废源帧 B 的上屏。
+    const pairId = this._publishRifePairSlots(plan, currTex);
+    // ★ 2026-12-24：记录本对在途生成身份与壁钟跨度（呈现侧区分「生成迟到」用；
+    //   GPU 预算在时基模式按本对壁钟跨度折算，跳帧对 3–4 mid 不被 1 帧预算误判）。
+    const genPairWall = (timePlan && plan.span > 0 && rateNow > 0)
+      ? (plan.span / rateNow) * 1000 : 0;
+    this._rifeGenPairId = pairId;
+    this._rifeGenPairWallMs = genPairWall;
     // ★ 2.2.4：捕获生成代号 —— 在途期间被关闭/重置时丢弃结果
     const rifeEpoch = this._rifeEpoch || 0;
-    // 捕获源帧序号（完成时源帧已推进则过期）
-    const srcSeq = this._rifeSrcTickSeq || 0;
     this._rifeBusy = true;
     const gen = typeof globalThis.HdrRife.generateMids === 'function'
       ? globalThis.HdrRife.generateMids(this.device, prevTex, currTex, this._rifeTexW, this._rifeTexH, plan.phases, outTexs)
@@ -2913,43 +4107,37 @@ class VideoRenderer {
         ? globalThis.HdrRife.generateMid(this.device, prevTex, currTex, this._rifeTexW, this._rifeTexH, this._rifeOutTex)
         : null);
     if (!gen) { this._rifeBusy = false; return; }
-    gen
+    // ★ 2.2.36（P0-B）：测试钩子 —— dataset.rifeGenDelay=<ms> 人为延迟生成结果送达
+    //   （默认关闭；供探针构造「mid 迟到」验证 hold 语义与 miss 观测，不影响正常播放）
+    let genResult = gen;
+    try {
+      const delay = Number(document?.documentElement?.dataset?.rifeGenDelay);
+      if (Number.isFinite(delay) && delay > 0) {
+        const ms = Math.min(500, delay);
+        genResult = gen.then((r) => new Promise((res) => setTimeout(() => res(r), ms)));
+      }
+    } catch { /* ignore */ }
+    genResult
       .then((result) => {
-        if (!result) return;
+        if (!result) { this._resetRifeTimePlan(); return; }
         const mids = result.mids || (result.mid ? [result.mid] : null);
-        if (!mids || !mids.length) return;
+        if (!mids || !mids.length) { this._resetRifeTimePlan(); return; }
         if ((this._rifeEpoch || 0) !== rifeEpoch) return; // 已关闭/重置：丢弃在途 mid
         this._rifeMidTex = mids[0];
         // ★ 2.1：mid 纹理是降采样后的尺寸（_rifeTexW/H），绑定组复用判据
         //   必须按它比对，否则切换开关后复用旧绑定组会尺寸不匹配。
         this._rifeMidW = this._rifeTexW;
         this._rifeMidH = this._rifeTexH;
+        this._rifeMidTexs = mids;
+        // ★ 2.2.36（P0-B）：迟到回填 —— 按 pairId 填仍在队列中的 mid 占位；已被消费
+        //   的占位不回填（该槽已 hold 兜底上屏，miss 已计数）。不再用 srcSeq 作废
+        //   整对结果：槽位已随源帧发布，源帧序号推进只代表期间丢了源帧（busy 挡住
+        //   拷贝），本对纹理仍唯一且有效。
+        this._fillRifePairMids(pairId, mids);
+        // ★ 2.2.36（P0-B）：结果被采用才推进乒乓（prev=B，curr=A 作下一帧拷贝槽）。
+        //   旧实现在 srcSeq 不匹配时也先 swap 再判过期 → prev 被未上屏的结果推进错位。
         this._swapRifeTextures();   // 当前帧成为下一轮的 prev
-        // ★ 2.2.8：mid 就绪 → 发布本对的输出槽位（相位 mid + 边界源帧 B）。
-        //   源帧已推进时丢弃过期结果；上一对未消费的 source 槽（纹理仍是本对
-        //   输入 prevTex，下一 tick 才会被覆盖）保留在前，保证内容时间连续。
-        if ((this._rifeSrcTickSeq || 0) === srcSeq) {
-          this._rifeOutCarry = plan.carry;
-          const descs = plan.entries.map((e) => (e.type === 'source'
-            ? { kind: 'source', tex: currTex }
-            : { kind: 'mid', tex: mids[e.idx] }));
-          // ★ 2.2.16：弹性槽位队列 —— 保留全部未消费槽位（含 mid），相位跨对连续、
-          //   不再因新一对发布丢弃旧 mid 导致相位跳变/槽位耗尽回退。上限保护防积压。
-          const carrySlots = [];
-          if (this._rifeSlotIdx < this._rifeSlots.length) {
-            const rest = this._rifeSlots.slice(this._rifeSlotIdx).filter((d) => d && d.tex);
-            const keep = Math.max(0, _RIFE_SLOT_QUEUE_MAX - descs.length);
-            for (const d of rest.slice(Math.max(0, rest.length - keep))) carrySlots.push(d);
-          }
-          this._rifeSlots = carrySlots.concat(descs);
-          this._rifeSlotIdx = 0;
-          this._rifePairReady = true;
-          this._rifePairTexB = currTex;
-          this._rifeMidTexs = mids;
-          this._rifePublishedSeq = this._rifeSrcTickSeq || 0;
-          this._rifeMidPending = true;
-          this._rifeMidShown = false;
-        }
+        if (mtNow >= 0) this._rifePrevMt = mtNow;   // ★ 2026-12-24：prev=B 的媒体时间
         // ★ 正向日志：RIFE 生效此前是静默的（只有降级才打 warn），真机无法确认
         //   「到底跑没跑」。首次生效打一条 info，恢复后（降级→再生效）再打一次。
         if (!this._rifeActiveLogged) {
@@ -2968,8 +4156,8 @@ class VideoRenderer {
         }
         // ★ P2-5：GPU 耗时探针挂在完成回调上（后台计时，不阻塞 busy 释放）；
         //   旧字段 result.gpuMs 仅作无 done 时的兜底。
-        if (result.done) result.done.then((gpuMs) => this._noteRifeGpuMs(gpuMs)).catch(() => {});
-        else this._noteRifeGpuMs(result.gpuMs || 0);
+        if (result.done) result.done.then((gpuMs) => this._noteRifeGpuMs(gpuMs, genPairWall)).catch(() => {});
+        else this._noteRifeGpuMs(result.gpuMs || 0, genPairWall);
       })
       .catch((e) => {
         // ★ 2.2.7：生成失败要解除 prev 常驻 —— 否则 source tick 会一直画旧的
@@ -2984,17 +4172,33 @@ class VideoRenderer {
         this._rifePairReady = false;
         this._rifePairTexB = null;
         this._rifeOutCarry = 0;
+        this._rifeLastShownTex = null;   // ★ 2.2.36（P0-B）：生成失败后不 hold 旧画面
+        // ★ 2026-12-24：prev 链断裂 → 时基锚点/prevMt 一并作废，下一帧重建 prev
+        this._resetRifeTimePlan();
+        this._rifeTimePlanActive = false;
         // 静默吞错会让真机无从排查（纹理创建失败 / shader 编译错等都走这里）
         console.warn('[HDR Vision] RIFE 生成失败，降级到帧混合:',
           e && e.message ? e.message : String(e));
       })
       .finally(() => { this._rifeBusy = false; });
+    // ★ 2026-12-23：GPU 异步切镜结论独立落地（不阻塞 mid 回填/上屏节奏）——
+    //   读回约 9–10ms（一帧内），通常先于 mid 槽上屏把占位标 cut；若迟于回填，
+    //   已回填未消费的 tex 会被撤回（_applyRifeCutVerdict）。
+    if (cutVerdict) {
+      cutVerdict.then((cv) => {
+        if (!cv || !cv.cut) return;
+        if ((this._rifeEpoch || 0) !== rifeEpoch) return;
+        this._applyRifeCutVerdict(pairId);
+      }).catch(() => {});
+    }
   }
 
   // ★ P2-5：帧时探针窗口（由 generateMid 的完成回调喂入）。中位数抗毛刺 →
   //   半速（仅高帧率源）→ 降级，带恢复探测。
-  _noteRifeGpuMs(gpuMs) {
+  _noteRifeGpuMs(gpuMs, pairWallMs) {
     if (!Number.isFinite(gpuMs) || gpuMs <= 0) return;   // 设备丢失等 → 丢弃本次读数
+    // ★ 2026-12-23（P0-B）：隐藏/停摆期间冻结在途 GPU 回调的决策（不改档/不计占空比）
+    if (this._rifeDisplayHidden() || this._rifePresentStalled(performance.now())) return;
     // ★ 2.2.14（C3）：占空比 = 窗口内 RIFE GPU 忙时 / 窗口墙钟（忽略 >1s 的暂停空档）
     const dutyNow = performance.now();
     if (this._rifeDutyAt > 0) {
@@ -3023,20 +4227,32 @@ class VideoRenderer {
       //   首个窗口内恒为 0 —— 旧代码把它当 1fps（预算 1000ms）且「0 < 45 不适用
       //   半速」直接降级：21.1ms 的正常生成被误判（真机日志 srcFps 0 假降级）。
       //   帧率先用实测 media 差值，未出时用回调率兜底；两者都还没有时不决策。
-      const fps = Math.max(1, this._srcFps || this._cbFps || 0);
+      // ★ 2026-12-23（P0-A）：预算按壁钟源帧率（倍率播放 1.5× 间隔 22ms、0.5× 67ms）；
+      //   非 1× 禁用半速（跳对会破坏动相位规划），过载走 2 窗口回滞降档。
+      const rate = this._rifePlaybackRate();
+      if (rate !== 1 && this._rifeHalfRate) {
+        this._rifeHalfRate = false;
+        this._rifeActiveLogged = false;
+      }
+      const fps = Math.max(1, this._rifeWallSrcFps() || this._cbFps || 0);
       if (fps > 0) {
         // ★ 2.2.8：gpuMs 是「一对源帧整组输出」的总耗时（多相位 = trunk + 各 head
         //   之和），生成节奏仍是每源帧一对 —— 所以预算按源帧间隔口径比对，
         //   不按输出周期分摊（否则 2×/3× 会被误判超预算而错误降级）。
-        const budget = 1000 / fps;      // 帧间隔（60fps ≈ 16.7ms）
+        // ★ 2026-12-24：时基模式按本对壁钟跨度折算预算（跳帧对 Δm=2 帧、3–4 mid
+        //   壁钟 53ms，预算相应放宽；正常对仍为源帧间隔），不低于名义源帧间隔。
+        const budget = (pairWallMs > 0)
+          ? Math.max(pairWallMs, 1000 / fps)
+          : 1000 / fps;      // 帧间隔（60fps ≈ 16.7ms）
         // ★ 2.2.18（P3-C）：预算不再封顶 16ms —— 24/30fps 源帧间隔是 33–42ms，
         //   封顶后「余量充足」阈值 limit*0.5 被压成 8ms，慢核显/1080p 一旦降档
         //   就很难升回、30fps 源 16–26ms 的生成也会被误判超预算。直接按
         //   budget*0.8（留 20% 给主管线渲染）算全速上限/半速摊销/升档恢复。
         const limit = budget * 0.8;
+        // ★ 2.2.36（P0-C）：决策收敛 —— 降档主信号是 miss 窗口（_rifeNoteSlotHealth
+        //   3s ≥2 次 → _rifeMissAction），这里保留 gpuMs 预算保护（半速/严重超标），
+        //   删掉 2.2.34/35 的 lateSlots 滑期窗口（那是 rAF 停顿口径，已退场）。
         if (mid > limit) {
-          // 超标：升档 streak 清零（余量判断失效）
-          this._rifeTierUpStreak = 0;
           // ★ 半速档的预算是 2×limit：RIFE 仍每偶数帧生成一次（单次耗时不变，
           //   甚至因与主管线交错略涨），但奇数帧近乎免费 —— 摊到每帧的预算
           //   翻倍。全速超标的第一响应永远是「切半速」，只有连 2×limit 都超
@@ -3046,7 +4262,7 @@ class VideoRenderer {
           //   是运行时逃逸阀（对齐 data-rife-no-fuse）。
           let halfOff = false;
           try { halfOff = (document?.documentElement?.dataset?.rifeHalfRate || '') === '0'; } catch {}
-          const canHalfRate = fps >= 45 && !halfOff;
+          const canHalfRate = fps >= 45 && Math.abs(rate - 1) <= 0.01 && !halfOff;
           if (canHalfRate) {
             if (mid > limit * 2) {
               // 严重超标（半速摊销都装不下）：立即降档，不等回滞窗口
@@ -3079,27 +4295,33 @@ class VideoRenderer {
           }
           // 低帧率源 mid 在 limit 与 budget 之间：装得进帧间隔，保持全速
         }
-        // 余量充足：半速回全速 + 输入阶梯逐级升回（共用同一阈值）
+        // 余量充足：半速回全速；自适应档「解锁升档」—— ★ 2.2.36（P0-C）：
+        //   - 锁存期（miss 降档后）禁止自动升档；
+        //   - 解锁条件：连续 60s 无 miss（_rifeCleanAt 起算）且 gpuMs 中位
+        //     < limit×0.35 → 允许升一档（一次只升一档）；升后若再 miss →
+        //     _rifeTierUpBan 本会话永久禁升（不再 flap）；
+        //   - 2.2.35 的 3 窗口 streak + 8s 干净窗 + 3s 冷却组合条件已删除。
         if (mid < limit * 0.5) {
           if (this._rifeHalfRate) {
             this._rifeHalfRate = false;
             this._rifeActiveLogged = false;
             console.info('[HDR Vision] RIFE 余量充足，恢复全速');
           }
-          // ★ 2.2.26：升档带回滞 —— 连续 3 个余量窗口才升一档，且换档后
-          //   3s 冷却期内不再动档（预算线附近抖动不 flap）
-          // ★ 2.2.28：升档上限 = 模式基准（1080p 可升回原生 -1；720p 锁基准档 0；
-          //   原画档自适应停用根本不进这里）
-          this._rifeTierUpStreak = (this._rifeTierUpStreak || 0) + 1;
-          this._rifeTierDownStreak = 0;
-          if ((this._rifeTierIdx || 0) > (this._rifeTierFloorIdx ?? 0) && this._rifeTierUpStreak >= 3
-            && performance.now() >= (this._rifeTierCooldownUntil || 0)) {
-            this._rifeTierIdx--;
+          const nowUp = performance.now();
+          const cleanFor = this._rifeCleanAt > 0 ? nowUp - this._rifeCleanAt : 0;
+          // 原画档不做自动升档（自适应由 _rifeFactorFor 决定；未初始化时按设置兜底）
+          const adaptiveUp = this._rifeTierAdaptive !== false
+            && (this.settings?.rifeQualityMode || '1080p') !== 'original';
+          if (adaptiveUp && !this._rifeTierUpBan
+            && (this._rifeTierIdx || 0) > (this._rifeTierFloorIdx ?? 0)
+            && cleanFor >= 60000 && mid < limit * 0.35) {
+            this._rifeTierIdx = (this._rifeTierIdx || 0) - 1;
+            this._rifeTierLatchedByMiss = false;
+            this._rifeTierUpTried = true;
             this._rifeOnTierChange('up');
           }
         } else if (mid <= limit) {
-          // 预算内但无余量：两条 streak 都清零（既不升也不降的中间态）
-          this._rifeTierUpStreak = 0;
+          // 预算内但无余量：降档 streak 清零（既不升也不降的中间态）
           this._rifeTierDownStreak = 0;
         }
       }
@@ -3113,32 +4335,94 @@ class VideoRenderer {
     this._rifeTierUpStreak = 0;
     this._rifeTierDownStreak = 0;
     this._rifeTierCooldownUntil = performance.now() + 3000;
+    this._rifePrewarmTierIdx = -1;   // ★ 2.2.40（P2-F）：换档后下一档重新判定预 warm
     this._rifeGpuTimes = [];
+    this._rifePresPressSince = 0;   // ★ 2.2.33：呈现压力计时随换档作废
+    // ★ 2.2.36（P0-C）：换档 = 新基线 —— 清 miss 窗口/动作锁/绘制节奏窗口
+    //   （累计 miss/drawMid/drawSrc 计数保留作诊断；latched/upTried/upBan 不在此清）
+    this._rifeMissWinTimes = [];
+    this._rifeMissAtHealth = this._rifeMissBurstCount || 0;
+    this._rifeMissActed = false;
+    this._rifeCleanAt = 0;
+    this._rifeDrawWasMiss = false;   // ★ 2.2.37：换档后缺席段重新计
+    this._rifeDrawTimes = [];
+    this._rifeDrawMids = [];
+    this._rifePairSeen = false;   // 换档后需重新发布一对才计 miss（调优空窗不算）
+    this._rifeSteadySince = 0;
     this._resetRifeDuty();       // 换档后占空比窗口重新计
     this._rifeMidTex = null;      // 旧 mid 按旧尺寸采样，必须作废
     this._rifeMidTexs = [];
     this._rifeSlots = [];
     this._rifeSlotIdx = 0;
     this._rifePairReady = false;
+    this._rifeLastShownTex = null;   // ★ 2.2.36（P0-B）：换档后旧档帧不作为 hold 基准
+    this._rifeWarming = false;       // ★ 2.2.38（P1-D）：换档后预热状态/计时归零重来
+    this._rifeWarmingAt = 0;
     this._rifeOutCarry = 0;
     this._rifeMidPending = false;
     this._rifeMidShown = false;
     this._rifeActiveLogged = false;
     console.info('[HDR Vision] RIFE 输入' + (why === 'up' ? '升回 ' : '降至 ')
-      + this._rifeTierLabel());
+      + this._rifeTierLabel()
+      + (why === 'up' ? '' : (this._rifeTierDownWhy ? '（' + this._rifeTierDownWhy + '）' : '')));
     // ★ 2.2.26：跨档调优继承 —— 新网格的卷积调优（~6s）提前在后台预热，
     //   纹理切换时就绪；未就绪期间 _rifeWarming 闸退回实时源帧（不冻结）。
     //   失败/无 HdrRife 静默：预热是纯优化，缺失只是切档后现调一次。
     try {
       const R = globalThis.HdrRife;
       const v = this.video;
-      if (R && typeof R.prewarm === 'function' && v && v.videoWidth) {
+      if (R && typeof R.prewarm === 'function' && v && v.videoWidth && !this._rifeMediaIdle()) {
         const f = this._rifeFactorFor(v.videoWidth, v.videoHeight);
         if (f.texW > 0 && f.texH > 0 && !R.isReady(this.device, f.texW, f.texH)) {
           R.prewarm(this.device, f.texW, f.texH);
         }
       }
     } catch { /* 预热失败不影响主路径 */ }
+  }
+
+  // ★ 2.2.40（P2-F）：稳态后台预 warm 下一档网格 —— 弱 GPU 降档切换时新网格
+  //   已调优就绪（isReady 命中，免 ~6s 首调空窗；目标切换兜底 ≤1s）。
+  //   触发条件（全部满足）：
+  //   - 自适应档（原画档不降档）且还有下一档（最后一级再降是 degrade，无网格可 warm）；
+  //   - 稳态：已发布过槽位且 _rifeCleanAt 距今 ≥5s（连续 5s 无 miss 突发），
+  //     抖动/切换期不白占 GPU；
+  //   - RIFE 呈现正常：未降级/未暂挂/未预热/未被上限关闭/未 starved；
+  //   - 每档只发起一次（_rifePrewarmTierIdx 记录，换档/复位清）：prewarm 内部
+  //     单飞 + 失败退避，不重复调优不刷屏。
+  //   纯优化：失败/无 HdrRife/已就绪/下一档与当前同尺寸时静默。
+  _maybePrewarmNextRifeTier() {
+    if (this._rifeMediaIdle()) return;   // ★ P0-A：暂停/结束不发起后台调优
+    // ★ 2026-12-23（P0-B）：隐藏/停摆期间不发起新预热
+    if (this._rifeDisplayHidden() || this._rifePresentStalled(performance.now())) return;
+    if (!this._rifeAdaptiveMode()) return;
+    if (this._rifeDegraded || this._rifePresentPaused || this._rifeWarming
+      || this._rifeFpsCapped || this._rifeSlotStarved) return;
+    if (!this._rifePairSeen || !this._rifeCleanAt) return;
+    const idx = this._rifeTierIdx || 0;
+    const next = idx + 1;
+    if (next > TIER_MULT.length - 1) return;
+    if (this._rifePrewarmTierIdx === next) return;
+    const now = performance.now();
+    if (now - this._rifeCleanAt < 5000) return;
+    if (now - (this._rifeSteadySince || 0) < 5000) return;
+    const v = this.video;
+    if (!v || !(v.videoWidth > 0) || !(v.videoHeight > 0)) return;
+    const R = globalThis.HdrRife;
+    if (!R || typeof R.prewarm !== 'function') return;
+    try {
+      const cur = this._rifeFactorFor(v.videoWidth, v.videoHeight);
+      const nf = this._rifeFactorFor(v.videoWidth, v.videoHeight, next);
+      if (!(nf.texW > 0) || !(nf.texH > 0)) return;
+      if (nf.texW === cur.texW && nf.texH === cur.texH) return;   // 下一档同尺寸：无需 warm
+      if (typeof R.isReady === 'function' && R.isReady(this.device, nf.texW, nf.texH)) {
+        this._rifePrewarmTierIdx = next;
+        return;
+      }
+      this._rifePrewarmTierIdx = next;
+      console.info('[HDR Vision] RIFE 预 warm 下一档网格（' + nf.texW + 'x' + nf.texH
+        + '，降档切换免调优等待）');
+      R.prewarm(this.device, nf.texW, nf.texH);
+    } catch { /* 预热纯优化：失败不影响主路径 */ }
   }
 
   // ★ 2.2.26：当前档位的内容尺寸标签（诊断/日志用，按实际内容长边）
@@ -3163,11 +4447,16 @@ class VideoRenderer {
   //   （基准档 → 720p → 480p → 360p → 240p），最后一级仍装不进才真降级到
   //   帧混合 —— 慢机器得到可用插帧而不是整段放弃。变更统一走 _rifeOnTierChange。
   _stepRifeTier(fps, budget, mid, why) {
+    // ★ 2.2.36（P0-C）：原画档（_rifeTierAdaptive === false）不做分辨率降档 ——
+    //   入口直接 no-op，防 tier 索引被加脏（切到自适应档后误生效）。
+    if (!this._rifeAdaptiveMode()) return;
     if ((this._rifeTierIdx || 0) >= TIER_MULT.length - 1) {
       this._rifeDegrade(fps, budget, mid, why);
       return;
     }
     this._rifeTierIdx = (this._rifeTierIdx || 0) + 1;
+    this._rifeTierDownWhy = why || '';   // ★ 2.2.37：降档原因随日志输出（排障/验收）
+    this._rifeTierLatchedByMiss = true;   // ★ 2.2.36（P0-C）：降档即锁存，禁止自动升档
     this._rifeOnTierChange('down');
   }
 
@@ -3180,13 +4469,227 @@ class VideoRenderer {
     if (this._rifeTierDownStreak >= 2) this._stepRifeTier(fps, budget, mid, why);
   }
 
-  // ★ 2.2.26：切镜保护 —— prev/curr 缩略图比对（MAD + 变化占比）。
+  // ★ 2026-12-23：切镜 GPU 异步检测 —— 可用条件（WebGPU 设备 + compute 管线 + 未被逃逸阀关闭）。
+  _rifeCutGpuEnabled() {
+    if (this._rifeCutBlocked || this._rifeCutGpuFailed) return false;
+    try {
+      const ds = document?.documentElement?.dataset || {};
+      if (ds.rifeCutGuard === '0' || ds.rifeCutGpu === '0') return false;
+    } catch { /* 非浏览器环境按可用处理 */ }
+    const dev = this.device;
+    if (!dev || typeof dev.createComputePipelineAsync !== 'function'
+      || typeof dev.createBindGroup !== 'function'
+      || typeof dev.createBuffer !== 'function') return false;
+    return true;
+  }
+
+  // 惰性初始化切镜 compute 管线 + 读回环（异步编译，不阻塞主线程；未就绪时调用方走旧 CPU 路径）
+  _initRifeCutGpu() {
+    if (this._rifeCutGpuInit || this._rifeCutGpu || this._rifeCutGpuFailed) return;
+    const dev = this.device;
+    try {
+      this._rifeCutGpuInit = (async () => {
+        const module = dev.createShaderModule({ code: _RIFE_CUT_WGSL });
+        const pipe = await dev.createComputePipelineAsync({
+          layout: 'auto', compute: { module, entryPoint: 'main' },
+        });
+        const usage = (typeof GPUBufferUsage !== 'undefined' && GPUBufferUsage) || {};
+        const ubo = dev.createBuffer({ size: 16, usage: (usage.UNIFORM | usage.COPY_DST) || 0 });
+        const stats = dev.createBuffer({
+          size: 32,
+          usage: (usage.STORAGE | usage.COPY_SRC | usage.COPY_DST) || 0,
+        });
+        const slots = [];
+        for (let i = 0; i < 3; i++) {
+          slots.push({
+            buf: dev.createBuffer({ size: 32, usage: (usage.COPY_DST | usage.MAP_READ) || 0 }),
+            busy: false,
+          });
+        }
+        const gpu = {
+          dev, pipe, layout: pipe.getBindGroupLayout(0), ubo, stats, slots,
+          uboKey: '', bindCache: [], submits: 0,
+        };
+        if (this.destroyed || this.device !== dev) {
+          for (const b of [ubo, stats].concat(slots.map((s) => s.buf))) { try { b.destroy(); } catch {} }
+          return;
+        }
+        this._rifeCutGpu = gpu;
+      })().catch((e) => {
+        this._rifeCutGpuFailed = true;
+        this._rifeCutGpuInit = null;
+        console.info('[HDR Vision] 切镜 GPU 检测初始化失败，回退 CPU 检测:',
+          e && e.message ? e.message : String(e));
+      });
+    } catch {
+      this._rifeCutGpuFailed = true;
+    }
+  }
+
+  // 提交本对 (prev, curr) 的切镜统计（compute + 异步读回），返回 Promise<{cut}>。
+  // 返回 null 表示 GPU 路径当前不可用（调用方回退旧 CPU 路径）。
+  _rifeCutSubmitGpu(prevTex, currTex) {
+    if (!prevTex || !currTex) return null;
+    if (!this._rifeCutGpuEnabled()) return null;
+    // 丢帧守卫 + mediaTime 基准推进（与 CPU 路径同口径，在提交时判定）
+    const curMt = (typeof this._rifeSrcMt === 'number') ? this._rifeSrcMt : -1;
+    const prevMt = (typeof this._rifeCutPrevMt === 'number') ? this._rifeCutPrevMt : -1;
+    this._rifeCutPrevMt = curMt;
+    if (prevMt < 0) return Promise.resolve({ cut: false });
+    if (curMt >= 0 && prevMt >= 0) {
+      const dt = curMt - prevMt;
+      const expect = (this._mediaDtMin > 0 ? this._mediaDtMin : 1 / 30) * 1.6;
+      if (dt > expect) return Promise.resolve({ cut: false });
+    }
+    const gpu = this._rifeCutGpu;
+    if (!gpu) { this._initRifeCutGpu(); return null; }
+    if (gpu.dev !== this.device) return null;
+    try {
+      const dev = gpu.dev;
+      const cw = this._rifeContentW || (this.video && this.video.videoWidth) || 0;
+      const ch = this._rifeContentH || (this.video && this.video.videoHeight) || 0;
+      if (!(cw > 0) || !(ch > 0)) return null;
+      const key = cw + 'x' + ch;
+      if (gpu.uboKey !== key) {
+        const data = this._rifeCutUboData || (this._rifeCutUboData = new Float32Array(4));
+        data[0] = cw; data[1] = ch; data[2] = 1; data[3] = 0;
+        dev.queue.writeBuffer(gpu.ubo, 0, data, 0, 4);
+        gpu.uboKey = key;
+      }
+      let bind = null;
+      for (const e of gpu.bindCache) {
+        if (e.prev === prevTex && e.curr === currTex) { bind = e.bg; break; }
+      }
+      if (!bind) {
+        const pv = this._rifeInputView(prevTex);
+        const cv = this._rifeInputView(currTex);
+        if (!pv || !cv) return null;
+        bind = dev.createBindGroup({
+          layout: gpu.layout,
+          entries: [
+            { binding: 0, resource: pv },
+            { binding: 1, resource: cv },
+            { binding: 2, resource: { buffer: gpu.ubo } },
+            { binding: 3, resource: { buffer: gpu.stats } },
+          ],
+        });
+        gpu.bindCache.push({ prev: prevTex, curr: currTex, bg: bind });
+        if (gpu.bindCache.length > 4) gpu.bindCache.shift();
+      }
+      const slot = gpu.slots.find((s) => !s.busy);
+      if (!slot) { this._rifeCutGpuNoSlot = (this._rifeCutGpuNoSlot || 0) + 1; return null; }   // 读回环满：本对跳过切镜判定（极罕见，不阻塞生成）
+      slot.busy = true;
+      const enc = dev.createCommandEncoder();
+      enc.clearBuffer(gpu.stats, 0, 32);
+      const pass = enc.beginComputePass();
+      pass.setPipeline(gpu.pipe);
+      pass.setBindGroup(0, bind);
+      pass.dispatchWorkgroups(8, 5, 1);
+      pass.end();
+      enc.copyBufferToBuffer(gpu.stats, 0, slot.buf, 0, 32);
+      dev.queue.submit([enc.finish()]);
+      gpu.submits++;
+      this._rifeCutGpuSubmits = (this._rifeCutGpuSubmits || 0) + 1;
+      const mapMode = (typeof GPUMapMode !== 'undefined' && GPUMapMode && GPUMapMode.READ)
+        ? GPUMapMode.READ : 1;
+      const cutT0 = performance.now();
+      const readP = Promise.resolve(slot.buf.mapAsync(mapMode)).then(() => {
+        const cutMs = performance.now() - cutT0;
+        this._rifeCutGpuLastMs = Math.round(cutMs * 10) / 10;
+        if (!(this._rifeCutGpuMaxMs >= cutMs)) this._rifeCutGpuMaxMs = Math.round(cutMs * 10) / 10;
+        let arr = null;
+        try { arr = new Uint32Array(slot.buf.getMappedRange().slice(0)); } catch { arr = null; }
+        try { slot.buf.unmap(); } catch {}
+        slot.busy = false;
+        return { cut: arr ? this._rifeCutVerdictFromStats(arr) : false };
+      }).catch(() => {
+        slot.busy = false;
+        try { slot.buf.unmap(); } catch {}
+        return { cut: false };
+      });
+      // 超时兜底：读回迟到/设备异常时不让 _rifeBusy 永久等待（fail-open 不判切镜）
+      let timer = 0;
+      const timeoutP = new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ cut: false, timeout: true }), _RIFE_CUT_GPU_TIMEOUT_MS);
+      });
+      return Promise.race([readP, timeoutP]).then((r) => {
+        if (timer) clearTimeout(timer);
+        return r;
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  // GPU 统计缓冲（8×u32）→ 切镜判定（与 CPU 路径同阈值：基础 / 极强硬切）
+  _rifeCutVerdictFromStats(stats) {
+    const cnt = (stats && stats[7]) ? stats[7] : 64 * 36;
+    if (!cnt) return false;
+    const mad = ((stats[0] || 0) / 16) / cnt;
+    const ratio = (stats[1] || 0) / cnt;
+    const sa = stats[2] || 0;
+    const sb = stats[3] || 0;
+    const saa = stats[4] || 0;
+    const sbb = stats[5] || 0;
+    const sab = stats[6] || 0;
+    const va = cnt * saa - sa * sa;
+    const vb = cnt * sbb - sb * sb;
+    const corr = (va > 0 && vb > 0) ? (cnt * sab - sa * sb) / Math.sqrt(va * vb) : 0;
+    if (mad > 55 && ratio > 0.6 && corr < 0.7) return true;
+    return mad > 30 && ratio > 0.5 && corr < 0.55;
+  }
+
+  // ★ 2026-12-23：异步切镜结论为真时落地 —— 把本对未消费的 mid 占位：
+  //   · 未回填 → 标 cut（生成结果到达后 _fillRifePairMids 跳过它；呈现侧按有意
+  //     hold 处理，不计容量缺席）；
+  //   · 已回填但尚未轮到上屏 → 撤回 tex 并标 cut（避免切镜鬼影上屏）。
+  //   若该 mid 槽已被呈现消费（读回极慢的极端情况），无法撤回 —— 记 cutLate
+  //   诊断计数（该帧可能有 1 帧鬼影，但不再让正常对等待读回）。
+  _applyRifeCutVerdict(pairId) {
+    const slots = this._rifeSlots || [];
+    let marked = 0;
+    let lateConsumed = 0;
+    for (let i = 0; i < slots.length; i++) {
+      const d = slots[i];
+      if (!d || d.kind !== 'mid' || d.pairId !== pairId) continue;
+      const consumed = i < (this._rifeSlotIdx || 0);
+      if (consumed) {
+        if (d.tex) lateConsumed++;
+        continue;
+      }
+      if (!d.cut) { d.cut = true; marked++; }
+      if (d.tex) { d.tex = null; marked++; }
+    }
+    if (pairId === (this._rifePairSeq || 0)) {
+      this._rifePairReady = false;
+      this._rifeOutCarry = 0;
+    }
+    if (lateConsumed > 0) this._rifeCutLate = (this._rifeCutLate || 0) + lateConsumed;
+    this._rifeCutCount = (this._rifeCutCount || 0) + 1;
+    if (!this._rifeCutLogged) {
+      this._rifeCutLogged = true;
+      console.info('[HDR Vision] RIFE 检测到场景切换，跳过本对插值（切镜不出 mid，避免鬼影）');
+    }
+    return marked;
+  }
+
+  // ★ 2.2.26：切镜保护 —— prev/curr 缩略图比对（MAD + 变化占比 + 亮度结构相关性）。
   //   返回 true = 硬切镜：调用方跳过本对 mid 生成，当前帧直接成为新场景 prev。
-  //   阈值依据 Q0 基准实测（正常 max MAD 4.8 / 变化 8%，硬切 84 / 91%）：
-  //   MAD > 20 且变化占比 > 35% 判切镜，两条件 AND 防快速平移/闪光误报。
+  //   ★ 2026-12-22（附图素材 BV1tuxc6jEVe 00:57 大幅运动抖动）：旧判据「MAD>20 且
+  //   变化占比>35%」在高速赛车/漂移/击中闪光场景大量误报（整片 194 次触发，绝大多数
+  //   是同场景的镜头甩动/霓虹闪光/白闪，真实硬切仅寥寥数次）：误判后本对不生成 mid
+  //   → 走 cutHold 重复上一帧再跳下一源帧，高速运动时表现为规律性顿卡/抖动。
+  //   新判据（64×36 缩略图，实测 6 分半赛车合集 194→16 次，真实硬切全保留）：
+  //     · 基础硬切：MAD > 30 且 变化占比 > 50% 且 亮度相关系数 < 0.55
+  //       —— 闪光/整体提亮只抬高亮度均值，结构相关性仍高；快速甩镜多数像素
+  //          仍与旧帧同构/同分布，相关性高 → 不误判。
+  //     · 极强硬切：MAD > 55 且 变化占比 > 60% 且 相关 < 0.70（亮场↔暗场等巨变）。
+  //     · 丢帧守卫：rVFC 源帧被跳过一次时缩略图跨了 2 帧（高速运动隔帧差异翻倍），
+  //       依据 mediaTime 增量识别并放弃判定（只更新基准），不再误判切镜。
   //   逃逸阀 dataset.rifeCutGuard='0'；跨域污染（getImageData 抛 SecurityError）
   //   永久停用（与 RIFE 输入拷贝同口径，不逐帧重试）。
   _rifeSceneCutCheck() {
+    this._rifeCutCpuCalls = (this._rifeCutCpuCalls || 0) + 1;
     if (this._rifeCutBlocked) return false;
     try {
       if ((document?.documentElement?.dataset?.rifeCutGuard || '') === '0') return false;
@@ -3205,20 +4708,41 @@ class VideoRenderer {
       ctx.drawImage(v, 0, 0, 64, 36);
       const cur = ctx.getImageData(0, 0, 64, 36).data;
       const prev = this._rifeCutPrev;
-      this._rifeCutPrev = cur;   // 先存档：本帧成为下一轮的比对基准
+      const curMt = (typeof this._rifeSrcMt === 'number') ? this._rifeSrcMt : -1;
+      const prevMt = (typeof this._rifeCutPrevMt === 'number') ? this._rifeCutPrevMt : -1;
+      this._rifeCutPrev = cur;        // 先存档：本帧成为下一轮的比对基准
+      this._rifeCutPrevMt = curMt;
       if (!prev) return false;
+      // 丢帧守卫：相邻缩略图跨了 >1 个源帧间隔 → 不是相邻帧可比，不能当硬切
+      if (curMt >= 0 && prevMt >= 0) {
+        const dt = curMt - prevMt;
+        const expect = (this._mediaDtMin > 0 ? this._mediaDtMin : 1 / 30) * 1.6;
+        if (dt > expect) return false;
+      }
       let sum = 0;
       let changed = 0;
+      let sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
       for (let i = 0; i < cur.length; i += 4) {
-        const dr = Math.abs(cur[i] - prev[i]);
-        const dg = Math.abs(cur[i + 1] - prev[i + 1]);
-        const db = Math.abs(cur[i + 2] - prev[i + 2]);
-        const d = (dr + dg + db) / 3;
+        const r1 = prev[i], g1 = prev[i + 1], b1 = prev[i + 2];
+        const r2 = cur[i], g2 = cur[i + 1], b2 = cur[i + 2];
+        const d = (Math.abs(r2 - r1) + Math.abs(g2 - g1) + Math.abs(b2 - b1)) / 3;
         sum += d;
         if (d > 30) changed++;
+        const ya = (77 * r1 + 150 * g1 + 29 * b1) >> 8;
+        const yb = (77 * r2 + 150 * g2 + 29 * b2) >> 8;
+        sa += ya; sb += yb;
+        saa += ya * ya; sbb += yb * yb; sab += ya * yb;
       }
       const n = cur.length / 4;
-      return sum / n > 20 && changed / n > 0.35;
+      const mad = sum / n;
+      const ratio = changed / n;
+      const va = n * saa - sa * sa;
+      const vb = n * sbb - sb * sb;
+      const corr = (va > 0 && vb > 0)
+        ? (n * sab - sa * sb) / Math.sqrt(va * vb)
+        : 0;
+      if (mad > 55 && ratio > 0.6 && corr < 0.7) return true;
+      return mad > 30 && ratio > 0.5 && corr < 0.55;
     } catch (e) {
       if (!this._rifeCutTaintLogged) {
         this._rifeCutTaintLogged = true;
@@ -3235,13 +4759,21 @@ class VideoRenderer {
     this._rifeDegradeAt = performance.now();   // 恢复探测冷却基准
     this._rifeDegradeReason = reason;          // 诊断面板展示
     this._rifeMidTex = null;
-    this._resetRifePresentationState();
+    this._resetRifePresentationState();      // ★ 2.2.38（P1-D）：同时清 warming 与计时
     this._rifeActiveLogged = false;   // 恢复后可再打一次正向日志
-    console.warn('[HDR Vision] RIFE GPU 耗时超标（中位 ' + mid.toFixed(1)
-      + 'ms · ' + reason + ' · 输入 ' + this._rifeTexW + 'x' + this._rifeTexH
+    // ★ 2.2.38（P1-D）：预热超时没有 GPU 耗时样本（mid=0），日志按真实原因分口径，
+    //   不再误报「GPU 耗时超标（中位 0.0ms）」。
+    const timeout = String(reason || '').indexOf('调优超时') === 0;
+    const ctx = ' · 输入 ' + this._rifeTexW + 'x' + this._rifeTexH
       + (this._rifeDownscaleFactor < 1 ? ' · ' + this._rifeTierLabel() + ' 降采样' : ' · 原分辨率')
       + (this._rifeHalfRate ? ' · 半速' : '')
-      + ' · srcFps ' + fps + '），降级到帧混合');
+      + ' · srcFps ' + fps + '），降级到帧混合';
+    if (timeout) {
+      console.warn('[HDR Vision] RIFE 预热未就绪（' + reason + ctx);
+    } else {
+      console.warn('[HDR Vision] RIFE GPU 耗时超标（中位 ' + mid.toFixed(1)
+        + 'ms · ' + reason + ctx);
+    }
   }
 
   _createExternalBindGroup() {
@@ -3509,12 +5041,59 @@ class VideoRenderer {
         })();
         const st = rtInfo && rtInfo.stats;
         const ti = rtInfo && rtInfo.tune;
+        // ★ 2.2.36（P0-A）：绘制节奏统计（trace 为观测 ground truth；纯 stub 上方法可能不存在）
+        const ds = (typeof this._rifeDrawStats === 'function')
+          ? this._rifeDrawStats()
+          : { drawFps: null, midShare: null };
         const extra = {
           adapter: adapter || null,
+          // ★ 2.2.36（P0-A）：miss / 绘制节奏 / 锁存诊断（替代画布读回，探针直接消费）
+          miss: this._rifeMissMid || 0,
+          missSrc: this._rifeMissSrc || 0,
+          missCut: this._rifeMissCut || 0,
+          missBurst: this._rifeMissBurstCount || 0,
+          missWin: (this._rifeMissWinTimes || []).length,
+          drawFps: ds.drawFps,
+          midShare: ds.midShare,
+          starved: !!this._rifeSlotStarved,
+          latched: !!this._rifeTierLatchedByMiss,
+          idle: (typeof this._rifeMediaIdle === 'function') ? this._rifeMediaIdle() : null,
+          pausedDraws: this._rifePausedDraws || 0,
+          // ★ 2026-12-23（P0-A/B）：倍率播放口径（壁钟源帧率）与可见性挂起/停摆诊断
+          rate: (typeof this._rifePlaybackRate === 'function') ? this._rifePlaybackRate() : null,
+          wallSrcFps: (typeof this._rifeWallSrcFps === 'function')
+            ? Math.round((this._rifeWallSrcFps() || 0) * 10) / 10 : null,
+          hidden: (typeof this._rifeDisplayHidden === 'function') ? this._rifeDisplayHidden() : null,
+          stalled: (typeof this._rifePresentStalled === 'function' && typeof performance !== 'undefined')
+            ? this._rifePresentStalled(performance.now()) : null,
+          hiddenAt: this._rifeHiddenAt || 0,
+          // ★ 2026-12-24：时基槽位规划诊断
+          timePlan: !!this._rifeTimePlanActive,
+          outMediaFps: (typeof this._rifePlaybackRate === 'function' && this._rifePlaybackRate() > 0
+            && (this._rifeOutFps || 0) > 0)
+            ? Math.round((this._rifeOutFps / this._rifePlaybackRate()) * 10) / 10 : null,
+          prevMt: (typeof this._rifePrevMt === 'number' && this._rifePrevMt >= 0)
+            ? Math.round(this._rifePrevMt * 1000) / 1000 : null,
+          anchorMt: (this._rifeOutAnchorMt > 0) ? Math.round(this._rifeOutAnchorMt * 1000) / 1000 : null,
+          missLate: this._rifeMissLate || 0,
+          queueDepth: Math.max(0, ((this._rifeSlots || []).length) - (this._rifeSlotIdx || 0)),
+          lead: this._rifeLeadCount || 0,
+          leadActive: this._rifeLeadUntil > 0,
+          trace: (ds && typeof this._rifeTraceEnabled === 'function' && this._rifeTraceEnabled())
+            ? (typeof this._rifeTraceSnapshot === 'function' ? this._rifeTraceSnapshot() : [])
+            : null,
           features,
           tier: this._rifeTierIdx || 0,
           // ★ 2.2.26：切镜保护命中次数（面板可观测该特性是否生效）
           cutCount: this._rifeCutCount || 0,
+          // ★ 2026-12-23：切镜异步路径状态（1=GPU 就绪 / 0=初始化中 / -1=失败已回退 CPU）
+          cutGpu: this._rifeCutGpu ? 1 : (this._rifeCutGpuFailed ? -1 : 0),
+          cutGpuSubmits: this._rifeCutGpuSubmits || 0,
+          cutGpuLastMs: this._rifeCutGpuLastMs || 0,
+          cutGpuMaxMs: this._rifeCutGpuMaxMs || 0,
+          cutGpuNoSlot: this._rifeCutGpuNoSlot || 0,
+          cutCpuCalls: this._rifeCutCpuCalls || 0,
+          cutLate: this._rifeCutLate || 0,
           halfRate: !!this._rifeHalfRate,
           duty: typeof this._rifeDutyPct === 'number' ? this._rifeDutyPct : null,
           input: this._rifeInputPath || null,
@@ -3530,6 +5109,10 @@ class VideoRenderer {
           },
           tune: ti ? { status: ti.status, desc: ti.desc || '', ms: ti.ms == null ? null : ti.ms } : null,
         };
+        if (this._rifeSlotStarved) {
+          // ★ 2.2.36（P0-C）：原画档槽位持续缺席 → 停插帧保源帧节奏（sticky 至 reset）
+          return { mode: 'rife', status: 'starved', reason: '槽位持续缺席（原画档停插帧，保持源帧节奏）', ...extra };
+        }
         if (this._rifeDegraded) {
           return { mode: 'rife', status: 'degraded', reason: this._rifeDegradeReason || '未知', ...extra };
         }
@@ -3560,6 +5143,12 @@ class VideoRenderer {
           gpuMs: times.length ? Math.round((times.reduce((a, b) => a + b, 0) / times.length) * 10) / 10 : null,
           gpuMsMax: times.length ? Math.round(Math.max(...times) * 10) / 10 : null,
           samples: times.length,
+          // ★ 2.2.35：绘制计数（mid 上屏 vs 源帧兜底）
+          drawMid: this._rifeDrawMidCount || 0,
+          drawSrc: this._rifeDrawSrcCount || 0,
+          // ★ 2.2.35：呈现门控诊断（哪个闸挡住了绘制）
+          warming: !!this._rifeWarming,
+          presentActive: (() => { try { return this._rifePresentActive(); } catch { return null; } })(),
         };
       })(),
     };
@@ -3881,9 +5470,23 @@ class VideoRenderer {
       this._syncNoiseProbe(t, dt);
       this._cbFps = (this._fpsWindowCount * 1000) / dt;
       this._drawFps = (((this._framesDrawn || 0) - this._winDrawn0) * 1000) / dt;
-      // ★ 1.2.56：源帧率按窗口内的最小媒体差值换算，过一个窗口就重采一次 ——
-      //   换集 / 从 24fps 切到 60fps 时不会一直用旧值。
-      this._srcFps = this._mediaDtMin > 0 ? Math.round(1 / this._mediaDtMin) : 0;
+      // ★ 1.2.56 / 2026-12-23（P0-A）：源帧率按窗口内的最小媒体差值换算，过一个窗口重采；
+      //   若新值明显偏低且恰为旧稳定值的整数倍（丢帧：2–8×），连续 3 窗口确认后才改，
+      //   避免倍率播放丢帧时源帧率在 30↔15 间跳变导致 RIFE 目标反复重排。
+      let srcFps = this._mediaDtMin > 0 ? Math.round(1 / this._mediaDtMin) : 0;
+      if (srcFps > 0 && this._srcFps > 0 && srcFps < this._srcFps) {
+        const ratio = this._srcFps / srcFps;
+        const rk = Math.round(ratio);
+        if (rk >= 2 && rk <= 8 && Math.abs(ratio - rk) <= 0.15) {
+          this._srcRateGuardCount = (this._srcRateGuardCount || 0) + 1;
+          if (this._srcRateGuardCount < 3) srcFps = this._srcFps;
+        } else {
+          this._srcRateGuardCount = 0;
+        }
+      } else {
+        this._srcRateGuardCount = 0;
+      }
+      this._srcFps = srcFps;
       this._mediaDtMin = 0;
       this._renderMs = this._renderMsCount > 0 ? this._renderMsSum / this._renderMsCount : 0;
       this._renderMsMaxWin = this._renderMsMax;
@@ -4051,8 +5654,17 @@ class VideoRenderer {
   // ★ 2.1：RIFE 状态作废（降采样开关切换时）。与 _resetAutoDegrade 同口径：
   //   用户改设置 = 新的手动基线，降级结论不能跨设置沿用。
   _resetRifeState() {
+    // ★ 2.2.39（P1-E）：状态卫生 —— 清全部「决策/呈现/窗口/诊断」状态（换源/换设置 =
+    //   新基线）。刻意保留：资源引用（_rifePrevTex/_rifeCurrTex/_rifeOutTex*/
+    //   _rifeTexW/H/_rifeInUbo/_rifeStage*/_rifeInputViews —— 复用纹理避免重建；
+    //   _rifeMidTex 已置 null、_rifeInUboKey 清空强制重写参数）、在途生成标志
+    //   _rifeBusy（由生成 promise 的 finally 复位；epoch++ 已在途结果作废）、
+    //   单调 pair 键 _rifePairSeq（不复用旧编号），以及每元素寿期的一次性标记
+    //   （_rifeCorsBlocked/_rifeGpuChecked/_rifeHdrLogged/_rifeProbeLogged/
+    //   _rifeCutBlocked/_rifeCutTaintLogged/_rifeInProbeTried）。
     this._rifeDegraded = false;
     this._rifeDegradeReason = '';
+    this._rifeDegradeAt = 0;         // ★ 2.2.39（P1-E）：降级时刻随状态作废（换源/换设置 = 新基线）
     this._rifeGpuTimes = [];
     this._rifeActiveLogged = false;
     this._rifeFpsCapped = false;
@@ -4061,20 +5673,79 @@ class VideoRenderer {
     this._rifeCapLowSince = 0;
     this._rifeCapLimit = 0;
     this._rifeFollowWaitAt = 0;
+    // ★ 2.2.33：振荡锁死与迟滞升级随状态作废（换设置 = 新基线，可重新尝试插帧）
+    this._rifeCapSticky = false;
+    this._rifeCapStickyLogged = false;
+    this._rifeCapCycles = 0;
+    this._rifeCapStableMs = 2000;
+    this._rifeCapStableSince = 0;
+    this._rifeResumeAt = 0;
+    this._rifePresPressSince = 0;
+    this._rifeWarming = false;        // ★ 2.2.38（P1-D）：预热状态/计时随设置作废
+    this._rifeWarmingAt = 0;
+    // ★ 2.2.36（P0-C）：miss 窗口 / 锁存 / starved / 绘制节拍随状态作废（换设置 = 新基线）
+    this._rifeMissWinTimes = [];
+    this._rifeMissAtHealth = 0;
+    this._rifeMissActed = false;
+    this._rifeCleanAt = 0;
+    this._rifeMissMid = 0;
+    this._rifeMissSrc = 0;
+    this._rifeMissCut = 0;
+    this._rifeMissBurstCount = 0;
+    this._rifeDrawWasMiss = false;
+    this._rifeSlotStarved = false;
+    this._rifeTierLatchedByMiss = false;
+    this._rifeTierUpTried = false;
+    this._rifeTierUpBan = false;
+    this._rifeLateSlots = 0;
+    this._rifeDrawTimes = [];
+    this._rifeDrawMids = [];
+    this._rifeDrawTrace = [];
+    this._rifeDrawTraceIdx = 0;
+    this._drawTimes = [];
+    this._drawFpsNow = 0;
     // ★ 2.2.26：档位决策状态与切镜基准随状态作废（换设置 = 新基线）
     this._rifeTierUpStreak = 0;
     this._rifeTierDownStreak = 0;
     this._rifeTierCooldownUntil = 0;
+    this._rifeTierDownWhy = '';      // ★ 2.2.39（P1-E）：上次降档原因（诊断）随状态清
+    this._rifeTierFloorIdx = 0;      // 档位下限由 _rifeFactorFor 按画质档重算（重置期先归零）
+    this._rifePrewarmTierIdx = -1;   // ★ 2.2.40（P2-F）：下一档预 warm 记录随 reset 作废
     this._rifeCutPrev = null;
+    this._rifeCutPrevMt = -1;
+    this._rifeSrcMt = -1;
     this._rifeCutLogged = false;
+    this._rifeCutCount = 0;          // 诊断计数随状态重置（与 _rifeMissCut 同基线）
+    this._rifeCutLate = 0;           // ★ 2026-12-23：切镜判定迟到（mid 已上屏）计数
+    this._rifeCutGpuSubmits = 0;     // ★ 2026-12-23：GPU 切镜提交计数随状态重置
+    if (this._rifeCutGpu) this._rifeCutGpu.bindCache = [];
     this._rifeResumePending = false;   // ★ 2.2.32：换设置=新基线，清跨暂停标志
+    // ★ 2026-12-23（P0-A/B）：倍率/可见性挂起运行时状态随设置重置作废（新基线）
+    this._rifeResumeGraceUntil = 0;
+    this._rifeHiddenAt = 0;
+    this._rifeStallAt = 0;
+    this._rifeLoopTickAt = 0;
+    this._rifeRateTargetKey = '';
+    this._rifeActualSrcHeld = 0;
+    this._rifeActualSrcUpCount = 0;
+    // ★ 2026-12-24：时基槽位规划状态/诊断随状态重置作废（新基线）
+    if (typeof this._resetRifeTimePlan === 'function') this._resetRifeTimePlan();
+    this._rifeTimePlanActive = false;
+    this._rifeLeadCount = 0;
+    this._rifeMissLate = 0;
+    this._rifeLeadUntil = 0;
     // ★ 2.2.4：代号递增，作废在途 generateMid（旧 mid 尺寸/含义已变）
     this._rifeEpoch = (this._rifeEpoch || 0) + 1;
     this._rifeHalfRate = false;
     this._rifeTierIdx = 0;   // 档位（-1=原生 0=基准 1..3=降档）
     this._rifeFrameIdx = 0;
+    this._rifeTierAdaptive = (this.settings?.rifeQualityMode || '1080p') !== 'original';
+    this._rifePairSeen = false;
+    this._rifeSteadySince = 0;
     this._rifeFullStaticTick = 0;
     this._rifeMidTex = null;
+    this._rifeMidW = 0;
+    this._rifeMidH = 0;
     // 绑定组引用的是 mid 的 view —— mid 作废时必须一起作废，否则悬垂
     this._rifeBindGroup = null;
     this._rifeBindGroupTex = null;
@@ -4092,6 +5763,7 @@ class VideoRenderer {
     this._rifeInputFrames = 0;
     this._rifeInputSubmits = 0;
     this._rifeInputCpuTimes = [];
+    this._rifeInDrawCount = 0;       // ★ 2.2.39（P1-E）：输入探针采样计数随状态重置
     this._resetRifeDuty();
   }
 
@@ -4425,11 +6097,13 @@ class VideoRenderer {
     // ★ 2.2.4：换源后旧片源的帧率不再可信，重新实测（否则旧集 60fps 会
     //   让新集在首窗口内被误关，旧集 30fps 会让新 60fps 集晚一秒才关）
     this._srcFps = 0;
+    this._srcRateGuardCount = 0;
     this._mediaSamples = 0;
-    // ★ 2.2.7：换源后旧片源的源帧/中间帧节奏与 prev/mid 都不再适用
-    this._rifeHasPrev = false;
-    this._rifeCutPrev = null;   // ★ 2.2.26：旧源缩略图不作跨源比对基准
-    this._resetRifePresentationState();
+    // ★ 2.2.7/2.2.39（P1-E）：换源 = 新基线 —— 全量 RIFE 状态复位（旧实现只清
+    //   prev/呈现层，tier 索引 / miss 锁存 / starved / 降级 / 判据窗口会跨源残留，
+    //   新片源继承上一集的降档/停插帧/降级结论）。
+    this._resetRifeState();
+    this._stopRifePausedKeepalive();
 
     // 新片源的补齐情况 / HDR 标记可能与上一集不同
     this.probe = probeSource(this.video);
@@ -4847,8 +6521,10 @@ class VideoRenderer {
   stopRendering() {
     this.isRendering = false;
     this._stopRifePresenter();
+    this._stopRifePausedKeepalive();   // ★ P0-B：停渲染/销毁清暂停定格定时器
     this._rifeDrawKind = '';
     this._rifeDrawTex = null;
+    this._rifeLastShownTex = null;   // ★ 2.2.36（P0-B）：停渲染后不留 hold 基准
     this._rifeMidPending = false;
     this._rifeMidShown = false;
     this._rifeSlots = [];
@@ -4861,6 +6537,7 @@ class VideoRenderer {
     this._rifeOutCarry = 0;
     this._rifePresentPaused = false;
     this._rifeWarming = false;
+    this._rifeWarmingAt = 0;
     this._rifePresentClamped = false;
     this._rifePresentAligned = false;
     this._presentDts = [];
@@ -4879,8 +6556,12 @@ class VideoRenderer {
     if (this.video) {
       this.video.removeEventListener('play', this._onPlay);
       this.video.removeEventListener('pause', this._onPause);
+      this.video.removeEventListener('ended', this._onEnded);
       this.video.removeEventListener('seeked', this._onSeeked);
       this.video.removeEventListener('loadeddata', this._onLoadedData);
+      if (this._rifeRateChangeHandler) {
+        try { this.video.removeEventListener('ratechange', this._rifeRateChangeHandler); } catch {}
+      }
       // P2-12：恢复站点原本的 opacity（没改过就不动，否则会抹掉站点的内联样式）
       if (this._opacitySaved) {
         this.video.style.opacity = this._originalOpacity;
@@ -4888,6 +6569,18 @@ class VideoRenderer {
         this._originalOpacity = null;
       }
     }
+    // ★ 2026-12-23（P0-B）：移出页面可见性监听并清倍率/可见性运行时状态
+    if (this._rifeVisibilityHandler && typeof document !== 'undefined'
+      && typeof document.removeEventListener === 'function') {
+      try { document.removeEventListener('visibilitychange', this._rifeVisibilityHandler); } catch {}
+    }
+    this._rifeRateChangeHandler = null;
+    this._rifeVisibilityHandler = null;
+    this._rifeLoopTickAt = 0;
+    this._rifeHiddenAt = 0;
+    this._rifeStallAt = 0;
+    this._rifeResumeGraceUntil = 0;
+    this._rifeRateTargetKey = '';
   }
 
   destroy() {
@@ -4960,8 +6653,18 @@ class VideoRenderer {
     this._rifeCurrTex = null;
     this._rifeMidTexs = [];
     this._rifeSlots = [];
+    this._rifeLastShownTex = null;
     this._rifePairTexB = null;
     this._rifeBgCache = [];
+    // ★ 2026-12-23：切镜 GPU 异步检测资源随渲染器释放
+    if (this._rifeCutGpu) {
+      const g = this._rifeCutGpu;
+      this._rifeCutGpu = null;
+      for (const b of [g.ubo, g.stats].concat((g.slots || []).map((sl) => sl.buf))) {
+        try { b.destroy(); } catch {}
+      }
+    }
+    this._rifeCutGpuInit = null;
     // ★ 2.2.13（C2）：RIFE 输入重采样资源（参数缓冲 / staging 纹理 / view 缓存）
     try { this._rifeInUbo?.destroy(); } catch {}
     try { this._rifeStageTex?.destroy(); } catch {}

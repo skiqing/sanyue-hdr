@@ -6011,7 +6011,12 @@ test('回归 1.3.16 行为：单次绘制闸去重，四处热路径优化结构
   assert.match(renderers, /_drawOnce\(record = false\) \{/, 'P3: 必须有单次绘制闸');
   // 2.2.32：_onPlay/_onSeeked 增加 _rifeResumePending 标记（跨暂停状态作废），
   //   但事件处理器仍必须经 _requestRepaint 绘制闸，不得绕过。
-  assert.match(renderers, /this\._onPlay = \(\) => \{[\s\S]{0,120}?this\._requestRepaint\(\);/);
+  // 2026-12-21（暂停态 GPU 修复 P0-A/P0-B）：_onPlay 还要停暂停定格定时器、清压力/miss 决策窗口，
+  //   因此放开中间步数上限（仍要求最终走 _requestRepaint）。
+  assert.match(renderers, /this\._onPlay = \(\) => \{[\s\S]{0,400}?this\._requestRepaint\(\);/);
+  assert.match(renderers, /this\._stopRifePausedKeepalive\(\);/);
+  assert.match(renderers, /this\._resetRifeDecisionWindows\(\);/);
+  assert.match(renderers, /this\._onEnded = \(\) => \{ this\._onPause\(\); \};/);
   assert.match(renderers, /this\._rifeResumePending = true;/);
   assert.doesNotMatch(renderers, /this\._on(Play|Pause|Seeked) = \(\) => this\._renderFrame\(\);/,
     'P3: 事件处理器不得绕过绘制闸');

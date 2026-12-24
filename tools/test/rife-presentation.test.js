@@ -271,10 +271,10 @@ test('2.2.8 行为：按输出周期抽槽——未到槽位不提交，描述�
   assert.equal(stub.draws[1].kind, 'source');
   assert.equal(stub.draws[1].tex, srcB);
 
-  present.call(stub, 135); // 描述符已消费完 → 兜底延迟源帧 prev
+  present.call(stub, 135); // 描述符已消费完 → 2.2.36（P0-B）hold 上一已显示帧（不再画 prevTex）
   assert.equal(stub.draws.length, 3);
   assert.equal(stub.draws[2].kind, 'source');
-  assert.equal(stub.draws[2].tex, prev);
+  assert.equal(stub.draws[2].tex, srcB, '队列空 hold 上一已显示帧（srcB），不是 prevTex（可能是未来帧）');
 
   // 落后超过 1.5 个周期：对齐当前槽，计 lateSlots，不补画
   const late = makeStub(R, {
@@ -337,7 +337,7 @@ test('2.2.8 行为：绘制纹理选择——槽位指定纹理 / 延迟源帧 /
   assert.equal(pick.call(stub), null, '降级后不再绑定 RIFE 纹理');
 });
 
-test('2.2.8 行为：rAF 呈现循环逐拍续订、暂停即停、可显式取消', () => {
+test('2.2.8 行为：rAF 呈现循环逐拍续订、暂停即停、可显式取消（P0-B：暂停改定时器看护）', () => {
   const R = loadRuntime();
   const ctx = R.ctx;
   const queue = [];
@@ -363,22 +363,25 @@ test('2.2.8 行为：rAF 呈现循环逐拍续订、暂停即停、可显式取�
   assert.equal(queue.length, 1, '活跃且未暂停：续订下一拍');
   assert.equal(stub._rifeRafId, 2);
 
-  // 2.2.32 暂停：定格帧低频重绘，循环继续（阻止 WebGPU 交换链回收黑屏）
+  // 2.2.32 + P0-B 暂停：rAF 链停在这里不续订（定格改由 200ms 定时器看护）；
+  //   在途那一拍仍画一次定格帧（不黑屏）。
   stub.video = { paused: true };
   const step2 = queue.shift();
   stub._rifeRafId = 0;
   step2(116);
   assert.equal(stub.draws.length, 2, '暂停拍画定格帧（首拍立即画）');
-  assert.equal(queue.length, 1, '2.2.32：暂停后循环继续（低频定格）');
+  assert.equal(queue.length, 0, 'P0-B：暂停后不得再续订 rAF（停 60Hz 空转）');
+  assert.equal(stub._rifeRafId, 0, '暂停拍不排下一拍');
+
+  // 恢复：rAF 链已停，由下一源帧 tick（或 _onPlay）重新拉起
+  stub.video = { paused: false };
+  ens.call(stub);
+  assert.equal(queue.length, 1, '恢复后由源帧 tick 重新起链');
   const step3 = queue.shift();
   stub._rifeRafId = 0;
   step3(200);
-  assert.equal(stub.draws.length, 2, '200ms 内的后续暂停拍节流不画');
-
-  // 恢复：源帧 tick 拉回常速（循环本就在跑）
-  stub.video = { paused: false };
-  ens.call(stub);
-  assert.equal(queue.length, 1, '恢复后循环继续常速');
+  assert.equal(stub.draws.length, 3, '恢复后正常画源帧');
+  assert.equal(queue.length, 1, '恢复后恢复逐拍续订');
 
   // 显式停止：取消在途 rAF
   stub._rifeRafId = 7;
@@ -480,8 +483,8 @@ test('2.2.8 源码锚点：rVFC 取帧+生成，呈现走按输出周期抽槽�
   const presentBody = videoSrc.slice(presentAt, videoSrc.indexOf('\n  _rifeDrawSlot(', presentAt));
   assert.ok(presentBody.includes('const period = this._rifeOutPeriod;'), '按输出周期抽槽');
   assert.ok(presentBody.includes('const snap = snapOn && presentPeriod > 0'), '2.2.17：同频整数拍推进');
-  assert.ok(presentBody.includes('const tol = snapOn ? Math.max(0.5, period * 0.45) : 0.5;'),
-    '2.2.17：异频提前容差 0.45 周期（旧为 0.5ms）');
+  assert.ok(presentBody.includes('const tol = snapOn ? Math.max(0.5, period * 0.12) : 0.5;'),
+    '2.2.17 / 2026-12-23：异频提前容差 0.12 周期（防窄带输出被提前消费欠产）');
   assert.ok(presentBody.includes('this._rifeNextSlotAt += period;'), '异频仍按输出周期格点推进');
 
   // 生成：多相位 generating + epoch/seq 过期丢弃 + 槽位发布
@@ -491,8 +494,12 @@ test('2.2.8 源码锚点：rVFC 取帧+生成，呈现走按输出周期抽槽�
   assert.ok(videoSrc.includes('globalThis.HdrRife.generateMids('), '多相位生成走 generateMids');
   assert.ok(videoSrc.includes('generateMid(this.device, prevTex, currTex, this._rifeTexW, this._rifeTexH, this._rifeOutTex)'),
     '无 generateMids 时保留单相位 generateMid 回退');
-  assert.ok(videoSrc.includes('this._rifeSlots = carrySlots.concat(descs);'), '发布槽位并保留未消费源帧槽');
-  assert.ok(/if \(\(this\._rifeSrcTickSeq \|\| 0\) === srcSeq\) \{/.test(videoSrc));
+  assert.ok(videoSrc.includes('const pairId = this._publishRifePairSlots(plan, currTex);'),
+    '2.2.36（P0-B）：生成前先发布本对槽位（source 带 B / mid 占位）');
+  assert.ok(videoSrc.includes('this._fillRifePairMids(pairId, mids);'),
+    '2.2.36（P0-B）：生成完成按 pairId 迟到回填 mid 占位');
+  assert.ok(!videoSrc.includes('const fb = (this._rifeHasPrev && this._rifePrevTex) ? this._rifePrevTex : null;'),
+    '2.2.36（P0-B）：删除 prevTex 旧兜底（缺席 hold 上一已显示帧）');
 
   // 关闭 RIFE / 停止渲染时都要停呈现循环并清槽位
   assert.ok(/_closeRifeForFpsCap\(\) \{[\s\S]*?this\._stopRifePresenter\(\);/.test(videoSrc), '帧率上限关闭时停 rAF');
@@ -741,7 +748,7 @@ test('2.2.9 源码锚点：呈现循环采样节奏、目标按呈现帧率钳�
   const ensAt = videoSrc.indexOf('_ensureRifePresenter() {');
   assert.ok(ensAt > 0);
   const ensBody = videoSrc.slice(ensAt, videoSrc.indexOf('\n  _stopRifePresenter()', ensAt));
-  assert.ok(ensBody.includes('this._notePresentTick(now)'), '呈现循环每拍采样 rAF 间隔');
+  assert.ok(ensBody.includes('this._notePresentTick(now, prevLoopAt)'), '呈现循环每拍采样 rAF 间隔');
   assert.ok(ensBody.includes('this._rifePresentActive() || this._rifePresentPaused'), '暂挂期间继续采样');
 
   assert.ok(videoSrc.includes('dataset?.rifePresentClamp'), "dataset.rifePresentClamp='0' 逃逸阀");
@@ -877,7 +884,7 @@ test('2.2.15（P0）源码锚点：跟随刷新率辅助、呈现采样循环在
   assert.ok(videoSrc.includes('if (this._rifeFollowWaiting()) {'), '采样未就绪时等待/退回手动');
   assert.ok(videoSrc.includes('if (this._rifeCapLimit > 0 && limit > this._rifeCapLimit'), '上限抬高立即恢复');
   const tickAt = videoSrc.indexOf('_rifeOnSourceTick(now) {');
-  const tickHead = videoSrc.slice(tickAt, tickAt + 700);
+  const tickHead = videoSrc.slice(tickAt, tickAt + 1100);
   assert.ok(tickHead.includes('this._rifeFpsCapped && this._rifeFollowRefresh()'), '上限关闭时仍拉起呈现采样');
   const presAt = videoSrc.indexOf('_ensureRifePresenter() {');
   const presBody = videoSrc.slice(presAt, videoSrc.indexOf('\n  _stopRifePresenter()', presAt));
@@ -1026,7 +1033,7 @@ test('2.2.17（P3-A）：呈现节拍吸附 —— 同频整数拍不因 rAF 抖
   assert.equal(late._rifeLateSlots, 1);
 });
 
-test('2.2.17（P3-B）：延后生成请求在呈现拍之后提交，busy/非活跃丢弃', () => {
+test('2.2.17（P3-B）：延后生成请求在呈现拍之后提交，busy 保留重试/非活跃丢弃', () => {
   const R = loadRuntime();
   const proto = R.VideoRenderer.prototype;
   let gen = 0;
@@ -1040,17 +1047,21 @@ test('2.2.17（P3-B）：延后生成请求在呈现拍之后提交，busy/非�
   proto._flushRifeGenPending.call(stub);
   assert.equal(gen, 1, '无请求时不重复生成');
 
-  // 生成在途（_rifeBusy）：同旧行为丢弃本次请求
+  // 生成在途（_rifeBusy）：保留请求，下一拍 GPU 释放后立即重试（★ 2026-12-24 时基：不丢源帧）
   const busy = makeStub(R, { _rifeGenPending: true, _rifeBusy: true, _maybeGenerateRifeMid() { gen++; } });
   proto._flushRifeGenPending.call(busy);
-  assert.equal(busy._rifeGenPending, false);
+  assert.equal(busy._rifeGenPending, true, 'busy 时保留请求（下一拍重试）');
   assert.equal(gen, 1, 'busy 时不再提交新生成');
+  busy._rifeBusy = false;
+  proto._flushRifeGenPending.call(busy);
+  assert.equal(busy._rifeGenPending, false, 'GPU 释放后同拍重试并消费请求');
+  assert.equal(gen, 2);
 
   // 非 RIFE 呈现状态（降级）：丢弃
   const degraded = makeStub(R, { _rifeGenPending: true, _rifeDegraded: true, _maybeGenerateRifeMid() { gen++; } });
   proto._flushRifeGenPending.call(degraded);
   assert.equal(degraded._rifeGenPending, false);
-  assert.equal(gen, 1);
+  assert.equal(gen, 2, '非活跃态丢弃请求且不调用生成');
 
   // 逃逸阀 helper
   const ctx = R.ctx;
@@ -1109,8 +1120,8 @@ test('2.2.17 源码锚点：P3-A 节拍吸附与 P3-B 延后生成', () => {
   const presAt = videoSrc.indexOf('_rifePresentTick(ts) {');
   const presBody = videoSrc.slice(presAt, videoSrc.indexOf('\n  _rifeDrawSlot(', presAt));
   assert.ok(presBody.includes('const snap = snapOn && presentPeriod > 0'), '同频整数拍判定');
-  assert.ok(presBody.includes('Math.abs(period - presentPeriod) <= Math.max(1, presentPeriod * 0.08)'));
-  assert.ok(presBody.includes('const tol = snapOn ? Math.max(0.5, period * 0.45) : 0.5;'), '异频提前容差');
+  assert.ok(presBody.includes('Math.abs(period - presentPeriod) <= Math.max(0.05, presentPeriod * 0.01)'));
+  assert.ok(presBody.includes('const tol = snapOn ? Math.max(0.5, period * 0.12) : 0.5;'), '异频提前容差');
   assert.ok(presBody.includes('this._rifeSnapLastAt = now;'));
   assert.ok(videoSrc.includes('this._rifeGenPending = true;'), 'rVFC 记延后生成请求');
   assert.ok(videoSrc.includes('this._flushRifeGenPending();'), 'rAF 循环消费请求');
@@ -1127,36 +1138,45 @@ test('2.2.17 源码锚点：P3-A 节拍吸附与 P3-B 延后生成', () => {
 test('2.2.26（P3-C）：tier 预算不封顶 16ms —— 低帧率源按真实帧间隔升回，60fps 口径不变', () => {
   const R = loadRuntime();
   const proto = R.VideoRenderer.prototype;
-  // ★ 2.2.26：升档带回滞（连续 3 个余量窗口）—— note() 默认喂 3 个窗口
+  // ★ 2.2.36（P0-C）：解锁升档条件 = 连续 60s 无 miss（_rifeCleanAt）+ gpuMs < limit×0.35；
+  //   用假时钟满足 60s 干净期（vm 的 performance.now 恒 0）
+  R.ctx.performance.now = () => 100000;
   const note = (fps, midMs, extra, windows) => {
     const stub = makeStub(R, Object.assign({
       _rifeGpuTimes: [], _rifeDutyAt: 0, _rifeDutyBusy: 0, _rifeDutySpan: 0, _rifeDutyPct: null,
       _srcFps: fps, _cbFps: fps, _rifeHalfRate: false, _rifeTierIdx: 0,
       _rifeActiveLogged: false,
+      _rifeCleanAt: 1,   // 早已干净（99999ms ≥ 60s）
     }, extra || {}));
     for (let w = 0; w < (windows || 3); w++) for (let i = 0; i < 4; i++) note_fn.call(stub, midMs);
     return stub;
   };
   const note_fn = proto._noteRifeGpuMs;
 
-  // 30fps 源（budget 33.3 → limit 26.7，恢复阈值 13.3）：12ms 连续 3 窗口应从 tier1 升回
-  const r30 = note(30, 12, { _rifeTierIdx: 1 });
-  assert.equal(r30._rifeTierIdx, 0, '30fps 源 12ms 余量充足升回原尺寸');
+  // 30fps 源（budget 33.3 → limit 26.7）：余量充足且 < limit×0.35（9.33ms）→ 8ms 升回
+  const r30 = note(30, 8, { _rifeTierIdx: 1 });
+  assert.equal(r30._rifeTierIdx, 0, '30fps 源 8ms 余量充足升回原尺寸');
+  assert.equal(r30._rifeTierUpTried, true, '升档留下「已尝试解锁」标记');
+  assert.equal(r30._rifeTierLatchedByMiss, false, '升档解锁清锁存');
 
-  // 24fps 源（budget 41.7 → limit 33.3，恢复阈值 16.7）：15ms 也应升回
-  const r24 = note(24, 15, { _rifeTierIdx: 1 });
-  assert.equal(r24._rifeTierIdx, 0, '24fps 源 15ms 升回（旧阈值 8ms 挡死）');
+  // 24fps 源（budget 41.7 → limit 33.3，×0.35=11.7）：10ms 也应升回
+  const r24 = note(24, 10, { _rifeTierIdx: 1 });
+  assert.equal(r24._rifeTierIdx, 0, '24fps 源 10ms 升回（旧阈值 8ms 挡死）');
 
   // 24fps 源 30ms 装得进 41.7ms 帧间隔 → 不降档
   const r24b = note(24, 30);
   assert.equal(r24b._rifeTierIdx, 0, '24fps 源 30ms 在帧间隔内不降档');
   assert.equal(r24b._rifeHalfRate, false, '低帧率源不切半速');
 
-  // ★ 2.2.26：回滞 —— 中间态窗口（余量不足半）清零 streak，2 个充足窗口不升档
+  // 中间态（非余量充足）不升档：30fps 20ms 在 limit*0.5(13.3) 与 limit(26.7) 之间
   const rHys = note(30, 20, { _rifeTierIdx: 1 }, 2);
-  assert.equal(rHys._rifeTierIdx, 1, '中间态窗口清零 streak，2 个窗口不升档');
-  const rHys2 = note(30, 12, { _rifeTierIdx: 1, _rifeTierUpStreak: 2 }, 1);
-  assert.equal(rHys2._rifeTierIdx, 0, '第 3 个余量窗口升档');
+  assert.equal(rHys._rifeTierIdx, 1, '中间态不升档');
+  // 余量充足但干净期未满 60s → 不升档（旧 3 窗口 streak 已删除）
+  const rUnclean = note(30, 8, { _rifeTierIdx: 1, _rifeCleanAt: 99900 }, 6);
+  assert.equal(rUnclean._rifeTierIdx, 1, '干净期未满 60s 不升档');
+  // 禁升标记（升后再次 miss）→ 永不自动升档
+  const rBan = note(30, 8, { _rifeTierIdx: 1, _rifeTierUpBan: true }, 6);
+  assert.equal(rBan._rifeTierIdx, 1, '本会话禁升后不自动升档');
 
   // 60fps 源（budget 16.7 → limit 13.3）口径不变：15ms 仍切半速
   const r60 = note(60, 15, {}, 1);
@@ -1167,6 +1187,20 @@ test('2.2.26（P3-C）：tier 预算不封顶 16ms —— 低帧率源按真实�
 
   assert.ok(videoSrc.includes('const limit = budget * 0.8;'), '预算按帧间隔 80% 计算');
   assert.ok(!videoSrc.includes('Math.min(16, budget * 0.8)'), '不再封顶 16ms');
+  R.ctx.performance.now = () => 0;
+});
+
+test('2.2.36（P0-C）：稀疏滑期窗口退场 —— 决策改 miss 窗口 + 锁存（源码锚点）', () => {
+  const src = videoSrc;
+  assert.ok(!src.includes('_rifeLateWinCount'), '2.2.35 滑期窗口逻辑已删除');
+  assert.ok(!src.includes('lateDelta'), '2.2.34/35 的 lateSlots 增量口径已删除');
+  assert.ok(/const lateWinStart|_rifeLateWin/.test(src) === false, '旧 lateWin 字段已清理');
+  assert.ok(src.includes('_rifeNoteSlotHealth()'), 'miss 窗口健康检查（3s ≥2 次）');
+  assert.ok(src.includes('this._rifeTierLatchedByMiss = true;'), 'miss 降档锁存');
+  assert.ok(/cleanFor >= 60000 && mid < limit \* 0\.35/.test(src),
+    '解锁条件：连续 60s 无 miss 且 gpuMs 中位 < limit×0.35');
+  assert.ok(src.includes('this._rifeSlotStarved = true;'), '原画档 starved 停插帧出口');
+  assert.ok(/dataset\?\.rifeGenDelay/.test(src), 'P0-B 测试钩子仍在');
 });
 
 test('2.2.18（P3-E）源码锚点与 6× 输出组：相位上限 6 / 输出纹理组 6 张', () => {

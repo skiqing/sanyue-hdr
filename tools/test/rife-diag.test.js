@@ -286,9 +286,9 @@ test('2.2.14（C3）video：readDiagnostics().rife 字段补全（VM 行为）',
 });
 
 test('2.2.14（C3）_noteRifeGpuMs 占空比：窗口满 1s 计算忙时占比并滚动', () => {
-  const s = videoSrc.indexOf('  _noteRifeGpuMs(gpuMs) {');
+  const s = videoSrc.indexOf('  _noteRifeGpuMs(gpuMs, pairWallMs) {');
   const e = videoSrc.indexOf('  _rifeOnTierChange(why) {', s);
-  const block = videoSrc.slice(s, e).replace('  _noteRifeGpuMs(gpuMs) {', '  function _noteRifeGpuMs(gpuMs) {');
+  const block = videoSrc.slice(s, e).replace('  _noteRifeGpuMs(gpuMs, pairWallMs) {', '  function _noteRifeGpuMs(gpuMs, pairWallMs) {');
   let now = 0;
   const ctx = {
     performance: { now: () => now },
@@ -301,6 +301,11 @@ test('2.2.14（C3）_noteRifeGpuMs 占空比：窗口满 1s 计算忙时占比�
   const self = {
     _rifeGpuTimes: [], _rifeDutyAt: 0, _rifeDutyBusy: 0, _rifeDutySpan: 0, _rifeDutyPct: null,
     _srcFps: 30, _cbFps: 30, _rifeHalfRate: false, _rifeTierIdx: 0, _rifeDegraded: false,
+    // ★ 2026-12-23（P0-A/B）：钩子注入（部分方法自足桩）
+    _rifeDisplayHidden: () => false,
+    _rifePresentStalled: () => false,
+    _rifePlaybackRate: () => 1,
+    _rifeWallSrcFps: () => 30,
   };
   const samples = [[1000, 10], [1400, 10], [1800, 10], [2200, 10]];
   for (const [t, ms] of samples) {

@@ -183,7 +183,7 @@ test('2.1：半速 RIFE —— 接近阈值先隔帧，仍超标才降级，余�
   // 半速门控：奇数帧不生成新 mid，但【不清空】mid（清空会让插值帧与原始帧
   // 交替出现 = 真机闪耀）。渲染侧沿用上一偶数帧的 mid。
   assert.ok(/this\._rifeFrameIdx = \(this\._rifeFrameIdx \+ 1\) & 0x7fff;/.test(src), '帧计数递增');
-  const halfAt = src.indexOf('if (this._rifeHalfRate && (this._rifeFrameIdx & 1)) {');
+  const halfAt = src.indexOf('if (this._rifeHalfRate && this._rifePlaybackRate() === 1 && (this._rifeFrameIdx & 1)) {');
   assert.ok(halfAt >= 0, '奇数帧跳过生成');
   const halfBody = src.slice(halfAt, src.indexOf('\n    }', halfAt));
   assert.ok(halfBody.includes('return;'), '奇数帧直接返回');
@@ -191,13 +191,20 @@ test('2.1：半速 RIFE —— 接近阈值先隔帧，仍超标才降级，余�
   // 降级/半速判定：半速摊销预算 2×limit；半速只对 ≥45fps 源成立（低帧率源
   // 隔帧生成会把有效更新率降到 12/15fps，比 blend 更卡）。
   assert.ok(/if \(mid > limit \* 2\) \{/.test(src), '半速档摊销预算 2×limit');
-  assert.ok(/const canHalfRate = fps >= 45 && !halfOff;/.test(src),
-    '半速必须按源帧率门控');
-  assert.ok(/} else if \(mid > budget\) \{/.test(src), '低帧率源按真实帧间隔判定（装得进不降级）');
+  assert.ok(/const canHalfRate = fps >= 45 && Math\.abs\(rate - 1\) <= 0\.01 && !halfOff;/.test(src),
+    '半速必须按源帧率+倍率门控');
+  assert.ok(/} else if \(mid > budget\) \{/.test(src),
+    '低帧率源按真实帧间隔判定（装得进不降级）');
   assert.ok(/dataset\?\.rifeHalfRate/.test(src), '半速运行时逃逸阀');
   assert.ok(/mid < limit \* 0\.5/.test(src), '全速恢复边界');
   assert.ok(/RIFE 接近预算上限，切换半速/.test(src), '半速日志');
   assert.ok(/RIFE 余量充足，恢复全速/.test(src), '全速恢复日志');
+  // ★ 2.2.36（P0-C）：降档主信号改为 miss 窗口（_rifeNoteSlotHealth → _rifeMissAction）；
+  //   2.2.34/35 的 lateDelta 滑期口径退场（rAF 停顿不是 mid 缺席）
+  assert.ok(/if \(mid > limit\) \{/.test(src), '预算超标触发降级（半速/严重超标）');
+  assert.ok(!src.includes('lateDelta'), '滑期 lateDelta 口径已删除');
+  assert.ok(/_rifeNoteSlotHealth\(\)/.test(src) && /_rifeMissAction\(/.test(src),
+    'miss 窗口驱动降档动作');
   // 状态作废时清半速标志
   assert.ok(/this\._rifeHalfRate = false;\n\s*this\._rifeTierIdx = 0;[\s\S]{0,60}this\._rifeFrameIdx = 0;/.test(src), '重置清半速');
   assert.ok(/this\._rifeHalfRate = false;/.test(src), '构造初始化');
@@ -207,10 +214,10 @@ test('2.2.0：帧率未测量不假降级；低帧率源按真实帧间隔判定
   const src = readSrc('src/content/video.js');
   // _srcFps 每 1s 窗口才刷新 —— RIFE 刚生效时恒为 0。旧代码拿 0 当 1fps
   // 且「0 < 45 不适用半速」直接降级（真机：21.1ms 正常生成被假降级）。
-  assert.ok(/const fps = Math\.max\(1, this\._srcFps \|\| this\._cbFps \|\| 0\);/.test(src),
-    '帧率先 media 实测、未出用回调率兜底');
+  assert.ok(/const fps = Math\.max\(1, this\._rifeWallSrcFps\(\) \|\| this\._cbFps \|\| 0\);/.test(src),
+    '帧率先壁钟实测（倍率×媒体帧率）、未出用回调率兜底');
   assert.ok(/if \(fps > 0\) \{/.test(src), '帧率未就绪时不决策（攒着等首个窗口）');
-  assert.ok(/const budget = 1000 \/ fps;/.test(src), '预算按真实帧间隔');
+  assert.ok(/1000 \/ fps/.test(src) && /pairWallMs/.test(src), '预算按真实帧间隔（时基模式按对壁钟跨度）');
   assert.ok(/this\._stepRifeTier\(fps, budget, mid,/.test(src), '超标走 tier 阶梯（最后一级才降级）');
   assert.ok(/源帧率 ' \+ fps \+ 'fps 不适用半速/.test(src), '低帧率降级原因带真实帧率');
   // 低帧率源 mid 在 limit 与 budget 之间 → 保持全速（没有对应断言锚点，
@@ -230,8 +237,11 @@ test('2.2.26→2.2.27：慢 GPU 自适应质量档（画质档定基准，档位
     '降级输入时作废旧 mid（按旧尺寸采样会错位）');
   assert.ok(/'升回 '/.test(src) && /_rifeOnTierChange\('up'\)/.test(src), '余量充足逐级升回');
   assert.ok(/this\._rifeTierIdx = 0;/.test(src), 'tier 参与重置（换设置/换源）');
-  // ★ 2.2.26：回滞与冷却
-  assert.ok(/this\._rifeTierUpStreak >= 3/.test(src), '升档需连续 3 个余量窗口');
+  // ★ 2.2.26 回滞与冷却 → ★ 2.2.36（P0-C）改为 miss 锁存 + 60s 干净解锁
+  assert.ok(/cleanFor >= 60000 && mid < limit \* 0\.35/.test(src),
+    '升档解锁需连续 60s 无 miss 且 gpuMs < limit×0.35');
+  assert.ok(/_rifeTierLatchedByMiss = true/.test(src), '降档锁存禁止自动升档');
+  assert.ok(/_rifeTierUpBan/.test(src), '升后再次 miss → 本会话永久禁升');
   assert.ok(/this\._rifeTierCooldownUntil = performance\.now\(\) \+ 3000;/.test(src), '换档后 3s 冷却');
   assert.ok(/_rifeTierDownStreak >= 2/.test(src), '低帧率降档需连续 2 个超标窗口');
   assert.ok(/_rifeOnTierChange\(/.test(src), '档位变更走公共路径（预热 + 状态作废）');
@@ -332,7 +342,7 @@ test('P1-8 回归：RIFE 16 对齐补齐（1080p 不再静默不生成）', () =
   //   修复：纹理补齐到 ceil(h/16)*16，底部经 external copy 的 sourceRect
   //   拉伸最后一行补齐（纹理间 copy 在不同 Chrome/Dawn 版本校验不一致）。
   const src = readSrc('src/content/video.js');
-  const at = src.indexOf('_rifeFactorFor(w, h) {');
+  const at = src.indexOf('_rifeFactorFor(w, h, tierIdxOverride) {');
   assert.ok(at >= 0, '缺少 _rifeFactorFor');
   const body = src.slice(at, src.indexOf('\n  }', at) + 3);
   // 2.1：系数 factor 参与补齐（rifeDownscale 时纹理尺寸是 内容×factor 再补齐）
@@ -540,7 +550,7 @@ test('P2-4→2.2.28：画质档决定基准系数（1080p 档 >1080 源基准 10
   const src = readSrc('src/content/video.js');
   // 2.2.26：系数计算抽成 _rifeFactorFor（自适应质量档与基准档共用），
   //   2.2.27：再按画质档（rifeQualityMode）分基准 —— _ensureRifeTextures 委托它
-  const at = src.indexOf('_rifeFactorFor(w, h) {');
+  const at = src.indexOf('_rifeFactorFor(w, h, tierIdxOverride) {');
   assert.ok(at >= 0, '缺少 _rifeFactorFor');
   const body = src.slice(at, src.indexOf('\n  }', at) + 3);
   assert.ok(/rifeQualityMode \|\| '1080p'/.test(body), '画质档枚举（缺省 1080p）');
@@ -629,8 +639,8 @@ test('Phase 2 可选：静态全图挂起（10 次迟滞进入 + 每 6 帧刷新
 
 test('P2-5：帧时探针窗口抽成 _noteRifeGpuMs，由 done 回调喂入', () => {
   const src = readSrc('src/content/video.js');
-  assert.ok(/_noteRifeGpuMs\(gpuMs\)/.test(src), '探针窗口独立成方法');
-  assert.ok(/result\.done\.then\(\(gpuMs\) => this\._noteRifeGpuMs\(gpuMs\)\)/.test(src),
+  assert.ok(/_noteRifeGpuMs\(gpuMs, pairWallMs\)/.test(src), '探针窗口独立成方法');
+  assert.ok(/result\.done\.then\(\(gpuMs\) => this\._noteRifeGpuMs\(gpuMs, genPairWall\)\)/.test(src),
     'GPU 耗时由完成回调喂入（不阻塞 busy 释放）');
   assert.ok(/Number\.isFinite\(gpuMs\)/.test(src), '设备丢失（null 读数）要丢弃');
 });

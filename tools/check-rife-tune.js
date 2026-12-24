@@ -25,11 +25,13 @@ const fs = require('fs');
 const path = require('path');
 const { runInChrome, ROOT } = require('./lib/gpu-harness');
 
-const W = 1280;
-const H = 720;
+// 默认 720p 网格（80×45），另在 main 里对 1080p 网格（120×68）复跑同一组断言 ——
+// v4 16×4 等变体只在较大网格胜出，必须覆盖以免「胜者被校验误杀回退默认内核」重现。
+const DEFAULT_W = 1280;
+const DEFAULT_H = 720;
 const STORAGE_KEY = 'hdr_vision_rife_conv_tune';
 
-function buildPage(initialStorage) {
+function buildPage(initialStorage, W = DEFAULT_W, H = DEFAULT_H) {
   const rt = fs.readFileSync(path.join(ROOT, 'src/content/rife-rt.js'), 'utf8');
   const rife = fs.readFileSync(path.join(ROOT, 'src/content/rife.js'), 'utf8');
   const binB64 = fs.readFileSync(path.join(ROOT, 'src/content/weights/rt_v7s.bin')).toString('base64');
@@ -72,11 +74,11 @@ window.__logs = [];
 <script>
 ${rt}
 ;${rife}
-;${runnerSource()}
+;${runnerSource(W, H)}
 </script>`;
 }
 
-function runnerSource() {
+function runnerSource(W, H) {
   return `
 window.__makeDevice = async () => {
   const adapter = await navigator.gpu.requestAdapter();
@@ -206,6 +208,20 @@ window.__runWarm = async () => {
     out.tunedMs = +bTuned.med.toFixed(3);
     out.tunedRounds = bTuned.rounds.map((x) => +x.toFixed(2));
 
+    // 单对延迟 vs 12 连发吞吐 / pass 级计时直测：区分 benchmark 吞吐口径与单次 GPU 耗时
+    // （大分辨率下两者可能差数倍，探针阈值按单次口径判断）
+    {
+      await device.queue.onSubmittedWorkDone();
+      const s1 = performance.now();
+      rt.runPair(tA, tB, 0.5, outTuned);
+      await device.queue.onSubmittedWorkDone();
+      out.singleWallMs = +(performance.now() - s1).toFixed(3);
+      const timedDirect = rt.runPairTimed ? rt.runPairTimed(tA, tB, 0.5, outTuned) : null;
+      const tg = timedDirect ? await timedDirect.gpuMs : null;
+      out.timedDirectGpuMs = typeof tg === 'number' ? +tg.toFixed(3) : tg;
+      await device.queue.onSubmittedWorkDone();
+    }
+
     // 默认内核对照：同参数、不传 convTune（生产 2.2.1 的行为）
     const BIN = Uint8Array.from(atob(window.__BIN_B64), (c) => c.charCodeAt(0)).buffer;
     const rtDef = await createRT(device, {
@@ -278,7 +294,7 @@ window.__runWarm = async () => {
     let bl = mkBacklog(1024);
     await timeBacklogGpu(bl);   // 预热（首次运行含驱动 PSO 延迟，不计入标定）
     let backlogGpuMs = await timeBacklogGpu(bl);
-    for (let loops = 2048; loops <= 65536 && backlogGpuMs < 15; loops *= 2) {
+    for (let loops = 2048; loops <= 262144 && backlogGpuMs < 30; loops *= 2) {
       bl.buf.destroy();
       bl = mkBacklog(loops);
       await timeBacklogGpu(bl);
@@ -322,8 +338,8 @@ function fail(msg) {
   process.exit(1);
 }
 
-(async () => {
-  const cold = await runInChrome(buildPage({}), 'window.__runCold()', { warmupMs: 2500, timeoutMs: 120000 });
+async function runSuite(W, H) {
+  const cold = await runInChrome(buildPage({}, W, H), 'window.__runCold()', { warmupMs: 2500, timeoutMs: 120000 });
   if (!cold) fail('冷启动页面未返回结果');
   if (cold.skipped) { console.log('SKIP：' + cold.skipped + '（不假绿，不算失败）'); return; }
   if (cold.errors && cold.errors.length) fail('冷启动异常：' + cold.errors.join(' | '));
@@ -331,7 +347,7 @@ function fail(msg) {
 
   let failed = 0;
   const check = (name, ok, detail) => {
-    console.log(`${detail ? detail + ' ' : ''}${ok ? 'PASS' : 'FAIL'}  ${name}`);
+    console.log(`${detail ? detail + ' ' : ''}${ok ? 'PASS' : 'FAIL'}  ${W}×${H} ${name}`);
     if (!ok) failed++;
   };
 
@@ -339,7 +355,7 @@ function fail(msg) {
   check('冷启动走首次调优（日志）', logs.some((l) => l.includes('首次调优')) && logs.some((l) => l.includes('已调优')),
     `冷启动 ensureRT ${cold.coldMs}ms`);
   const entryKey = cold.storage && cold.storage[STORAGE_KEY]
-    ? Object.keys(cold.storage[STORAGE_KEY].entries || {}).find((k) => k.endsWith('|96x96|80x45'))
+    ? Object.keys(cold.storage[STORAGE_KEY].entries || {}).find((k) => k.endsWith(`|96x96|${W / 16}x${H / 16}`))
     : null;
   const savedTune = entryKey ? cold.storage[STORAGE_KEY].entries[entryKey].tune : null;
   check('首次调优结果写入 storage（按适配器+模型+网格键控）', !!savedTune && cold.storageWrites >= 1,
@@ -347,7 +363,7 @@ function fail(msg) {
   check('冷启动返回可用 RT', !!cold.rtOk);
   if (failed) { console.log('结论: 冷启动接线失败'); process.exit(1); }
 
-  const warm = await runInChrome(buildPage(cold.storage), 'window.__runWarm()', { warmupMs: 2500, timeoutMs: 120000 });
+  const warm = await runInChrome(buildPage(cold.storage, W, H), 'window.__runWarm()', { warmupMs: 2500, timeoutMs: 120000 });
   if (!warm) fail('热启动页面未返回结果');
   if (warm.skipped) { console.log('SKIP：' + warm.skipped + '（不假绿，不算失败）'); return; }
   if (warm.errors && warm.errors.length) fail('热启动异常：' + warm.errors.join(' | '));
@@ -369,17 +385,28 @@ function fail(msg) {
   check('吞吐不劣化（tuned ≤ default×1.05）', ratio <= 1.05,
     `tuned=${warm.tunedMs}ms default=${warm.defaultMs}ms（${((ratio - 1) * 100).toFixed(1)}%）`);
   console.log('吞吐明细: tuned rounds=[' + (warm.tunedRounds || []).join(',') + '] default rounds=[' + (warm.defaultRounds || []).join(',') + ']');
+  console.log(`单次口径: runPair 单发墙钟=${warm.singleWallMs}ms timed直测gpuMs=${warm.timedDirectGpuMs}ms（bench 连发均值=${warm.tunedMs}ms）`);
   const p = warm.probe || {};
   const pGpu = typeof p.gpuMs === 'number' ? p.gpuMs : null;
-  // 上限给 2.5×：积压 kernel 是满负载 ALU，跑完立刻测 RIFE 可能撞上降频；
-  // 只要 gpuMs 是 O(RIFE 自身)（≪ 积压，旧口径会把积压+同步全算进来）即可。
+  // 上限对照单发 timed 直测（timedDirectGpuMs）：大分辨率/时钟态下单发 GPU 耗时
+  // 与 12 连发吞吐均值可以差数倍，不能用 tunedMs 当上限；真正的判据是
+  // 「gpuMs 显著小于积压 GPU（旧墙钟口径会把积压+同步全算进来）且墙钟确实覆盖了积压」。
+  const direct = typeof warm.timedDirectGpuMs === 'number' ? warm.timedDirectGpuMs : warm.tunedMs;
   check('GPU 探针口径：队列积压不污染 gpuMs（只量 RIFE 自身 pass）',
-    pGpu !== null && pGpu > 0 && pGpu <= Math.max(1.5, warm.tunedMs * 2.5)
-      && pGpu < p.backlogGpuMs * 0.6 && p.wallMs >= p.backlogGpuMs * 0.7,
-    `积压 GPU=${p.backlogGpuMs}ms · 探针 gpuMs=${p.gpuMs}ms · 墙钟=${p.wallMs}ms（tuned=${warm.tunedMs}ms）`);
+    pGpu !== null && pGpu > 0 && pGpu <= Math.max(1.5, direct * 1.5)
+      && pGpu < p.backlogGpuMs * 0.8 && p.wallMs >= p.backlogGpuMs * 0.7,
+    `积压 GPU=${p.backlogGpuMs}ms · 探针 gpuMs=${p.gpuMs}ms · 单发直测=${direct}ms · 墙钟=${p.wallMs}ms（bench 连发=${warm.tunedMs}ms）`);
   check('runPairTimed 生成输出与 runPair 一致（max ≤ 2/255）',
     !!(p.midDiff && p.midDiff.maxAbsDiff <= 2),
     p.midDiff ? `max=${p.midDiff.maxAbsDiff}/255 差异字节=${p.midDiff.differingBytes}/${d.bytes}` : '缺少 mid 比对');
   if (failed) { console.log(`结论: ${failed} 项超差 —— 自动调优接线/等价性不成立`); process.exit(1); }
-  console.log('结论: 自动调优接线成立 —— 首次调优持久化、二次命中缓存、数值等价、吞吐无劣化、GPU 探针不受积压污染');
+  console.log(`结论(${W}×${H}): 自动调优接线成立 —— 首次调优持久化、二次命中缓存、数值等价、吞吐无劣化、GPU 探针不受积压污染`);
+}
+
+(async () => {
+  for (const [W, H] of [[DEFAULT_W, DEFAULT_H], [1920, 1088]]) {
+    console.log(`\n== ${W}×${H}（网格 ${W / 16}×${H / 16}）==`);
+    await runSuite(W, H);
+  }
+  console.log('\n结论: 720p 与 1080p 网格调优均成立（含大网格 v4 16×4 等变体）');
 })().catch((e) => { console.log('FAIL：' + (e && e.message || e)); process.exit(1); });

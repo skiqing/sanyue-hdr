@@ -1525,15 +1525,15 @@
    },
    "rifeQualityModeOriginal": {
       "description": "Quality (2.2.28) — rifeQualityModeOriginal",
-      "message": "原画（源分辨率直喂，算力最高）"
+      "message": "原画"
    },
    "rifeQualityMode1080p": {
       "description": "Quality (2.2.28) — rifeQualityMode1080p",
-      "message": "1080p（按 GPU 余量在 1080p–原分辨率间自适应）"
+      "message": "1080p自适应"
    },
    "rifeQualityMode720p": {
       "description": "Quality (2.2.28) — rifeQualityMode720p",
-      "message": "720p（锁定 720p 基准，只降不升）"
+      "message": "720p"
    },
    "rifeQualityModeDesc": {
       "description": "Quality (2.2.28) — rifeQualityModeDesc",

@@ -949,6 +949,61 @@ input[type="checkbox"] {
   border-color: var(--accent-dim);
 }
 
+/* RIFE 画质档：三档分段排版；select 仍是设置值单一来源，仅视觉隐藏 */
+.quality-select {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.quality-tiers {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  margin-bottom: var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  background: var(--bg-secondary);
+}
+
+.quality-tiers.disabled {
+  opacity: 0.35;
+  pointer-events: none;
+}
+
+.quality-tier {
+  min-width: 0;
+  padding: 6px 4px;
+  border: 0;
+  border-radius: var(--r-pill);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.quality-tier:hover {
+  background: var(--bg-card);
+  color: var(--text-primary);
+}
+
+.quality-tier.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent-dim);
+}
+
 /* 实际白点读数：两种模式共用一条 */
 #peak-brightness-actual,
 #tone-targets-actual {

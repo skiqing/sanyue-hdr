@@ -129,14 +129,22 @@
           <option value="rife" data-i18n="frameInterpRife">RIFE 神经插帧</option>
         </select>
         <div class="setting-header" style="margin-top:8px;">
-          <label for="rife-quality-mode" data-i18n="rifeQualityModeLabel">RIFE 画质档</label>
-          <select id="rife-quality-mode" class="select-input" disabled>
-            <option value="original" data-i18n="rifeQualityModeOriginal">原画（源分辨率直喂，算力最高）</option>
-            <option value="1080p" data-i18n="rifeQualityMode1080p">1080p（按 GPU 余量在 1080p–原分辨率间自适应）</option>
-            <option value="720p" data-i18n="rifeQualityMode720p">720p（锁定 720p 基准，只降不升）</option>
-          </select>
+          <label id="rife-quality-mode-label" for="rife-quality-mode" data-i18n="rifeQualityModeLabel">RIFE 画质档</label>
         </div>
+        <div class="quality-tiers" id="rife-quality-tiers" role="group" aria-labelledby="rife-quality-mode">
+          <button type="button" class="quality-tier" data-value="original" data-i18n="rifeQualityModeOriginal">原画</button>
+          <button type="button" class="quality-tier" data-value="1080p" data-i18n="rifeQualityMode1080p">1080p自适应</button>
+          <button type="button" class="quality-tier" data-value="720p" data-i18n="rifeQualityMode720p">720p</button>
+        </div>
+        <!-- 保留 select 作为设置值的单一来源：弹窗脚本仍读写它，分段按钮只做视觉排版 -->
+        <select id="rife-quality-mode" class="quality-select" disabled aria-labelledby="rife-quality-mode-label">
+          <option value="original" data-i18n="rifeQualityModeOriginal">原画</option>
+          <option value="1080p" data-i18n="rifeQualityMode1080p">1080p自适应</option>
+          <option value="720p" data-i18n="rifeQualityMode720p">720p</option>
+        </select>
         <p class="setting-desc" data-i18n="rifeQualityModeDesc">仅 rife 模式生效。「原画」：1080p/4K 源按源分辨率喂 RIFE（细节最好，弱卡会触发半速应急）；「1080p」（默认）：长边 &gt;1080 的源先降到 1080p，GPU 余量充足时逐级升回、不足时自动降档；「720p」：长边 &gt;720 的源锁定 720p 且只降不升，预算击穿立刻降 —— 帧率绝对优先</p>
+        <!-- 2026-12-19 重评备注：保留该实验项、默认关；渐变+噪声 A/B 显示仅暗部带噪渐变
+             小幅受益，亮部/云纹/边缘持平或变差，未重新验证前不要默认开。 -->
         <div class="setting-header" style="margin-top:8px;">
           <label for="rife-linear-flow" data-i18n="rifeLinearFlowLabel">线性光 flow 估计</label>
           <input type="checkbox" id="rife-linear-flow" style="width:auto;">

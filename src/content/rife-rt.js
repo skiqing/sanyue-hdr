@@ -31,6 +31,8 @@ const texBgId = (t) => t.__rtBgId || (t.__rtBgId = ++texBgSeq);
 //   imgs/xq 前对 RGB 平面解码——flow 估计在线性光上做（渐变区运动匀速），
 //   trunk 特征分布随之改变；flowout/refine 仍采样 sRGB 源纹理、mid 保持
 //   sRGB 编码（主管线契约不动）。timestep 通道不碰。
+// ★ 2026-12-19 重评备注：保留实现、默认关。渐变+噪声 A/B 显示仅暗部带噪
+//   渐变有小幅收益，亮部/云纹/边缘持平或变差；未重新验证前不要默认开。
 const WGSL_S2L = `
 fn s2l(c: vec3<f32>) -> vec3<f32> {
   return select(c / vec3<f32>(12.92),
@@ -2395,6 +2397,17 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
   let curPrep = null;
   // filmBufs[i] 当前装的是哪个 t 的参数（按相位缓存，t 相同不重复写）
   const filmTByPhase = tfact ? new Float64Array(MAXT).fill(NaN) : null;
+  // 带可选时间戳的 compute pass 入口：trunk 起始 / head 结束各一处实现，
+  // 避免 4 个调用点各自拼写 timestampWrites 造成口径漂移。
+  function beginTrunkPass(enc, tsBegin) {
+    if (!tsBegin) return enc.beginComputePass();
+    return enc.beginComputePass({ timestampWrites: { querySet: tsBegin.querySet, beginningOfPassWriteIndex: tsBegin.idx } });
+  }
+  function beginHeadPass(enc, tsEnd) {
+    if (!tsEnd) return enc.beginComputePass();
+    return enc.beginComputePass({ timestampWrites: { querySet: tsEnd.querySet, endOfPassWriteIndex: tsEnd.idx } });
+  }
+
   // trunk recording (no submit): runPair records trunk + head into ONE encoder
   // so a half-speed mid costs ONE queue submit instead of two
   function recordTrunk(a, b, enc, tsBegin) {
@@ -2403,9 +2416,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     // tsBegin: {querySet, idx} — 在 trunk 首个 compute pass 写入起始时间戳（runPairTimed）
     if (tfact) {
       // the WHOLE t-free trunk runs here, once per pair
-      const pass = tsBegin
-        ? enc.beginComputePass({ timestampWrites: { querySet: tsBegin.querySet, beginningOfPassWriteIndex: tsBegin.idx } })
-        : enc.beginComputePass();
+      const pass = beginTrunkPass(enc, tsBegin);
       if (sdiff) { // per-pair guard plane (replaces the old full-res prepFull)
         pass.setPipeline(pDiff); pass.setBindGroup(0, curPrep.diff); pass.dispatchWorkgroups(gx(w), gx(h));
       }
@@ -2418,9 +2429,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
       }
       pass.end();
     } else {
-      const pass = tsBegin
-        ? enc.beginComputePass({ timestampWrites: { querySet: tsBegin.querySet, beginningOfPassWriteIndex: tsBegin.idx } })
-        : enc.beginComputePass();
+      const pass = beginTrunkPass(enc, tsBegin);
       if (direct) {
         if (sdiff) { pass.setPipeline(pDiff); pass.setBindGroup(0, curPrep.diff); pass.dispatchWorkgroups(gx(w), gx(h)); }
       } else {
@@ -2461,9 +2470,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
           loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 0 } }] });
         rp.end();
       }
-      const pass = tsEnd
-        ? enc.beginComputePass({ timestampWrites: { querySet: tsEnd.querySet, endOfPassWriteIndex: tsEnd.idx } })
-        : enc.beginComputePass();
+      const pass = beginHeadPass(enc, tsEnd);
       if (pFilm) { // non-f16 fallback; with f16 the FiLM affine rides cb6's tile load
         pass.setPipeline(pFilm); pass.setBindGroup(0, bgFilms ? bgFilms[ph] : bgFilm);
         pass.dispatchWorkgroups(Math.ceil((C2 * H16 * W16) / 256));
@@ -2511,9 +2518,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     pass.setPipeline(pConv0a); pass.setBindGroup(0, bgConv0a); pass.dispatchWorkgroups(gx(W8), gx(H8), Z0A);
     pass.setPipeline(pConv0b); pass.setBindGroup(0, bgConv0b); pass.dispatchWorkgroups(c0bX, c0bY, c0bZ);
     pass.end();
-    const pass2 = tsEnd
-      ? enc.beginComputePass({ timestampWrites: { querySet: tsEnd.querySet, endOfPassWriteIndex: tsEnd.idx } })
-      : enc.beginComputePass();
+    const pass2 = beginHeadPass(enc, tsEnd);
     for (const { p, g } of bgB) {
       pass2.setPipeline(p); pass2.setBindGroup(0, g); pass2.dispatchWorkgroups(cbX, cbY, cbZ);
     }
@@ -2543,6 +2548,27 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     device.queue.submit([enc.finish()]);
   }
 
+  // 时间戳槽位与读回：单相位 / 多相位计时共用同一套环形缓冲处理。
+  function acquireTqSlot() {
+    if (!tqSet) return null;
+    for (const s of tqSlots) if (!s.busy) return s;
+    return null;
+  }
+  function readTqSlot(slot) {
+    return slot.buf.mapAsync(GPUMapMode.READ).then(() => {
+      const ts = new BigUint64Array(slot.buf.getMappedRange().slice(0));
+      slot.buf.unmap();
+      const ms = Number(ts[1] - ts[0]) / 1e6;   // WebGPU 时间戳单位为 ns
+      return Number.isFinite(ms) && ms >= 0 ? ms : null;
+    }).catch(() => {
+      try { slot.buf.unmap(); } catch { /* 未进入 mapped：忽略 */ }
+      return null;
+    }).then((ms) => {
+      slot.busy = false;
+      return ms;
+    });
+  }
+
   // ★ 2.2.2：pass 级 GPU 计时（与 runPair 同一 submit，多两条时间戳/解析命令）
   //   时间戳夹住 RIFE 自己的 compute pass（trunk 起始 → head 结束），随队列入队
   //   执行后读回 —— 只含 RIFE 的 GPU 执行时间，不含队列前序工作（同帧主管线、
@@ -2552,12 +2578,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
   //   由调用方回退墙钟。读回用 4 槽环形 MAP_READ 缓冲，槽位全忙的那一帧直接
   //   退回普通 runPair（不阻塞生成）。
   function runPairTimed(a, b, t, outTex) {
-    if (!tqSet) {
-      runPair(a, b, t, outTex);
-      return { gpuMs: Promise.resolve(null) };
-    }
-    let slot = null;
-    for (const s of tqSlots) if (!s.busy) { slot = s; break; }
+    let slot = acquireTqSlot();
     if (!slot) {
       runPair(a, b, t, outTex);
       return { gpuMs: Promise.resolve(null) };
@@ -2575,19 +2596,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
       slot.busy = false;   // 编码/提交同步抛错时释放槽位（否则 4 次后永久退回非计时路径）
       throw e;
     }
-    const gpuMs = slot.buf.mapAsync(GPUMapMode.READ).then(() => {
-      const ts = new BigUint64Array(slot.buf.getMappedRange().slice(0));
-      slot.buf.unmap();
-      const ms = Number(ts[1] - ts[0]) / 1e6;   // WebGPU 时间戳单位为 ns
-      return Number.isFinite(ms) && ms >= 0 ? ms : null;
-    }).catch(() => {
-      try { slot.buf.unmap(); } catch { /* 未进入 mapped：忽略 */ }
-      return null;
-    }).then((ms) => {
-      slot.busy = false;
-      return ms;
-    });
-    return { gpuMs };
+    return { gpuMs: readTqSlot(slot) };
   }
 
   // ★ 2.2.8：多相位一次 trunk + 每相位一个 head（t-factored 图 trunk 与 t 无关）。
@@ -2620,12 +2629,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
   }
 
   function runPairMultiTimed(a, b, ts, outTexs) {
-    if (!tqSet) {
-      runPairMulti(a, b, ts, outTexs);
-      return { gpuMs: Promise.resolve(null) };
-    }
-    let slot = null;
-    for (const s of tqSlots) if (!s.busy) { slot = s; break; }
+    let slot = acquireTqSlot();
     if (!slot) {
       runPairMulti(a, b, ts, outTexs);
       return { gpuMs: Promise.resolve(null) };
@@ -2637,19 +2641,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
       slot.busy = false;
       throw e;
     }
-    const gpuMs = slot.buf.mapAsync(GPUMapMode.READ).then(() => {
-      const ts = new BigUint64Array(slot.buf.getMappedRange().slice(0));
-      slot.buf.unmap();
-      const ms = Number(ts[1] - ts[0]) / 1e6;
-      return Number.isFinite(ms) && ms >= 0 ? ms : null;
-    }).catch(() => {
-      try { slot.buf.unmap(); } catch { /* 未进入 mapped：忽略 */ }
-      return null;
-    }).then((ms) => {
-      slot.busy = false;
-      return ms;
-    });
-    return { gpuMs };
+    return { gpuMs: readTqSlot(slot) };
   }
 
   convFlush(); // all weight conversions leave in one submit

@@ -1525,15 +1525,15 @@
    },
    "rifeQualityModeOriginal": {
       "description": "Quality (2.2.28) — rifeQualityModeOriginal",
-      "message": "Original (native resolution, max GPU cost)"
+      "message": "Original"
    },
    "rifeQualityMode1080p": {
       "description": "Quality (2.2.28) — rifeQualityMode1080p",
-      "message": "1080p (adapts between 1080p and native by GPU headroom)"
+      "message": "1080p adaptive"
    },
    "rifeQualityMode720p": {
       "description": "Quality (2.2.28) — rifeQualityMode720p",
-      "message": "720p (locked 720p baseline, down-only)"
+      "message": "720p"
    },
    "rifeQualityModeDesc": {
       "description": "Quality (2.2.28) — rifeQualityModeDesc",

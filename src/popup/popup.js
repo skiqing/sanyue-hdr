@@ -190,6 +190,7 @@
     frameInterpolation: document.getElementById('frame-interpolation'),
     frameInterpStatus: document.getElementById('frame-interp-status'),
     rifeQualityMode: document.getElementById('rife-quality-mode'),
+    rifeQualityTiers: document.getElementById('rife-quality-tiers'),
     rifeLinearFlow: document.getElementById('rife-linear-flow'),
     rifeMultiplier: document.getElementById('rife-multiplier'),
     rifeMultiplierValue: document.getElementById('rife-multiplier-value'),
@@ -1007,6 +1008,20 @@
     return tf('dualBandLayers2', '主要增强 {lo}–{hi}px · 切到 3 层可再补 3–6px 细节', { lo, hi });
   }
 
+  // 画质档分段按钮：只是 select 的视觉排版，值与禁用态仍以 select 为准。
+  function syncQualityTiers() {
+    const box = el.rifeQualityTiers;
+    const sel = el.rifeQualityMode;
+    if (!box || !sel) return;
+    box.classList.toggle('disabled', sel.disabled);
+    box.querySelectorAll('.quality-tier').forEach((btn) => {
+      const on = btn.dataset.value === sel.value;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      btn.disabled = sel.disabled;
+    });
+  }
+
   function render() {
     const isBT = settings.mappingMode === 'bt2446a';
     el.hdrToggle.checked = settings.enabled;
@@ -1130,6 +1145,7 @@
     //   blend/off 下置灰不隐藏）
     el.rifeQualityMode.value = settings.rifeQualityMode;
     el.rifeQualityMode.disabled = settings.frameInterpolation < 2;
+    syncQualityTiers();
     // ★ 2.2.29：线性光 flow 估计（仅 rife 模式有意义）
     el.rifeLinearFlow.checked = !!settings.rifeLinearFlow;
     el.rifeLinearFlow.disabled = settings.frameInterpolation < 2;
@@ -1746,6 +1762,7 @@
     el.frameInterpolation.addEventListener('change', () => {
       settings.frameInterpolation = enumIndex(HDRSettings.FRAME_INTERPOLATION_MODES, el.frameInterpolation.value);
       el.rifeQualityMode.disabled = settings.frameInterpolation < 2;
+      syncQualityTiers();
       el.rifeLinearFlow.disabled = settings.frameInterpolation < 2;
       el.rifeMultiplier.disabled = settings.frameInterpolation < 2;
       el.rifeFollowRefresh.disabled = settings.frameInterpolation < 2;
@@ -1756,8 +1773,17 @@
     // ★ 2.1→2.2.28：RIFE 画质档（original/1080p/720p 白名单由 schema 兜底）
     el.rifeQualityMode.addEventListener('change', () => {
       settings.rifeQualityMode = el.rifeQualityMode.value;
+      syncQualityTiers();
       markDirty();
     });
+    if (el.rifeQualityTiers) {
+      el.rifeQualityTiers.addEventListener('click', (ev) => {
+        const btn = ev.target.closest('.quality-tier');
+        if (!btn || btn.disabled) return;
+        el.rifeQualityMode.value = btn.dataset.value;
+        el.rifeQualityMode.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+    }
 
     // ★ 2.2.29：线性光 flow 估计（布尔白名单由 schema 兜底）
     el.rifeLinearFlow.addEventListener('change', () => {
