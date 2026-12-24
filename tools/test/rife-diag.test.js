@@ -283,6 +283,20 @@ test('2.2.14（C3）video：readDiagnostics().rife 字段补全（VM 行为）',
   assert.equal(r2.rife.tune, null);
   assert.equal(r2.rife.submits.rife, null);
   assert.equal(r2.rife.submits.perPair, null);
+
+  // ★ 2026-12-25（P1 遗留）：上限自动关闭 → status 'capped'（不再与 warming:false 自相矛盾）
+  const r3 = ctx.fn.call({
+    settings: { frameInterpolation: 2 },
+    probe: {},
+    useExternalTexture: true,
+    hdrMode: 0,
+    _rifeGpuTimes: [],
+    _rifeFpsCapped: true,
+    _rifeCapFps: 60,
+  });
+  assert.equal(r3.rife.status, 'capped');
+  assert.equal(r3.rife.warming, false);
+  assert.equal(r3.rife.capped, 60);
 });
 
 test('2.2.14（C3）_noteRifeGpuMs 占空比：窗口满 1s 计算忙时占比并滚动', () => {

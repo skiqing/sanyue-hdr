@@ -5119,7 +5119,10 @@ class VideoRenderer {
         const times = this._rifeGpuTimes || [];
         return {
           mode: 'rife',
-          status: times.length ? 'active' : 'warming',
+          // ★ 2026-12-25（P1 遗留）：上限自动关闭（源帧率 ≥ 上限不插帧）时 status 报 'capped'，
+          //   不再误报 'warming'（同 payload 里 warming:false 自相矛盾；探针/门禁据 status
+          //   判进场会空等 40s）。面板另有 capped 覆盖文案，优先级不变。
+          status: this._rifeFpsCapped ? 'capped' : (times.length ? 'active' : 'warming'),
           ...extra,
           // ★ 2.1：帧率上限生效时诊断面板显示实测源帧率，便于确认跳过原因
           capped: this._rifeFpsCapped ? (this._rifeCapFps || this._srcFps) : null,
