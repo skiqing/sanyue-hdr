@@ -105,6 +105,14 @@ const _RIFE_WARM_TIMEOUT_MS = 12000;
 //   · 运行时逃逸阀：dataset.rifeRateAware='0'（旧倍速口径）、dataset.rifeVisSuspend='0'。
 const _RIFE_PRESENT_STALL_MS = 500;
 const _RIFE_RESUME_GRACE_MS = 300;
+// ★ 2026-12-25（腾讯视频四类异常）：手接宽限 + 停摆去抖 ——
+//   · seek/换源/预热就绪手接均给 300ms 宽限（空槽只画实时源帧、不计 miss 入健康窗口）；
+//   · 停摆重建后 2s 冷却窗内再次停摆 → 判持续节流进入停摆挂起态（不再反复清空重建）；
+//   · 挂起态下呈现拍连续稳定 500ms 才恢复重建一次。
+const _RIFE_SEEK_GRACE_MS = 300;
+const _RIFE_SWITCH_GRACE_MS = 300;
+const _RIFE_STALL_COOLDOWN_MS = 2000;
+const _RIFE_STALL_RECOVER_MS = 500;
 // ★ 2026-12-24：时基槽位规划（按源帧到达间隔 Δm 落媒体时间网格）——
 //   一对源帧产出多少槽由本对跨度 Δm 决定：槽数 = Δm × outMediaFps（+ 网格边界），
 //   与 rVFC 是否丢帧/跳帧无关；Δm 恒定时与 _planRifePair(mEff) 逐对同构。
@@ -400,6 +408,9 @@ class VideoRenderer {
     this._rifeLoopTickAt = 0;         // 上一次 rAF 呈现拍时刻（停摆检测基准）
     this._rifeHiddenAt = 0;           // 最近一次隐藏挂起时刻（0=当前可见/未挂起）
     this._rifeStallAt = 0;            // 最近一次 rAF 停摆恢复时刻（诊断）
+    this._rifeStallSuspended = false; // ★ 2026-12-25：持续停摆挂起态（不再反复清空重建，待呈现拍稳定）
+    this._rifeStallHealthySince = 0;  // ★ 2026-12-25：停摆挂起态下连续稳定呈现拍的起点（0=尚未稳定）
+    this._rifeStallSkips = 0;         // ★ 2026-12-25：停摆挂起期间被抑制的重建次数（诊断）
     this._rifeResumeGraceUntil = 0;   // 恢复宽限截止（宽限内空槽不计 miss 事件）
     this._rifeRateTargetKey = '';     // 倍速目标日志去重键
     this._rifeActualSrcHeld = 0;      // ★ 2026-12-23（P0-A）：浏览器丢帧时采用的实测源帧到达率（0=用理论壁钟值）
@@ -494,6 +505,9 @@ class VideoRenderer {
     this._resizePending = false;     // P2-2：resize 回调 rAF 合并标志
     this._srcKeyRaw = undefined;     // P2-1：srcKey 缓存——原始串（未截断），换源时重算
     this._srcKeyCache = undefined;   // P2-1：截断后的 srcKey，避免每帧 .slice(0,96) 分配
+    // ★ 2026-12-25（腾讯视频问题 1）：换源事件标记 —— emptied/loadstart 或完整 currentSrc
+    //   变化置位，等待 readyState≥2 的 _syncSourceState 做全量换源重判（_onSourceChanged）。
+    this._srcEventChange = false;
     this._detectCanvas = null;
     this._detectCtx = null;
     this._uvParams = null;
@@ -635,8 +649,17 @@ class VideoRenderer {
     this._onEnded = () => { this._onPause(); };
     this._onSeeked = () => {
       this._rifeResumePending = true;   // seek 同样是画面不连续
+      // ★ 2026-12-25（腾讯视频问题 2）：seek 空档不是性能压力 —— 清决策窗口（与 _onPlay 对齐，
+      //   避免拖动产生的一次性空档 miss 进入 3s 健康窗误降档），并给 seek 专用短宽限
+      //   （重建期空槽只画实时源帧、不计 miss）。
+      this._resetRifeDecisionWindows();
+      this._rifeResumeGraceUntil = this._rifeNowMs() + _RIFE_SEEK_GRACE_MS;
       this._requestRepaint();
     };
+    // ★ 2026-12-25（腾讯视频问题 1）：换源事件（emptied/loadstart）立即轻量重置 ——
+    //   预加载顺切/切集瞬间 readyState 可能 <2（_renderFrame 在 notready 早退，_syncSourceState
+    //   不会执行）；事件先清旧源失败退避与 RIFE 连续性/决策窗口，并标记待全量换源重判。
+    this._onSourceLoad = () => { this._noteSourceSwitch(); };
     this._onLoadedData = () => {
       // 新片源解码链是新的，一次失败不代表这条链仍不可用：立即给 external 一次机会
       // （_maybeRestoreExternal 会自己跳过「用户显式选了 copy/snapshot」的情况）
@@ -1720,6 +1743,9 @@ class VideoRenderer {
     this.video.addEventListener('ended', this._onEnded);
     this.video.addEventListener('seeked', this._onSeeked);
     this.video.addEventListener('loadeddata', this._onLoadedData);
+    // ★ 2026-12-25（腾讯视频问题 1）：换源即时感知（清旧源失败退避 + 标记全量重判）
+    this.video.addEventListener('emptied', this._onSourceLoad);
+    this.video.addEventListener('loadstart', this._onSourceLoad);
     // ★ 2026-12-23（P0-A/B）：倍速切换重新按新壁钟源帧率规划；页面隐藏/恢复显式挂起与重建
     this._rifeRateChangeHandler = () => this._onRateChange();
     this.video.addEventListener('ratechange', this._rifeRateChangeHandler);
@@ -2483,6 +2509,20 @@ class VideoRenderer {
       && now - prevLoop > _RIFE_PRESENT_STALL_MS) {
       this._rifeHandleStall(now);
     }
+    // ★ 2026-12-25（腾讯视频问题 4）：停摆挂起态 —— 只有呈现拍连续稳定（相邻拍间隔
+    //   ≤500ms）累计满 _RIFE_STALL_RECOVER_MS 才重建一次；节流仍持续（每拍都 >500ms）时
+    //   继续挂起，不反复清空/重建。
+    if (this._rifeStallSuspended) {
+      if (expectLoop && !this._rifeMediaIdle() && prevLoop > 0 && now > prevLoop
+        && now - prevLoop <= _RIFE_PRESENT_STALL_MS) {
+        if (!(this._rifeStallHealthySince > 0)) this._rifeStallHealthySince = now;
+        if (now - this._rifeStallHealthySince >= _RIFE_STALL_RECOVER_MS) {
+          this._rifeResumeFromStall(now);
+        }
+      } else {
+        this._rifeStallHealthySince = 0;
+      }
+    }
     const prev = this._presentTickAt || 0;
     this._presentTickAt = now;
     if (!(prev > 0) || !(now > prev)) return;
@@ -2518,6 +2558,16 @@ class VideoRenderer {
     if (typeof v.readyState === 'number' && v.readyState < 2) return true;
     if (typeof v.playbackRate === 'number' && v.playbackRate === 0) return true;
     return false;
+  }
+
+  // ★ 2026-12-25：兼容无 performance 的测试/嵌入环境的时间源（浏览器走 performance.now）
+  _rifeNowMs() {
+    try {
+      if (typeof performance !== 'undefined' && performance && typeof performance.now === 'function') {
+        return performance.now();
+      }
+    } catch { /* ignore */ }
+    return Date.now();
   }
 
   // ★ 2026-12-21（P0-A）：暂停/恢复转换清决策窗口（避免跨暂停旧窗口立即动作/污染节拍），
@@ -2633,6 +2683,9 @@ class VideoRenderer {
   //   本应运行时才算停摆（RIFE 已关闭/降级时循环本来就不跑，不能误报）。
   _rifePresentStalled(now) {
     if (this._rifeVisSuspendEnabled && !this._rifeVisSuspendEnabled()) return false;
+    // ★ 2026-12-25（腾讯视频问题 4）：停摆挂起态视为停摆 —— 生成/呈现/窗口判定全部冻结
+    //   （与隐藏挂起同口径），等呈现拍稳定后由 _rifeResumeFromStall 恢复
+    if (this._rifeStallSuspended) return true;
     if (this._rifeMediaIdle() || this._rifeDisplayHidden()) return false;
     const last = this._rifeLoopTickAt || 0;
     if (!(last > 0)) return false;
@@ -2676,6 +2729,8 @@ class VideoRenderer {
     const now = (opts && typeof opts.now === 'number' && opts.now > 0) ? opts.now : performance.now();
     if (stall) this._rifeStallAt = now;
     else this._rifeHiddenAt = now;
+    this._rifeStallSuspended = false;   // ★ 2026-12-25：新挂起基线清停摆挂起态
+    this._rifeStallHealthySince = 0;
     this._rifeResumePending = true;
     this._resetRifePairContinuity();
     this._resetRifeDecisionWindows();
@@ -2695,6 +2750,8 @@ class VideoRenderer {
     if (this._rifeVisSuspendEnabled && !this._rifeVisSuspendEnabled()) return;
     const now = performance.now();
     this._rifeHiddenAt = 0;
+    this._rifeStallSuspended = false;   // ★ 2026-12-25：可见性恢复即退出停摆挂起态
+    this._rifeStallHealthySince = 0;
     this._rifeResumePending = true;
     this._resetRifeDecisionWindows();
     if (this._rifeWarming) this._rifeWarmingAt = now;
@@ -2711,9 +2768,27 @@ class VideoRenderer {
 
   // ★ 2026-12-23（P0-B）：rAF 停摆（>500ms 无呈现拍）恢复 —— 复用隐藏挂起清理进入
   //   恢复态；不置 hidden 标记，不打断视频播放。
+  // ★ 2026-12-25（腾讯视频问题 4）：停摆去抖/冷却 —— 上次停摆重建后 _RIFE_STALL_COOLDOWN_MS
+  //   内再次停摆，说明不是单次卡顿而是 rAF 被持续节流（后台 + 多任务抢占）：进入停摆挂起态
+  //   （_rifeStallSuspended，_rifePresentStalled 恒真 → 生成/呈现/窗口判定全部冻结），
+  //   不再每拍/每 2s 反复清空重建；待呈现拍连续稳定后由 _notePresentTick 调
+  //   _rifeResumeFromStall 重建一次。
   _rifeHandleStall(now) {
     if (this._rifeVisSuspendEnabled && !this._rifeVisSuspendEnabled()) return;
-    const t = (typeof now === 'number' && now > 0) ? now : performance.now();
+    const t = (typeof now === 'number' && now > 0) ? now : this._rifeNowMs();
+    const last = this._rifeStallAt || 0;
+    if (this._rifeStallSuspended || (last > 0 && t - last < _RIFE_STALL_COOLDOWN_MS)) {
+      if (!this._rifeStallSuspended) {
+        this._rifeStallSuspended = true;
+        this._rifeStallHealthySince = 0;
+        this._rifeStallSkips = 0;
+        console.info('[HDR Vision] RIFE 呈现持续停摆：进入停摆挂起（暂停重建，待呈现节拍恢复）');
+      }
+      this._rifeStallSkips = (this._rifeStallSkips || 0) + 1;
+      return;
+    }
+    this._rifeStallSkips = 0;
+    this._rifeStallHealthySince = 0;
     this._rifeSuspendForHidden({ stall: true, now: t });
     this._rifeResumePending = true;
     this._rifeResumeGraceUntil = t + _RIFE_RESUME_GRACE_MS;
@@ -2721,6 +2796,23 @@ class VideoRenderer {
     this._rifeLoopTickAt = t;
     console.info('[HDR Vision] RIFE 呈现停摆（>' + _RIFE_PRESENT_STALL_MS
       + 'ms 无呈现拍）：重建插帧状态（不累计停摆期缺席）');
+  }
+
+  // ★ 2026-12-25（腾讯视频问题 4）：停摆挂起态恢复 —— 呈现拍已连续稳定 _RIFE_STALL_RECOVER_MS，
+  //   重建一次插帧状态并给 300ms 恢复宽限；清停摆冷却基准，下次单次停摆可正常重建。
+  _rifeResumeFromStall(now) {
+    const t = (typeof now === 'number' && now > 0) ? now : this._rifeNowMs();
+    this._rifeStallSuspended = false;
+    this._rifeStallHealthySince = 0;
+    this._rifeStallAt = 0;
+    this._rifeResumePending = true;
+    this._resetRifeDecisionWindows();
+    if (typeof this._resetRifePairContinuity === 'function') this._resetRifePairContinuity();
+    this._rifeResumeGraceUntil = t + _RIFE_RESUME_GRACE_MS;
+    if (this._rifeWarming) this._rifeWarmingAt = t;
+    this._rifeLoopTickAt = t;
+    console.info('[HDR Vision] RIFE 呈现恢复稳定（' + _RIFE_STALL_RECOVER_MS
+      + 'ms 无停摆）：重建插帧状态');
   }
 
   // ★ 2026-12-23（P0-A）：播放倍率切换 —— 解除旧上限锁存/清窗口与连续性，按新壁钟源帧率
@@ -2861,6 +2953,13 @@ class VideoRenderer {
     if (!this._rifeAdaptiveMode()) { this._rifePresPressSince = 0; return; }
     if (this._rifeDegraded || this._rifePresentPaused || this._rifeWarming) return;
     if (this._rifeSlotStarved) { this._rifePresPressSince = 0; return; }
+    // ★ 2026-12-25（腾讯视频问题 3/4）：seek/换源/恢复/预热就绪后的手接宽限内不判呈现压力
+    //   （宽限内绘制节拍统计仍混有 30fps 预热/重建样本；同时清掉宽限前的陈旧计时起点，
+    //   避免宽限一结束就拿旧起点立即触发降档）
+    if (this._rifeNowMs() < (this._rifeResumeGraceUntil || 0)) {
+      this._rifePresPressSince = 0;
+      return;
+    }
     // ★ 2026-12-23（P0-A）：目标改壁钟输出目标（已含倍率/上限/呈现钳制）；0 = 未规划，不判压力
     const target = this._rifeOutFps || 0;
     if (!(target > 0)) { this._rifePresPressSince = 0; return; }
@@ -4031,6 +4130,10 @@ class VideoRenderer {
         this._rifeSlots = [];
         this._rifeSlotIdx = 0;
         this._rifePairReady = false;
+        // ★ 2026-12-25（腾讯视频问题 3）：warm→active 手接宽限 —— 首批 mid 生成 + 建 prev 的
+        //   空槽只画实时源帧、不计 miss/迟到，避免起播时 0.1–0.3s 的顿挫与误降档
+        this._rifeResumeGraceUntil = this._rifeNowMs() + _RIFE_RESUME_GRACE_MS;
+        this._rifePresPressSince = 0;
       }
     }
     // ★ 2.2.14（C3）：量主线程取帧提交耗时（import/copy + submit，窗口最近 16 次）
@@ -5066,6 +5169,7 @@ class VideoRenderer {
           hidden: (typeof this._rifeDisplayHidden === 'function') ? this._rifeDisplayHidden() : null,
           stalled: (typeof this._rifePresentStalled === 'function' && typeof performance !== 'undefined')
             ? this._rifePresentStalled(performance.now()) : null,
+          stallSuspended: !!this._rifeStallSuspended,   // ★ 2026-12-25：持续停摆挂起态（诊断）
           hiddenAt: this._rifeHiddenAt || 0,
           // ★ 2026-12-24：时基槽位规划诊断
           timePlan: !!this._rifeTimePlanActive,
@@ -5727,6 +5831,9 @@ class VideoRenderer {
     this._rifeResumeGraceUntil = 0;
     this._rifeHiddenAt = 0;
     this._rifeStallAt = 0;
+    this._rifeStallSuspended = false;   // ★ 2026-12-25：停摆挂起态随状态重置作废（新基线）
+    this._rifeStallHealthySince = 0;
+    this._rifeStallSkips = 0;
     this._rifeLoopTickAt = 0;
     this._rifeRateTargetKey = '';
     this._rifeActualSrcHeld = 0;
@@ -6067,10 +6174,41 @@ class VideoRenderer {
     this._texUsesTarget = false;
   }
 
+  // ★ 2026-12-25（腾讯视频问题 1）：换源即时轻量重置 —— 换集/换片时不能等 readyState≥2 的
+  //   _syncSourceState（预加载顺切瞬间 readyState 可能 <2，_renderFrame 在 notready/backoff 早退），
+  //   也不能只比 currentSrc 前 96 字符（长 URL 前缀相同的换集/同 URL 重载会漏判）。
+  //   本方法只做「新源 = 新基线」的轻量清理：清旧源失败退避/连续失败、作废 RIFE 连续性/决策
+  //   窗口并给短宽限（新集首批重建空槽不计 miss）；HDR 标记/裁切/取帧路径的全量重判由
+  //   _srcEventChange 标记驱动 _syncSourceState → _onSourceChanged（readyState≥2 后执行）。
+  _noteSourceSwitch() {
+    if (this.destroyed || this._srcEventChange) return;
+    this._srcEventChange = true;
+    this._resetFailureTracker();
+    this._rifeResumePending = true;
+    this._resetRifeDecisionWindows();
+    if (typeof this._resetRifePairContinuity === 'function') this._resetRifePairContinuity();
+    this._rifeResumeGraceUntil = this._rifeNowMs() + _RIFE_SWITCH_GRACE_MS;
+  }
+
+  // 每帧完整 currentSrc 比对：捕获不经 emptied/loadstart 的 currentSrc 变化（含仅前缀不同的长 URL）。
+  // 返回 true 表示本拍刚做了换源轻量重置。
+  _maybeNoteSourceSwitch() {
+    if (this._srcEventChange) return false;
+    const v = this.video;
+    if (!v || this._cropSrcKey === null) return false;
+    const raw = v.currentSrc || v.src || '';
+    if (raw && raw !== this._cropSrcKey) {
+      this._noteSourceSwitch();
+      return true;
+    }
+    return false;
+  }
+
   // ★ P1-1：同一 <video> 元素换源（播放列表切集、SPA 换片）时重新判定。
   //   旧实现把 srcKey 比对写在 !_cropDetected 分支里，而进入条件本身已排除该分支，
   //   等于永不重检：上一集的裁切值会被套到新一集上，或新一集的绿边一直留着。
   _onSourceChanged() {
+    this._srcEventChange = false;   // ★ 2026-12-25：全量换源重判已消费换源事件标记
     this._cropDetected = false;
     this._cropSrcKey = null;
     // P2-1：srcKey 缓存随换源重置
@@ -6106,6 +6244,10 @@ class VideoRenderer {
     //   prev/呈现层，tier 索引 / miss 锁存 / starved / 降级 / 判据窗口会跨源残留，
     //   新片源继承上一集的降档/停插帧/降级结论）。
     this._resetRifeState();
+    // ★ 2026-12-25（腾讯视频问题 1）：换源全量重置后 = 新的不连续点，给短宽限并标记下一源帧
+    //   重建连续性（新集首批空槽只画实时源帧、不计 miss 入健康窗口）
+    this._rifeResumePending = true;
+    this._rifeResumeGraceUntil = this._rifeNowMs() + _RIFE_SWITCH_GRACE_MS;
     this._stopRifePausedKeepalive();
 
     // 新片源的补齐情况 / HDR 标记可能与上一集不同
@@ -6185,11 +6327,14 @@ class VideoRenderer {
   // ★ 每帧同步片源状态：换源重检（P1-1）+ 首次绿边检测。
   //   返回 false 表示 renderer 已因新片源该跳过而销毁，调用方应立即结束本帧。
   _syncSourceState() {
-    // P2-1：同 _syncAutoTuneEvidence 的内联缓存
+    // P2-1：同 _syncAutoTuneEvidence 的内联缓存（截断串仅用于存储/去重键）
     const _raw = this.video.currentSrc || this.video.src || '';
     if (this._srcKeyRaw !== _raw) { this._srcKeyRaw = _raw; this._srcKeyCache = _raw.slice(0, 96); }
-    const srcKey = this._srcKeyCache;
-    if (this._cropSrcKey !== null && this._cropSrcKey !== srcKey) {
+    // ★ 2026-12-25（腾讯视频问题 1）：换源比较用完整 currentSrc（不截断 96）—— 长 URL 前 96
+    //   字符相同的换集不再漏判；同时接受 emptied/loadstart/每帧比对置位的 _srcEventChange
+    //   （同 URL 重载、预加载顺切、currentSrc 瞬时为空时也能触发全量重判）。
+    const srcKey = _raw;
+    if ((this._cropSrcKey !== null && srcKey && this._cropSrcKey !== srcKey) || this._srcEventChange) {
       this._onSourceChanged();
       if (this.destroyed || this.failed) return false;
     }
@@ -6324,6 +6469,9 @@ class VideoRenderer {
 
   _renderFrame() {
     if (this.failed || this.destroyed) return this._skip('dead');
+    // ★ 2026-12-25（腾讯视频问题 1）：完整 currentSrc 换源探测放在退避/notready 早退之前 ——
+    //   旧集失败退避或新源加载期 readyState<2 时也能先做轻量换源重置（清退避/连续性）。
+    this._maybeNoteSourceSwitch();
     // P2-6：退避窗口内不提交任何绘制（帧回调仍在跑，开销只有一次时间戳比较）
     if (this._backoffUntil && Date.now() < this._backoffUntil) return this._skip('backoff');
     // ★ 1.2.53：到点尝试回切零拷贝（未降级时只是一次布尔判断）
@@ -6562,6 +6710,8 @@ class VideoRenderer {
       this.video.removeEventListener('ended', this._onEnded);
       this.video.removeEventListener('seeked', this._onSeeked);
       this.video.removeEventListener('loadeddata', this._onLoadedData);
+      this.video.removeEventListener('emptied', this._onSourceLoad);
+      this.video.removeEventListener('loadstart', this._onSourceLoad);
       if (this._rifeRateChangeHandler) {
         try { this.video.removeEventListener('ratechange', this._rifeRateChangeHandler); } catch {}
       }
@@ -6582,6 +6732,9 @@ class VideoRenderer {
     this._rifeLoopTickAt = 0;
     this._rifeHiddenAt = 0;
     this._rifeStallAt = 0;
+    this._rifeStallSuspended = false;   // ★ 2026-12-25：停渲染清停摆挂起态
+    this._rifeStallHealthySince = 0;
+    this._rifeStallSkips = 0;
     this._rifeResumeGraceUntil = 0;
     this._rifeRateTargetKey = '';
   }
