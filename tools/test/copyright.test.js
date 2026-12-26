@@ -133,7 +133,7 @@ test('行为：全部运行时源码文件头均带版权横幅（JS 必须在�
     ...manifest.content_scripts[0].js,
     'src/popup/popup.js',
   ];
-  const BANNER_JS = /^(?:\uFEFF)?\/\*! 卅月 HDR \(HDR Vision\) · Copyright \(c\) 2026 卅月 · All Rights Reserved · MIT License · https:\/\/skiqing\.github\.io\/sanyue-hdr\/ \*\//;
+  const BANNER_JS = /^(?:\uFEFF)?\/\*! 卅月 HDR \(HDR Vision\) · Copyright \(c\) 2026 卅月 · Source licensed under MIT \(see LICENSE\) · Name and logo reserved · https:\/\/skiqing\.github\.io\/sanyue-hdr\/ \*\//;
   for (const rel of new Set(jsFiles)) {
     const s = read(rel);
     assert.match(s, BANNER_JS, `${rel} 文件头缺版权横幅（或不在最顶部）`);
@@ -144,10 +144,34 @@ test('行为：全部运行时源码文件头均带版权横幅（JS 必须在�
   assert.match(rt, BANNER_JS);
 
   const css = read('src/popup/popup.css');
-  assert.match(css, /^\/\*! 卅月 HDR \(HDR Vision\) · Copyright \(c\) 2026 卅月 · All Rights Reserved · MIT License · https:\/\/skiqing\.github\.io\/sanyue-hdr\/ \*\//,
+  assert.match(css, /^\/\*! 卅月 HDR \(HDR Vision\) · Copyright \(c\) 2026 卅月 · Source licensed under MIT \(see LICENSE\) · Name and logo reserved · https:\/\/skiqing\.github\.io\/sanyue-hdr\/ \*\//,
     'popup.css 文件头缺版权横幅');
 
-  const htmlHead = html.slice(0, 320);
-  assert.match(htmlHead, /^<!DOCTYPE html>\r?\n<!-- 卅月 HDR \(HDR Vision\) · Copyright \(c\) 2026 卅月 · All Rights Reserved · MIT License · https:\/\/skiqing\.github\.io\/sanyue-hdr\/ -->/,
+  const htmlHead = html.slice(0, 360);
+  assert.match(htmlHead, /^<!DOCTYPE html>\r?\n<!-- 卅月 HDR \(HDR Vision\) · Copyright \(c\) 2026 卅月 · Source licensed under MIT \(see LICENSE\) · Name and logo reserved · https:\/\/skiqing\.github\.io\/sanyue-hdr\/ -->/,
     'popup.html 需在 doctype 后带版权横幅');
+});
+
+// ---------- 方案 A：MIT + 署名/名称保留 + 第三方边界 + 免责（不再与 MIT 冲突） ----------
+test('行为：README 许可与版权段与方案 A 一致（MIT 授予完整，不再写禁止商业售卖）', () => {
+  const readme = read('README.md');
+  const at = readme.indexOf('## 许可与版权');
+  assert.ok(at > 0, 'README 缺「许可与版权」段');
+  const next = readme.indexOf('\n## ', at + 5);
+  const sec = readme.slice(at, next > 0 ? next : undefined);
+  assert.match(sec, /Copyright © 2026 卅月 · 除本声明明确授予的权利外，保留所有权利/);
+  assert.match(sec, /本扩展源代码以 \*\*MIT 许可\*\*发布（全文见 `LICENSE`）/);
+  assert.match(sec, /可自由使用、复制、修改、合并、发布、再许可及\/或销售/);
+  assert.match(sec, /保留版权声明与许可声明/);
+  assert.match(sec, /不得删除、遮蔽或篡改作者署名「卅月」/);
+  assert.match(sec, /不得声称原创/);
+  assert.match(sec, /「卅月 HDR」「HDR Vision」名称与图标仅指本仓库的官方发布/);
+  assert.match(sec, /第三方组件按其各自许可证执行（见 `THIRD_PARTY_NOTICES\.md`）/);
+  assert.match(sec, /按「现状」提供，不附带任何明示或默示担保/);
+  assert.ok(!/禁止商业售卖/.test(sec), 'MIT 已授予销售权，不得再写“禁止商业售卖”（自相矛盾）');
+  assert.ok(!/原样转载/.test(sec), '旧口径“仅原样转载”已被方案 A 取代');
+  assert.equal(pkg.license, 'MIT', 'package.json 需声明 license: MIT');
+  // 第 7 行摘要句与正文口径一致（不再写“转载请注明出处”这种超出 MIT 的要求）
+  assert.match(readme, /源代码以 MIT 许可发布（见 LICENSE）/);
+  assert.ok(!/转载请注明出处/.test(readme), 'MIT 只要求保留版权与许可声明，不要求“注明出处”');
 });

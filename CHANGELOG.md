@@ -56,9 +56,15 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
   共用 GPU 完成回调与静态探针逻辑；抽出计时提交模板、静态统计读回与调优基准 helper；
   删除与 `_initFlights` 重复的同键单飞状态；`sanitizeConvTune` 按内核族拆分校验。
 
+### 文档
+
+- README「许可与版权」明确为 MIT 口径：源代码按 MIT 许可授予（可自由使用、修改、再分发及销售，须保留版权与许可声明），
+  删除与 MIT 冲突的“禁止商业售卖/付费墙”表述；保留作者署名、「卅月 HDR」「HDR Vision」名称与图标、第三方组件
+  许可边界与免责声明；全部运行时源码版权横幅与 `package.json` 的 `license: MIT` 同步。
+
 ### 验证
 
-- `npm test` 714/714、`npm run lint` 0、`npm run check` 全 PASS（WGSL/契约/数值/调优逐字节 0 差异、
+- `npm test` 715/715、`npm run lint` 0、`npm run check` 全 PASS（WGSL/契约/数值/调优逐字节 0 差异、
   频闪基线最大差异 0.00000）。
 - 无头与真机验收：B 站首次播放/拖动/起播稳定、腾讯视频四类场景恢复；首次播放（冷调优）真机实测通过。
 
