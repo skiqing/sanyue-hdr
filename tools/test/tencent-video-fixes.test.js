@@ -100,6 +100,52 @@ function baseStub() {
     _srcFps: 30,
     _cbFps: 30,
     _mediaDtMin: 1 / 30,
+    _mediaDtRef: 0,
+    _dtSmallRejects: 0,
+    _mediaSamples: 0,
+    _lastMediaTime: -1,
+    _rvfcBaseline: -1,
+    _rvfcPresented: 0,
+    _procSum: 0,
+    _procCount: 0,
+    _procWinSum: 0,
+    _procWinCount: 0,
+    _procWinMax: 0,
+    _procMs: 0,
+    _procMsMaxWin: 0,
+    _cbTotal: 0,
+    _fpsWindowStart: 0,
+    _fpsWindowCount: 0,
+    _winDrawn0: 0,
+    _winPresented0: 0,
+    _framesDrawn: 0,
+    _drawFps: 0,
+    _paceWindowStart: 0,
+    _paceCb0: 0,
+    _paceDrawn0: 0,
+    _pacePresented0: 0,
+    _paceDrift: 0,
+    _paceLast: null,
+    _renderMs: 0,
+    _renderMsSum: 0,
+    _renderMsCount: 0,
+    _renderMsMax: 0,
+    _renderMsMaxWin: 0,
+    _srcRateGuardCount: 0,
+    _rifeSeeking: false,
+    _rifeSeekingAt: 0,
+    _rifeSeekingDrawAt: 0,
+    _rifeLeadUntil: 0,
+    _rifeTimeLeadPending: true,
+    _rifeTimePlanActive: false,
+    _rifePrevMt: -1,
+    _rifeOutAnchorMt: 0,
+    _rifeGenPairId: 0,
+    _rifeGenPairWallMs: 0,
+    _rifeLatePairId: 0,
+    _rifeLateCount: 0,
+    _rifeCutPrev: null,
+    _rifeCutPrevMt: -1,
     _presentFps: 60,
     _presentDts: [],
     _presentTickAt: 0,
@@ -202,8 +248,6 @@ function baseStub() {
     _rifeCutCount: 0,
     _rifeCutGpuSubmits: 0,
     _rifeCutLate: 0,
-    _rifeCutPrev: null,
-    _rifeCutPrevMt: -1,
     _rifeSrcMt: -1,
     _rifeProbeLogged: true,
     _rifeCorsBlocked: false,
@@ -464,6 +508,8 @@ test('问题3 行为：warm→active 手接给 300ms 宽限并清陈旧压力计
     _rifeWarming: true,
     _rifeWarmingAt: 190000,
     _rifePresPressSince: 150000,   // 预热前遗留的陈旧压力起点
+    _drawTimes: [1, 2, 3],         // 预热期 30fps 绘制节拍窗口（不得带进 active 后的压力判据）
+    _drawFpsNow: 30,
     _copyVideoToRifeTex() { return false; },
     _ensureRifeTextures() {},
     _rifeUpdateTarget() { return { src: 30, out: 60, mEff: 2, period: 1000 / 60 }; },
@@ -481,6 +527,8 @@ test('问题3 行为：warm→active 手接给 300ms 宽限并清陈旧压力计
   assert.equal(s._rifeWarming, false, '就绪 → 退出预热');
   assert.equal(s._rifeResumeGraceUntil, 206300, 'warm→active 手接宽限 300ms');
   assert.equal(s._rifePresPressSince, 0, '陈旧压力计时清零');
+  assert.equal(s._drawTimes.length, 0, '预热期 30fps 绘制节拍窗口清空');
+  assert.equal(s._drawFpsNow, 0, '绘制节拍读数清零（active 后从纯 60fps 样本重新起算）');
   delete R.ctx.HdrRife;
 });
 
@@ -654,4 +702,539 @@ test('问题4 源码锚点：常量/诊断字段/恢复路径存在', () => {
   const warmBody = videoSrc.slice(warmAt, warmAt + 900);
   assert.ok(/this\._rifeResumeGraceUntil = this\._rifeNowMs\(\) \+ _RIFE_RESUME_GRACE_MS;/.test(warmBody),
     'warm→active 手接宽限');
+});
+
+// ================================================================
+// 2026-12-25 第二轮：拖动进度条 / 起播 稳定性
+// ================================================================
+
+// ---------------------------------------------------------------- seek：seeking 冻结 / seeked 立即重置
+
+test('seek 行为：_onSeeking 置 seek 冻结 + 清决策窗口；_rifePresentTick 期间冻结画面不消费槽位/不计 miss', () => {
+  const R = loadRuntime();
+  const proto = R.VideoRenderer.prototype;
+  R.clock.t = 1000;
+  const onSeeking = handlerFn(R, '_onSeeking');
+  const draws = [];
+  const s = makeStub(R, {
+    _rifeSeeking: false,
+    _rifeSeekingAt: 0,
+    _rifeSeekingDrawAt: 77,
+    _rifeMissWinTimes: [900, 950],
+    _rifePresPressSince: 5,
+    _rifeMissBurstCount: 2,
+    _rifeMissActed: true,
+    _drawTimes: [1, 2],
+    _drawFpsNow: 55,
+    _presentTickAt: 990,
+    _presentDts: [16.7],
+    _rifeResumePending: false,
+    _rifeOutPeriod: 16.7,
+    _presentFps: 60,
+    _rifeMidTex: { id: 'mid' },
+    _rifeLastShownTex: { id: 'shown' },
+    _rifeHasPrev: true,
+    _rifePrevTex: { id: 'prev' },
+    _rifeSlots: [{ kind: 'source', tex: { id: 'old-slot' } }, { kind: 'mid', tex: { id: 'old-mid' } }],
+    _rifeSlotIdx: 0,
+    _rifeDrawTrace: [],
+    _drawOnce(record) {
+      draws.push({ record, kind: this._rifeDrawKind, tex: this._rifeDrawTex });
+      return true;
+    },
+  });
+  onSeeking.call(s);
+  assert.equal(s._rifeSeeking, true, '进入 seek 冻结');
+  assert.equal(s._rifeSeekingAt, 1000);
+  assert.equal(s._rifeSeekingDrawAt, 0, '冻结首拍允许立即重绘');
+  assert.equal(s._rifeResumePending, true);
+  assert.equal(s._rifeMissWinTimes.length, 0, '决策窗口清空');
+  assert.equal(s._rifeMissActed, false);
+  assert.equal(s._rifePresPressSince, 0);
+  assert.equal(s._drawFpsNow, 0);
+  assert.equal(s.repaints, 1, '仍经 _requestRepaint 绘制闸');
+
+  // seeking 期间呈现拍：冻结在最后一帧（200ms 节流、record=false），不消费槽位/不计 miss/不写 trace
+  proto._rifePresentTick.call(s, 1000);
+  assert.equal(s._rifeSlotIdx, 0, '不消费槽位');
+  assert.equal(draws.length, 1);
+  assert.equal(draws[0].record, false, '冻结重绘不计帧数/节拍');
+  assert.equal(draws[0].kind, 'mid');
+  assert.equal(draws[0].tex, s._rifeMidTex, '冻结在最后一帧 mid');
+  assert.equal(s._rifeMissMid, 0);
+  assert.equal(s._rifeMissSrc, 0);
+  assert.equal(s._rifeMissBurstCount, 2, '冻结期间不新增缺席事件段（保持原值）');
+  assert.equal(s._rifeDrawWasMiss, false);
+  assert.equal(s._rifeDrawTrace.length, 0, '冻结重绘不写 trace');
+  proto._rifePresentTick.call(s, 1100);
+  assert.equal(draws.length, 1, '200ms 内不重复重绘');
+  proto._rifePresentTick.call(s, 1205);
+  assert.equal(draws.length, 2, '满 200ms 低频重绘防交换链回收');
+  assert.equal(s._rifeSlotIdx, 0, '仍不消费槽位');
+  assert.equal(s._rifeOutFps, 0, '不推进目标/槽位节拍');
+});
+
+test('seek 行为：_onSeeked（播放中）同步作废旧位置槽位/prev/在途生成 + 清媒体采样 + 300ms 宽限', () => {
+  const R = loadRuntime();
+  const onSeeked = handlerFn(R, '_onSeeked');
+  R.clock.t = 3000;
+  const s = makeStub(R, {
+    _rifeSeeking: true,
+    _rifeSeekingAt: 2500,
+    _rifeSeekingDrawAt: 2600,
+    _rifeResumePending: false,
+    _rifeResumeGraceUntil: 0,
+    _rifeHasPrev: true,
+    _rifePrevTex: { id: 'prev' },
+    _rifeMidTex: { id: 'mid' },
+    _rifeMidTexs: [{ id: 'mid' }],
+    _rifeSlots: [{ kind: 'source', tex: {} }],
+    _rifeSlotIdx: 1,
+    _rifePairReady: true,
+    _rifeEpoch: 4,
+    _rifeCutPrev: { gray: true },
+    _rifeCutPrevMt: 1.2,
+    _rifeMissWinTimes: [2900],
+    _rifeMissBurstCount: 3,
+    _rifePresPressSince: 3,
+    _lastMediaTime: 12.3,
+    _mediaDtMin: 0.012,
+    _mediaDtRef: 0.033,
+    _dtSmallRejects: 1,
+    _mediaSamples: 5,
+    _rifeLeadUntil: 3500,
+    _rifeNextSlotAt: 3100,
+    _rifeSnapLastAt: 2990,
+    _rifeTimeLeadPending: false,
+    video: { paused: false, ended: false, readyState: 4, playbackRate: 1 },
+  });
+  onSeeked.call(s);
+  assert.equal(s._rifeSeeking, false, '解除 seek 冻结');
+  assert.equal(s._rifeSeekingAt, 0);
+  assert.equal(s._rifeResumePending, true, '首帧按不连续重建');
+  assert.equal(s._rifeResumeGraceUntil, 3300, 'seek 后 300ms 宽限');
+  // 旧位置槽位/prev/在途生成立即作废（不等下一源帧 tick）
+  assert.equal(s._rifeHasPrev, false);
+  assert.equal(s._rifeMidTex, null);
+  assert.equal(s._rifeSlots.length, 0, '旧位置槽位清空（空窗期不再回跳旧位置画面）');
+  assert.equal(s._rifeSlotIdx, 0);
+  assert.equal(s._rifePairReady, false);
+  assert.ok(s._rifeEpoch > 4, 'epoch 递增作废在途生成/切镜判定');
+  assert.equal(s._rifeCutPrev, null, '切镜缩略图基准作废');
+  assert.equal(s._rifeCutPrevMt, -1);
+  assert.equal(s._rifeLeadUntil, 0);
+  assert.equal(s._rifeNextSlotAt, 0);
+  assert.equal(s._rifeSnapLastAt, 0);
+  assert.equal(s._rifeTimeLeadPending, true, '重建后首对重新给启动 lead');
+  // 媒体时间采样复位：seek 落点差值不得污染源帧率估计
+  assert.equal(s._lastMediaTime, -1, '下一帧只作基线');
+  assert.equal(s._mediaDtMin, 0, '当前窗口最小差值清空');
+  assert.equal(s._mediaDtRef, 0, '帧间隔参考清空');
+  assert.equal(s._dtSmallRejects, 0);
+  assert.equal(s._mediaSamples, 5, '累计样本数保留（seek 后不因 <3 再等 3 帧）');
+  // 决策窗口清空
+  assert.equal(s._rifeMissWinTimes.length, 0);
+  assert.equal(s._rifePresPressSince, 0);
+  assert.equal(s._missActed === undefined || s._rifeMissActed === false, true);
+  assert.equal(s.repaints, 1);
+});
+
+test('seek 行为：_onSeeked（暂停中）保留定格纹理（暂停看护不黑屏），仍复位采样/窗口/宽限', () => {
+  const R = loadRuntime();
+  const onSeeked = handlerFn(R, '_onSeeked');
+  R.clock.t = 4000;
+  const mid = { id: 'mid' };
+  const s = makeStub(R, {
+    _rifeSeeking: true,
+    _rifeSeekingAt: 3900,
+    _rifeResumePending: false,
+    _rifeHasPrev: true,
+    _rifePrevTex: { id: 'prev' },
+    _rifeMidTex: mid,
+    _rifeSlots: [{ kind: 'source', tex: {} }],
+    _rifeSlotIdx: 1,
+    _rifeEpoch: 4,
+    _lastMediaTime: 5,
+    _mediaDtMin: 0.02,
+    _mediaDtRef: 0.04,
+    _dtSmallRejects: 2,
+    _mediaSamples: 4,
+    _rifeTimeLeadPending: false,
+    _rifeResumeGraceUntil: 0,
+    video: { paused: true, ended: false, readyState: 2, playbackRate: 1 },
+  });
+  onSeeked.call(s);
+  assert.equal(s._rifeSeeking, false);
+  assert.equal(s._rifeResumePending, true);
+  assert.equal(s._rifeResumeGraceUntil, 4300);
+  assert.equal(s._rifeHasPrev, true, '暂停中不立即清连续性（保留暂停定格帧）');
+  assert.equal(s._rifeMidTex, mid, '定格纹理保留，暂停看护可持续重绘不黑屏');
+  assert.equal(s._rifeSlots.length, 1, '暂停中槽位保留（不推进，不消费）');
+  assert.equal(s._rifeEpoch, 4, '暂停中不递增 epoch');
+  assert.equal(s._lastMediaTime, -1, '采样仍复位');
+  assert.equal(s._mediaDtMin, 0);
+  assert.equal(s._mediaDtRef, 0);
+  assert.equal(s.repaints, 1);
+});
+
+test('seek 行为：_rifeSeekBlocked 冻结判定与超时兜底解除（seeking 无 seeked 不永久冻结）', () => {
+  const R = loadRuntime();
+  const proto = R.VideoRenderer.prototype;
+  const s = makeStub(R, { _rifeSeeking: true, _rifeSeekingAt: 1000, _rifeSeekingDrawAt: 1100, _rifeResumePending: false, _rifeResumeGraceUntil: 0 });
+  assert.equal(proto._rifeSeekBlocked.call(s, 1200), true, 'seeking 中冻结');
+  assert.equal(proto._rifeSeekBlocked.call(s, 2500), true, '恰好 1500ms 仍冻结');
+  assert.equal(proto._rifeSeekBlocked.call(s, 2501), false, '超过 1500ms 兜底解除');
+  assert.equal(s._rifeSeeking, false);
+  assert.equal(s._rifeSeekingAt, 0);
+  assert.equal(s._rifeSeekingDrawAt, 0);
+  assert.equal(s._rifeResumePending, true, '解除后按不连续重建');
+  assert.equal(s._rifeResumeGraceUntil, 2801, '解除时给 300ms 宽限');
+  // 非 seeking 状态直接放行
+  const s2 = makeStub(R, { _rifeSeeking: false });
+  assert.equal(proto._rifeSeekBlocked.call(s2, 100), false);
+});
+
+test('seek 行为：_rifeOnSourceTick 在 seeking 冻结期间不推进源帧/不重排目标；超时后恢复推进', () => {
+  const R = loadRuntime();
+  const proto = R.VideoRenderer.prototype;
+  R.clock.t = 1200;
+  let targetCalls = 0, ensureCalls = 0;
+  const s = makeStub(R, {
+    _rifeSeeking: true,
+    _rifeSeekingAt: 1000,
+    _rifeSeekingDrawAt: 1000,
+    _rifeResumePending: false,
+    _rifeResumeGraceUntil: 0,
+    _rifeSrcTickSeq: 2,
+    _rifeSrcTickAt: 990,
+    _rifeNextSlotAt: 0,
+    _rifePresentActive: () => true,
+    _rifeUpdateTarget() { targetCalls++; return { src: 30, out: 60, mEff: 2 }; },
+    _ensureRifePresenter() { ensureCalls++; },
+    _rifePresentStalled: () => false,
+  });
+  proto._rifeOnSourceTick.call(s, 1200);
+  assert.equal(s._rifeSrcTickSeq, 2, '冻结期间不推进源帧序号');
+  assert.equal(targetCalls, 0, '冻结期间不重排目标');
+  assert.equal(ensureCalls, 0);
+  // 超过 1500ms 未见 seeked：兜底解除并继续本次 tick 处理
+  proto._rifeOnSourceTick.call(s, 2505);
+  assert.equal(s._rifeSeeking, false, '超时解除冻结');
+  assert.equal(s._rifeResumePending, false, '本拍已消费不连续重建标记');
+  assert.equal(s._rifeSrcTickSeq, 3, '恢复推进');
+  assert.equal(targetCalls, 1, '恢复目标重排');
+  assert.ok(s._rifeEpoch >= 1, '恢复时作废旧连续性');
+  assert.ok(s._rifeResumeGraceUntil >= 2505 + 300 - 1, '宽限从恢复新帧起算');
+});
+
+test('seek 行为：_maybeGenerateRifeMid 在 seeking 冻结期间直接返回（不拷贝/不生成/不预热）', () => {
+  const R = loadRuntime();
+  const proto = R.VideoRenderer.prototype;
+  let copied = 0, prewarm = 0;
+  R.ctx.HdrRife = { isReady: () => false, prewarm() { prewarm++; }, isFullStatic: () => false };
+  const s = makeStub(R, {
+    _rifeSeeking: true,
+    _rifeProbeLogged: false,
+    _mediaSamples: 3,
+    _copyVideoToRifeTex() { copied++; return true; },
+    _ensureRifeTextures() {},
+    _rifeUpdateTarget() { return { mEff: 2, src: 30, out: 60 }; },
+    _rifeFollowWaiting() { return false; },
+    _rifeFpsCapGate() { return false; },
+    _rifeSceneCutCheck() { return false; },
+    _rifeCutSubmitGpu: () => null,
+    _pickRifeOutTexs: (n) => [{ id: 'out0' }].slice(0, n),
+  });
+  proto._maybeGenerateRifeMid.call(s);
+  assert.equal(copied, 0, 'seeking 中不拷贝帧');
+  assert.equal(prewarm, 0, 'seeking 中不发起预热');
+  assert.equal(s._rifeProbeLogged, false, 'seeking 守卫在探测日志之前');
+  delete R.ctx.HdrRife;
+});
+
+test('seek 行为：_maybeGenerateRifeMid 时基不连续兜底 —— 前后跳变不跨不连续生成 mid，当前帧直接成为新 prev', () => {
+  const R = loadRuntime();
+  const proto = R.VideoRenderer.prototype;
+  const build = (srcMt) => {
+    const A = { id: 'A' }, B = { id: 'B' };
+    return makeStub(R, {
+      _rifeProbeLogged: true,
+      _mediaSamples: 3,
+      _rifeHasPrev: true,
+      _rifePrevTex: A,
+      _rifeCurrTex: B,
+      _rifePrevMt: 10,
+      _rifeSrcMt: srcMt,
+      _rifeMidTex: { id: 'oldmid' },
+      _rifeSlots: [{ kind: 'source', tex: {} }],
+      _rifeSlotIdx: 1,
+      _rifeEpoch: 4,
+      _rifeOutTexs: [{ id: 'out0' }],
+      _copyVideoToRifeTex() { return true; },
+      _ensureRifeTextures() {},
+      _rifeUpdateTarget() { return { mEff: 2, src: 30, out: 60, period: 16.67 }; },
+      _rifeFollowWaiting() { return false; },
+      _rifeFpsCapGate() { return false; },
+      _rifeSceneCutCheck() { return false; },
+      _rifeCutSubmitGpu: () => null,
+      _pickRifeOutTexs: (n) => [{ id: 'out0' }].slice(0, n),
+      _rifeNowMs: () => R.clock.t,
+    });
+  };
+  // 前跳 2s（seek 后 rVFC 先于 seeked 到达）
+  R.clock.t = 7000;
+  R.ctx.HdrRife = { isReady: () => true, prewarm() {}, isFullStatic: () => false };
+  let s = build(12);
+  proto._maybeGenerateRifeMid.call(s);
+  assert.equal(s._rifeSlots.length, 0, '不发布跨不连续的槽位');
+  assert.equal(s._rifeMidTex, null, '旧 mid 作废');
+  assert.equal(s._rifePrevMt, 12, '新锚点 = 当前帧媒体时间');
+  assert.equal(s._rifePrevTex.id, 'B', '当前帧成为新 prev');
+  assert.equal(s._rifeCurrTex.id, 'A', '旧 prev 退为下帧写入缓冲');
+  assert.equal(s._rifeHasPrev, true);
+  assert.ok(s._rifeEpoch > 4, 'epoch 递增作废在途生成');
+  assert.equal(s._rifeResumeGraceUntil, 7300, '重建给 300ms 宽限');
+  assert.equal(s._rifeTimeLeadPending, true, '重建后首对重新给 lead');
+  // 回退（向后 seek）
+  R.clock.t = 8000;
+  s = build(9);
+  proto._maybeGenerateRifeMid.call(s);
+  assert.equal(s._rifeSlots.length, 0, '回退也不跨不连续生成');
+  assert.equal(s._rifePrevMt, 9);
+  assert.equal(s._rifePrevTex.id, 'B');
+  assert.ok(s._rifeEpoch > 4);
+  delete R.ctx.HdrRife;
+});
+
+// ---------------------------------------------------------------- 媒体时间采样稳健性
+
+test('采样行为：噪声差值（远小于已知帧间隔）被剔除，不污染 _mediaDtMin/_mediaSamples', () => {
+  const R = loadRuntime();
+  const proto = R.VideoRenderer.prototype;
+  const note = proto._noteFrameMetadata;
+  let t = 1000;
+  const s = makeStub(R, {
+    _syncPlaybackQuality() {}, _syncAutoTuneEvidence() {}, _syncNoiseProbe() {}, _checkAutoDegrade() {},
+    _mediaSamples: 0, _mediaDtMin: 0, _mediaDtRef: 0, _dtSmallRejects: 0, _lastMediaTime: -1, _srcFps: 0,
+    _presentDts: [], _presentTickAt: 0,
+  });
+  const frame = (mt, adv) => { t += adv; R.clock.t = t; note.call(s, { presentedFrames: (s._cbTotal || 0) + 1, mediaTime: mt }, t); };
+  frame(10.0, 0);          // 首帧只作基线
+  assert.equal(s._mediaSamples, 0);
+  frame(10.0333, 33.3);    // 正常 30fps 帧间隔
+  assert.equal(s._mediaSamples, 1);
+  assert.ok(Math.abs(s._mediaDtMin - 0.0333) < 1e-4);
+  // 噪声：0.004s 正差值（seek 落点误差/时间戳抖动）
+  frame(10.0373, 16.7);
+  assert.equal(s._mediaSamples, 1, '噪声帧不计入样本');
+  assert.ok(Math.abs(s._mediaDtMin - 0.0333) < 1e-4, '_mediaDtMin 不被噪声拉小（否则源帧率虚高数倍）');
+  assert.equal(s._estimateSrcFps(), 30, '估计帧率仍为 30（不会误触 60fps 上限关闭）');
+  assert.equal(s._dtSmallRejects, 1);
+  // 下一正常帧：拒绝计数清零
+  frame(10.0706, 33.3);
+  assert.equal(s._mediaSamples, 2);
+  assert.equal(s._dtSmallRejects, 0);
+  // 连续 3 帧都更小 → 视为真实提帧并接受
+  frame(10.0746, 4);   // 第 1 个过小差值
+  frame(10.0786, 4);   // 第 2 个
+  assert.equal(s._dtSmallRejects, 2);
+  assert.equal(s._mediaSamples, 2, '前 2 个仍按噪声剔除');
+  frame(10.0826, 4);   // 第 3 个：确认为真实更快的帧节奏
+  assert.equal(s._mediaSamples, 3, '持续出现则接受');
+  assert.ok(s._mediaDtMin <= 0.0041, '_mediaDtMin 更新为更快节奏');
+});
+
+test('采样行为：窗口轮转保留帧间隔参考（首样本噪声也不误判）；无样本窗口不清零 _srcFps', () => {
+  const R = loadRuntime();
+  const proto = R.VideoRenderer.prototype;
+  const note = proto._noteFrameMetadata;
+  let t = 1000;
+  const s = makeStub(R, {
+    _syncPlaybackQuality() {}, _syncAutoTuneEvidence() {}, _syncNoiseProbe() {}, _checkAutoDegrade() {},
+    _mediaSamples: 0, _mediaDtMin: 0, _mediaDtRef: 0, _dtSmallRejects: 0, _lastMediaTime: -1, _srcFps: 0,
+    _presentDts: [], _presentTickAt: 0,
+  });
+  const frame = (mt, adv) => { t += adv; R.clock.t = t; note.call(s, { presentedFrames: (s._cbTotal || 0) + 1, mediaTime: mt }, t); };
+  frame(0, 0);
+  let mt = 0;
+  for (let i = 1; i <= 40; i++) {
+    mt += 1 / 30; frame(mt, 33.4);
+    if (s._fpsWindowStart > 1000) break;   // 刚完成一次 1s 窗口结算即停
+  }
+  assert.ok(Math.abs(s._srcFps - 30) <= 1, '窗口结算 _srcFps≈30，实际 ' + s._srcFps);
+  assert.ok(s._mediaDtRef > 0, '窗口结算写入帧间隔参考');
+  assert.equal(s._mediaDtMin, 0, '新窗口 _mediaDtMin 清零');
+  // 新窗口第一个样本若为噪声（0.003）→ 参考仍在，仍被剔除
+  mt += 0.003;
+  frame(mt, 16.7);
+  assert.equal(s._mediaDtMin, 0, '噪声未被写入空窗口');
+  mt += 1 / 30;
+  frame(mt, 33.4);
+  assert.ok(Math.abs(s._mediaDtMin - 1 / 30) < 1e-3, '正常帧间隔写入新窗口');
+  // 复位 helper
+  s._lastMediaTime = 123; s._mediaDtMin = 0.01; s._mediaDtRef = 0.02; s._dtSmallRejects = 2;
+  proto._resetMediaFpsSampling.call(s);
+  assert.equal(s._lastMediaTime, -1);
+  assert.equal(s._mediaDtMin, 0);
+  assert.equal(s._mediaDtRef, 0);
+  assert.equal(s._dtSmallRejects, 0);
+});
+
+// ---------------------------------------------------------------- 起播：_onPlay / 目标重排 / 预热采样
+
+test('起播行为：_onPlay 给 300ms 宽限、复位媒体采样、清决策窗口、仍经 _requestRepaint', () => {
+  const R = loadRuntime();
+  R.clock.t = 5000;
+  let keepalive = 0;
+  const s = makeStub(R, {
+    _rifeResumePending: false,
+    _rifeResumeGraceUntil: 0,
+    _lastMediaTime: 7.5,
+    _mediaDtMin: 0.01,
+    _mediaDtRef: 0.033,
+    _dtSmallRejects: 2,
+    _rifeMissWinTimes: [4900],
+    _rifePresPressSince: 88,
+    _rifeMissBurstCount: 4,
+    _stopRifePausedKeepalive() { keepalive++; },
+  });
+  handlerFn(R, '_onPlay').call(s);
+  assert.equal(s._rifeResumePending, true);
+  assert.equal(s._rifeResumeGraceUntil, 5300, '恢复/起播播放入口 300ms 宽限');
+  assert.equal(s._lastMediaTime, -1, '跨暂停边界样本作废');
+  assert.equal(s._mediaDtMin, 0);
+  assert.equal(s._mediaDtRef, 0);
+  assert.equal(s._dtSmallRejects, 0);
+  assert.equal(s._rifeMissWinTimes.length, 0);
+  assert.equal(s._rifePresPressSince, 0);
+  assert.equal(keepalive, 1);
+  assert.equal(s.repaints, 1);
+});
+
+test('起播行为：_rifeUpdateTarget 因 mEff 变化重排时给 300ms 宽限 + 重新给首对 lead', () => {
+  const R = loadRuntime();
+  const proto = R.VideoRenderer.prototype;
+  R.clock.t = 8000;
+  const s = makeStub(R, {
+    _srcFps: 30, _mediaDtMin: 1 / 30, _cbFps: 30,
+    _presentFps: 60,
+    _rifeEffMul: 3,
+    _rifeOutCarry: 0.4,
+    _rifeSlots: [{ kind: 'source', tex: {} }],
+    _rifeSlotIdx: 1,
+    _rifePairReady: true,
+    _rifeLastShownTex: { id: 'shown' },
+    _rifeTimeLeadPending: false,
+    _rifeResumeGraceUntil: 9000,
+  });
+  const t = proto._rifeUpdateTarget.call(s);
+  assert.ok(t && Math.abs(t.mEff - 2) < 1e-6, '目标重排到 mEff=2');
+  assert.equal(s._rifeOutCarry, 0);
+  assert.equal(s._rifeSlots.length, 0);
+  assert.equal(s._rifeLastShownTex, null);
+  assert.equal(s._rifeResumeGraceUntil, 8300, '重排空窗给 300ms 宽限（不把重排空槽计成 miss）');
+  assert.equal(s._rifeTimeLeadPending, true, '下一对重新给启动 lead');
+});
+
+test('起播行为：_presentFps 在预热期采样 —— 预热中源帧 tick 拉起呈现循环，循环在预热中保持采样', () => {
+  const R = loadRuntime();
+  const proto = R.VideoRenderer.prototype;
+  // 1) 预热中源帧 tick 走 !presentActive 早退分支 → 仍调用 _ensureRifePresenter 采样
+  let ensureCalls = 0;
+  const s1 = makeStub(R, {
+    _rifeWarming: true,
+    _rifeUpdateTarget() { throw new Error('预热早退不应重排目标'); },
+    _ensureRifePresenter() { ensureCalls++; },
+  });
+  assert.equal(proto._rifePresentActive.call(s1), false, '预热期 presentActive=false');
+  proto._rifeOnSourceTick.call(s1, 1000);
+  assert.equal(ensureCalls, 1, '预热期源帧 tick 拉起呈现采样循环');
+  // 2) 呈现循环：预热中首拍后继续续订 rAF，且只采样不抽槽/不生成
+  const before = R.raf.calls;
+  let presentTick = 0, flush = 0, note = 0;
+  const s2 = makeStub(R, {
+    _rifeWarming: true,
+    _rifeRafId: 0,
+    _rifeLoopRunning: false,
+    _rifeLoopTickAt: 0,
+    _notePresentTick() { note++; },
+    _rifePresentTick() { presentTick++; },
+    _flushRifeGenPending() { flush++; },
+    _rifeMediaIdle: () => false,
+    _rifeDisplayHidden: () => false,
+    _rifePresentActive: () => false,
+    _rifePresentPaused: false,
+    _rifeFpsCapped: false,
+  });
+  proto._ensureRifePresenter.call(s2);
+  assert.equal(R.raf.calls, before + 1, '预热起链');
+  const cb = R.raf.last;
+  cb(1000);
+  assert.equal(note, 1, '采样呈现节拍');
+  assert.equal(presentTick, 1, '进 presentTick（其内部见 !presentActive 立即返回）');
+  assert.equal(R.raf.calls, before + 2, '预热期循环继续续订 rAF 采样');
+  assert.equal(s2._rifeLoopTickAt, 1000, '采样基准持续刷新（warm→active 首拍不误判停摆）');
+  assert.equal(flush, 1, '循环照常走 flush（预热不发起生成由生成入口守卫）');
+});
+
+test('起播行为：_rifeOnSourceTick 消费 resumePending 后把宽限从首个新帧起算满 300ms（不因等待耗光）', () => {
+  const R = loadRuntime();
+  const proto = R.VideoRenderer.prototype;
+  R.clock.t = 10000;
+  const s = makeStub(R, {
+    _rifeResumePending: true,
+    _rifeResumeGraceUntil: 10200,   // seeked 时刻设的宽限已只剩 200ms
+    _rifeSrcTickAt: 0,
+    _rifeSrcTickSeq: 0,
+    _rifeNextSlotAt: 0,
+    _rifePresentActive: () => true,
+    _rifeUpdateTarget() { return { src: 30, out: 60, mEff: 2 }; },
+    _ensureRifePresenter() {},
+    _rifePresentStalled: () => false,
+    _rifeSeeking: false,
+  });
+  proto._rifeOnSourceTick.call(s, 10000);
+  assert.equal(s._rifeResumePending, false);
+  assert.equal(s._rifeResumeGraceUntil, 10300, '从首个新源帧起满 300ms 宽限');
+  // 已有更晚的宽限不被缩短
+  const s2 = makeStub(R, {
+    _rifeResumePending: true,
+    _rifeResumeGraceUntil: 11200,
+    _rifeSrcTickAt: 0,
+    _rifeSrcTickSeq: 0,
+    _rifeNextSlotAt: 0,
+    _rifePresentActive: () => true,
+    _rifeUpdateTarget() { return { src: 30, out: 60, mEff: 2 }; },
+    _ensureRifePresenter() {},
+    _rifePresentStalled: () => false,
+    _rifeSeeking: false,
+  });
+  proto._rifeOnSourceTick.call(s2, 10000);
+  assert.equal(s2._rifeResumeGraceUntil, 11200, '不缩短已有更晚宽限');
+});
+
+// ---------------------------------------------------------------- 第二轮 源码锚点
+
+test('第二轮 源码锚点：seeking 监听/冻结块/采样稳健/预热采样/诊断字段', () => {
+  const startAt = videoSrc.indexOf('  startRendering() {');
+  const startBody = videoSrc.slice(startAt, videoSrc.indexOf('\n  _renderWithVideoFrameCallback', startAt));
+  assert.ok(/addEventListener\('seeking', this\._onSeeking\)/.test(startBody), '注册 seeking');
+  const stopAt = videoSrc.indexOf('  stopRendering() {');
+  const stopBody = videoSrc.slice(stopAt, videoSrc.indexOf('\n  destroy() {', stopAt));
+  assert.ok(/removeEventListener\('seeking', this\._onSeeking\)/.test(stopBody), '对称移除 seeking');
+  assert.ok(/const _RIFE_SEEK_STUCK_MS = 1500;/.test(videoSrc));
+  const tickAt = videoSrc.indexOf('_rifePresentTick(ts) {');
+  const tickBody = videoSrc.slice(tickAt, tickAt + 1200);
+  assert.ok(/if \(this\._rifeSeeking\) \{/.test(tickBody), '呈现拍 seek 冻结块');
+  assert.ok(/if \(this\._rifeSeekBlocked\(now\)\) return;/.test(videoSrc), '源帧 tick seek 冻结守卫');
+  assert.ok(/this\._resetMediaFpsSampling\(\);/.test(videoSrc), '媒体采样复位 helper 被调用');
+  assert.ok(/_mediaDtRef/.test(videoSrc), '帧间隔参考字段');
+  assert.ok(/this\._mediaDtRef = this\._srcFps > 0 \? 1 \/ this\._srcFps/.test(videoSrc), '窗口结算更新帧间隔参考');
+  assert.ok(/seeking: !!this\._rifeSeeking/.test(videoSrc), '诊断输出 seeking');
+  const ensAt = videoSrc.indexOf('_ensureRifePresenter() {');
+  const ensBody = videoSrc.slice(ensAt, videoSrc.indexOf('\n  _stopRifePresenter()', ensAt));
+  assert.ok(/warmSampling/.test(ensBody), '预热期呈现循环续订采样');
+  const genAt = videoSrc.indexOf('_maybeGenerateRifeMid() {');
+  const genBody = videoSrc.slice(genAt, genAt + 2600);
+  assert.ok(/if \(this\._rifeSeeking\) return;/.test(genBody), '生成入口 seek 冻结守卫');
 });
