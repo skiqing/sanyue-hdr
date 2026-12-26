@@ -969,8 +969,12 @@ test('2.2.16 行为：full 静态挂起复用槽位 —— 不生成也按相位
 });
 
 test('2.2.16 源码锚点：静态挂起仅 full 显式开启；发布保留队列与备用输出组', () => {
-  assert.equal((rifeSrc.match(/_noteFullStatic\(skip && _fullStaticMode\(\)\)/g) || []).length, 2,
-    '默认不武装全图挂起（仅 dataset.rifeStaticSkip=full 显式开启）');
+  assert.equal((rifeSrc.match(/_noteFullStatic\(skip && _fullStaticMode\(\)\)/g) || []).length, 1,
+    '默认不武装全图挂起（仅 dataset.rifeStaticSkip=full 显式开启；单相位/多相位共用探针 helper）');
+  assert.ok(/function noteStaticProbe\(rt\)/.test(rifeSrc) && /function finishGpuDone\(rt, wall, timed\)/.test(rifeSrc),
+    '生成完成回调抽公共 helper');
+  assert.equal((rifeSrc.match(/finishGpuDone\(rt, wallClockDone\(device, t0\), timed\)/g) || []).length, 2,
+    'generateMid / generateMids 均走公共完成回调');
   assert.ok(videoSrc.includes('const _RIFE_SLOT_QUEUE_MAX = 12;'), '弹性槽位队列上限常量（容两对 6 相位）');
   assert.ok(videoSrc.includes('const outTexs = this._pickRifeOutTexs(plan.phases.length);'),
     '生成前按待播槽位引用选择输出纹理组');

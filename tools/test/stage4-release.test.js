@@ -153,16 +153,18 @@ const readSrc = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
 test('P2-5：RIFE 帧时探针后台计时（不再每帧 await GPU 完成串行化 busy）', () => {
   const src = readSrc('src/content/rife.js');
-  const at = src.indexOf('async function generateMid');
-  assert.ok(at >= 0, 'rife.js 缺少 generateMid');
+  const at = src.indexOf('function wallClockDone(device, t0)');
+  assert.ok(at >= 0, 'rife.js 缺少共享完成回调 helper');
   const body = src.slice(at, src.indexOf('\nfunction destroy', at));
   assert.ok(!/await device\.queue\.onSubmittedWorkDone/.test(body),
     '不得每帧 await GPU 完成 —— await 把 busy 串行化到 GPU done，取消下一帧输入拷贝的重叠');
   assert.ok(/onSubmittedWorkDone\(\)/.test(body), '完成事件仍被订阅（后台记账）');
-  assert.ok(/done: done\.then\(/.test(body), '返回 done 供调用侧挂探针');
+  assert.ok(/resolveGpuMs\(wall, timed\)\.then\(\(gpuMs\) =>/.test(body), 'done 回调由共享 helper 统一挂接');
   assert.ok(/performance\.now\(\) - t0/.test(body), '「提交→完成」墙钟在完成回调里取');
   assert.ok(body.includes('gpuMs'), '必须回传 gpuMs 给帧时探针');
   assert.ok(!/const timing = rt\.runT/.test(body), 'runT 返回 void，不能依赖它的返回值');
+  assert.equal((body.match(/done: finishGpuDone\(rt, wallClockDone\(device, t0\), timed\)/g) || []).length, 2,
+    '单相位与多相位共用同一后台计时路径');
 });
 
 test('2.1：帧时探针用中位数 + 降级后 5s 恢复探测（抗单帧毛刺）', () => {
@@ -398,7 +400,7 @@ test('P0：ensureRT 按 device+尺寸键控、失败退避、权重缓存、awai
   const src = readSrc('src/content/rife.js');
   assert.ok(/let _rtKey = ''/.test(src) && /let _rtDevice = null/.test(src),
     'rt 必须同时按尺寸与 device 键控（分辨率/设备切换都要重建）');
-  assert.ok(/_initDevice === device && _initKey === key/.test(src), '同键单飞');
+  assert.ok(/for \(const f of _initFlights\) if \(f\.device === device && f\.key === key\) return f\.promise;/.test(src), '同键单飞（_initFlights 唯一事实源）');
   assert.ok(/const INIT_RETRY_MS = 30000;/.test(src) && /_initFailedAt/.test(src), '失败退避 30s');
   assert.ok(/_weightCache\.bin/.test(src), '权重必须缓存（重建不重新 fetch 2.9MB）');
   // await ensureRT 必须在 try 内 —— 否则初始化失败会变成未捕获异常/永久 rejected
@@ -535,8 +537,9 @@ test('静态早退：仅 sparse+direct+refine 生效，非 sparse 不跳（防�
 
 test('静态早退：探针每 2 帧采样（full 模式每次），决策由 rife.js 回灌', () => {
   const src = readSrc('src/content/rife.js');
-  const at = src.indexOf('async function generateMid');
-  const body = src.slice(at, src.indexOf('\nfunction destroy', at));
+  const at = src.indexOf('function wallClockDone(device, t0)');
+  assert.ok(at >= 0, '缺少共享完成回调 helper');
+  const body = src.slice(at, src.indexOf('\nasync function generateMid', at));
   assert.ok(/rt\.pollStatic\(\)/.test(body), '读回 flow 统计');
   assert.ok(/rt\.setStatic\(skip\)/.test(body),
     '统计武装下一 mid（一帧延迟），并受 dataset 逃逸阀约束');
@@ -544,6 +547,8 @@ test('静态早退：探针每 2 帧采样（full 模式每次），决策由 ri
   assert.ok(/_fullStaticMode\(\)/.test(body), 'full 模式每次采样（挂起期间退出要快）');
   assert.ok(body.indexOf('onSubmittedWorkDone') < body.indexOf('pollStatic'),
     '读回挂在完成回调上（mapAsync 自带队列同步）');
+  assert.equal((src.match(/done: finishGpuDone\(rt, wallClockDone\(device, t0\), timed\)/g) || []).length, 2,
+    '单相位与多相位生成共用同一完成回调');
 });
 
 test('P2-4→2.2.28：画质档决定基准系数（1080p 档 >1080 源基准 1080p、720p 档锁 720p，原画直喂）', () => {

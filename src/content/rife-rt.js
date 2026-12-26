@@ -2569,6 +2569,24 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     });
   }
 
+  // 计时提交统一入口：取环形时间戳槽位；槽位全忙时退回普通提交（不计时）。
+  // 编码/提交同步抛错必须归还槽位，否则 4 次后永久退回非计时路径。
+  function timedMutation(fallback, prepare) {
+    const slot = acquireTqSlot();
+    if (!slot) {
+      fallback();
+      return { gpuMs: Promise.resolve(null) };
+    }
+    slot.busy = true;
+    try {
+      prepare(slot);
+    } catch (e) {
+      slot.busy = false;
+      throw e;
+    }
+    return { gpuMs: readTqSlot(slot) };
+  }
+
   // ★ 2.2.2：pass 级 GPU 计时（与 runPair 同一 submit，多两条时间戳/解析命令）
   //   时间戳夹住 RIFE 自己的 compute pass（trunk 起始 → head 结束），随队列入队
   //   执行后读回 —— 只含 RIFE 的 GPU 执行时间，不含队列前序工作（同帧主管线、
@@ -2578,13 +2596,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
   //   由调用方回退墙钟。读回用 4 槽环形 MAP_READ 缓冲，槽位全忙的那一帧直接
   //   退回普通 runPair（不阻塞生成）。
   function runPairTimed(a, b, t, outTex) {
-    let slot = acquireTqSlot();
-    if (!slot) {
-      runPair(a, b, t, outTex);
-      return { gpuMs: Promise.resolve(null) };
-    }
-    slot.busy = true;
-    try {
+    return timedMutation(() => runPair(a, b, t, outTex), (slot) => {
       const enc = device.createCommandEncoder();
       recordTrunk(a, b, enc, { querySet: tqSet, idx: 0 });
       recordHead(t, outTex, enc, { querySet: tqSet, idx: 1 });
@@ -2592,11 +2604,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
       enc.copyBufferToBuffer(tqResolve, 0, slot.buf, 0, 16);
       stats.submits++; stats.pairs++; stats.phases++;
       device.queue.submit([enc.finish()]);
-    } catch (e) {
-      slot.busy = false;   // 编码/提交同步抛错时释放槽位（否则 4 次后永久退回非计时路径）
-      throw e;
-    }
-    return { gpuMs: readTqSlot(slot) };
+    });
   }
 
   // ★ 2.2.8：多相位一次 trunk + 每相位一个 head（t-factored 图 trunk 与 t 无关）。
@@ -2629,19 +2637,9 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
   }
 
   function runPairMultiTimed(a, b, ts, outTexs) {
-    let slot = acquireTqSlot();
-    if (!slot) {
-      runPairMulti(a, b, ts, outTexs);
-      return { gpuMs: Promise.resolve(null) };
-    }
-    slot.busy = true;
-    try {
-      recordMulti(a, b, ts, outTexs, slot, true);
-    } catch (e) {
-      slot.busy = false;
-      throw e;
-    }
-    return { gpuMs: readTqSlot(slot) };
+    return timedMutation(
+      () => runPairMulti(a, b, ts, outTexs),
+      (slot) => recordMulti(a, b, ts, outTexs, slot, true));
   }
 
   convFlush(); // all weight conversions leave in one submit
@@ -2670,34 +2668,37 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
     if (v) { staticStreak++; if (staticStreak >= 2) prevStatic = true; }
     else { staticStreak = 0; prevStatic = false; }
   };
-  async function pollStatic() {
+  // 读回静态探针的 staging 缓冲（[0] max |flow| 位模式，[1] 超阈值样本数）。
+  // map 期间重入直接返回 null；异常路径必须 unmap 并复位 statMapped。
+  async function readStatStage() {
     if (!statBuf || !pStat || statMapped) return null;
     try {
       statMapped = true;
       await statStage.mapAsync(GPUMapMode.READ);
       const u = new Uint32Array(statStage.getMappedRange());
-      const cnt = u[1];
+      const out = { bits: u[0], cnt: u[1] };
       statStage.unmap();
       statMapped = false;
-      // share rule: model noise puts isolated samples over the floor even on
-      // identical frames (~0.5px), real motion lights up a contiguous field.
-      return cnt <= Math.max(4, (W8 * H8) * STATIC_SHARE);
-    } catch (e) { try { statStage.unmap(); } catch {} statMapped = false; return null; }
+      return out;
+    } catch (e) {
+      try { statStage.unmap(); } catch {}
+      statMapped = false;
+      return null;
+    }
+  }
+  // share rule: model noise puts isolated samples over the floor even on
+  // identical frames (~0.5px), real motion lights up a contiguous field.
+  async function pollStatic() {
+    const st = await readStatStage();
+    return st ? st.cnt <= Math.max(4, (W8 * H8) * STATIC_SHARE) : null;
   }
   // raw probe of the last mid (max px + over-threshold sample count) - threshold
   // tuning / diagnostics only. Shares the staging buffer with pollStatic.
   async function pollStaticRaw() {
-    if (!statBuf || !pStat || statMapped) return null;
-    try {
-      statMapped = true;
-      await statStage.mapAsync(GPUMapMode.READ);
-      const u = new Uint32Array(statStage.getMappedRange());
-      const bits = u[0], cnt = u[1];
-      statStage.unmap();
-      statMapped = false;
-      return { maxPx: new Float32Array(new Uint32Array([bits]).buffer)[0],
-        count: cnt, samples: W8 * H8 };
-    } catch (e) { try { statStage.unmap(); } catch {} statMapped = false; return null; }
+    const st = await readStatStage();
+    if (!st) return null;
+    return { maxPx: new Float32Array(new Uint32Array([st.bits]).buffer)[0],
+      count: st.cnt, samples: W8 * H8 };
   }
 
   return { run, runMulti, prepPair, runT, runPair, runPairTimed,
@@ -2900,32 +2901,40 @@ async function tuneConvRB(device, { ci, co, w16, h16, s2ci, shouldStop }) {
     }
     return out;
   };
-  const items = variants.map((v, vi) => ({
-    pipe: pipes[vi],
-    bg: device.createBindGroup({ layout: pipes[vi].getBindGroupLayout(0), entries: [
-      { binding: 0, resource: { buffer: src } },
+  // 候选变体 → 基准条目（绑定组 + 网格维度），主扫描与 s2 扫描共用
+  const makeBenchItems = (list, plist, srcBuf) => list.map((v, vi) => ({
+    pipe: plist[vi],
+    bg: device.createBindGroup({ layout: plist[vi].getBindGroupLayout(0), entries: [
+      { binding: 0, resource: { buffer: srcBuf } },
       { binding: 1, resource: { buffer: (v.w4 || v.v4) ? wgt32 : wgt } },
       { binding: 2, resource: { buffer: bias } }, { binding: 3, resource: { buffer: alpha } },
       { binding: 4, resource: { buffer: dst } }] }),
     dims: [Math.ceil(w16 / (((v.wgx || 8)) * 2)), Math.ceil(h16 / (((v.wgy || 8)) * 2)), co / v.coc],
   }));
+  // 时钟预热：编译期 GPU 空闲，直接测第一组会把低时钟样本算进来
+  const warmClock = async (items) => {
+    const enc = device.createCommandEncoder();
+    const wp = enc.beginComputePass();
+    record(items[0], 48, wp);
+    wp.end();
+    device.queue.submit([enc.finish()]);
+    await device.queue.onSubmittedWorkDone();
+  };
+  // 复测取 min：单次 30-dispatch 采样在 GPU 时钟/电源波动下足以让相邻内核排序翻转
+  const measureTwo = async (items) => {
+    const m1 = await measure(items);
+    if (!m1) return null;
+    const m2 = await measure(items);
+    if (!m2) return null;
+    return m1.map((m, i) => Math.min(m, m2[i]));
+  };
+  const items = makeBenchItems(variants, pipes, src);
   try {
-    // 时钟预热：编译期 GPU 空闲，直接测第一组会把低时钟样本算进来
-    {
-      const enc = device.createCommandEncoder();
-      const wp = enc.beginComputePass();
-      record(items[0], 48, wp);
-      wp.end();
-      device.queue.submit([enc.finish()]);
-      await device.queue.onSubmittedWorkDone();
-    }
-    let msList = await measure(items);
+    await warmClock(items);
+    let msList = await measureTwo(items);
     if (!msList) return null; // shouldStop 中止（已分配缓冲区在 finally 释放）
-    // 2.2.3：复测一轮取 min —— 单次 30-dispatch 采样在 GPU 时钟/电源波动下
+    // 2.2.3：复测一轮取 min（measureTwo 内完成）——
     // 足以让相邻内核排序翻转（实测 v4 16×8 与 8×8 两次选中不同者）。
-    const msList2 = await measure(items);
-    if (!msList2) return null;
-    msList = msList.map((m, i) => Math.min(m, msList2[i]));
     let best = null;
     msList.forEach((ms, vi) => { if (!best || ms < best.ms) best = { ...variants[vi], ms }; });
     // stride-2 sweep (conv0b shape: s2ci -> co, input 2x grid): the winner rides
@@ -2955,33 +2964,13 @@ async function tuneConvRB(device, { ci, co, w16, h16, s2ci, shouldStop }) {
         : wgslConvRBs2(s2ci, co, iw, ih, w16, h16, v)));
       if (!s2p) return null; // s2src 由 finally 释放
       let s2best = null, s2def = null;
-      const s2items = s2v.map((v, vi) => ({
-        pipe: s2p[vi],
-        bg: device.createBindGroup({ layout: s2p[vi].getBindGroupLayout(0), entries: [
-          { binding: 0, resource: { buffer: s2src } },
-          { binding: 1, resource: { buffer: (v.w4 || v.v4) ? wgt32 : wgt } },
-          { binding: 2, resource: { buffer: bias } }, { binding: 3, resource: { buffer: alpha } },
-          { binding: 4, resource: { buffer: dst } }] }),
-        dims: v.v4
-          ? [Math.ceil(w16 / ((v.wgx || 8) * 2)), Math.ceil(h16 / ((v.wgy || 8) * 2)), co / v.coc]
-          : [Math.ceil(w16 / 16), Math.ceil(h16 / 16), co / v.coc],
-      }));
+      const s2items = makeBenchItems(s2v, s2p, s2src);
       // ★ 2.2.5：与主扫描同口径 —— 编译后先热身时钟，全部变体复测一轮取 min。
       //   否则首个变体（incumbent）在冷时钟下被高估，会误选更差的几何
       //   （实测单轮无预热把 8x8/all 误判输给 16x4）。
-      {
-        const enc = device.createCommandEncoder();
-        const wp = enc.beginComputePass();
-        record(s2items[0], 48, wp);
-        wp.end();
-        device.queue.submit([enc.finish()]);
-        await device.queue.onSubmittedWorkDone();
-      }
-      const s2ms1 = await measure(s2items);
-      if (!s2ms1) return null;
-      const s2ms2 = await measure(s2items);
-      if (!s2ms2) return null;
-      const s2ms = s2ms1.map((m, i) => Math.min(m, s2ms2[i]));
+      await warmClock(s2items);
+      const s2ms = await measureTwo(s2items);
+      if (!s2ms) return null;
       s2ms.forEach((ms, vi) => {
         if (vi === 0) s2def = { ...s2v[0], ms }; // the pre-tune default shape
         if (!s2best || ms < s2best.ms) s2best = { ...s2v[vi], ms };

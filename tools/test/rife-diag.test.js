@@ -45,18 +45,32 @@ test('2.2.14（C3）rife-rt：submit 计数覆盖生产路径，多相位单 sub
   const rpBody = rifeRtSrc.slice(rpAt, rifeRtSrc.indexOf('\n  // ★ 2.2.2：pass 级 GPU 计时', rpAt));
   assert.ok(rpBody.includes('stats.submits++; stats.pairs++; stats.phases++;'), 'runPair：一 submit/一对/一相位');
 
+  // 计时提交统一入口：槽位忙时回退普通路径不计数；编码抛错归还槽位
+  const tmAt = rifeRtSrc.indexOf('function timedMutation(fallback, prepare) {');
+  assert.ok(tmAt > 0, '存在计时提交统一入口');
+  const tmBody = rifeRtSrc.slice(tmAt, rifeRtSrc.indexOf('\n  // ★ 2.2.2：pass 级 GPU 计时', tmAt));
+  assert.ok(tmBody.includes('slot.busy = true;') && tmBody.includes('slot.busy = false;'),
+    '统一入口负责占位与异常归还');
+  assert.ok(tmBody.indexOf('fallback();') < tmBody.indexOf('slot.busy = true;'),
+    '无槽位先回退普通提交（不占位、不计数）');
+  assert.ok(tmBody.includes('return { gpuMs: Promise.resolve(null) };'), '回退返回空计时');
+  assert.ok(!tmBody.includes('stats.submits++'), '回退分支不重复计数');
+
   // runPairTimed：计时分支自 submit，补计数；回退分支走 runPair 不重复计
   const rptAt = rifeRtSrc.indexOf('function runPairTimed(a, b, t, outTex) {');
+  assert.ok(rptAt > 0, '存在 runPairTimed');
   const rptBody = rifeRtSrc.slice(rptAt, rifeRtSrc.indexOf('\n  // ★ 2.2.8：多相位一次 trunk', rptAt));
-  const timedFail = rptBody.slice(0, rptBody.indexOf('slot.busy = true;'));
-  assert.ok(!timedFail.includes('stats.submits++'), 'runPairTimed 回退走 runPair 不重复计数');
-  const timedOk = rptBody.slice(rptBody.indexOf('slot.busy = true;'));
-  assert.equal((timedOk.match(/stats\.submits\+\+/g) || []).length, 1, '计时分支只计一次 submit');
-  assert.ok(timedOk.includes('stats.submits++; stats.pairs++; stats.phases++;'));
+  assert.ok(rptBody.includes('timedMutation(() => runPair(a, b, t, outTex),'), '回退走 runPair');
+  assert.equal((rptBody.match(/stats\.submits\+\+/g) || []).length, 1, '计时分支只计一次 submit');
+  assert.ok(rptBody.includes('stats.submits++; stats.pairs++; stats.phases++;'));
+  const rptStats = rptBody.indexOf('stats.submits++');
+  assert.ok(rptStats < rptBody.indexOf('device.queue.submit([enc.finish()]);'), '计数在 submit 之前');
 
   // runPairMultiTimed 的回退调 runPairMulti（不重复计）
   const rmtAt = rifeRtSrc.indexOf('function runPairMultiTimed(a, b, ts, outTexs) {');
-  const rmtBody = rifeRtSrc.slice(rmtAt, rmtAt + 500);
+  const rmtBody = rifeRtSrc.slice(rmtAt, rmtAt + 300);
+  assert.ok(rmtBody.includes('() => runPairMulti(a, b, ts, outTexs)'), '回退走 runPairMulti');
+  assert.ok(rmtBody.includes('recordMulti(a, b, ts, outTexs, slot, true)'), '计时分支复用 recordMulti');
   assert.equal((rmtBody.match(/stats\.submits\+\+/g) || []).length, 0, '多相位 timed 不在外层重复计数');
 
   // prepPair / runT（半速拆分回退路径）各自计数

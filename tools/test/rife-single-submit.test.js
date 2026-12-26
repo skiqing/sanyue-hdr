@@ -63,7 +63,7 @@ test('C1：runPairMulti 与 runPairMultiTimed 不再各自拆多次 submit', () 
   assert.ok(runPairMulti.includes('recordMulti(a, b, ts, outTexs, null, false)'));
   assert.equal((runPairMultiTimed.match(/device\.queue\.submit\(/g) || []).length, 0, 'runPairMultiTimed 不自行 submit');
   assert.ok(runPairMultiTimed.includes('recordMulti(a, b, ts, outTexs, slot, true)'), '计时路径走同一单 submit');
-  assert.ok(runPairMultiTimed.includes('runPairMulti(a, b, ts, outTexs);'), '无时间戳/无槽位时回退合并路径');
+  assert.ok(runPairMultiTimed.includes('() => runPairMulti(a, b, ts, outTexs)'), '无时间戳/无槽位时回退合并路径');
   assert.ok(!/createCommandEncoder\(\)[\s\S]*createCommandEncoder\(\)/.test(runPairMultiTimed), '不再多 encoder 分次录制');
 });
 

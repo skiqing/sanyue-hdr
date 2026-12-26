@@ -11,9 +11,6 @@ let _midTexDevice = null;
 let _midTexW = 0;
 let _midTexH = 0;
 let _f16Supported = false;
-let _initPromise = null;
-let _initKey = '';
-let _initDevice = null;
 let _initFailedAt = 0;
 let _initFailLogged = false;
 let _ctxInvalidated = false;         // ★ 2026-12-22：扩展上下文已失效 → 永久停试
@@ -140,7 +137,7 @@ function adapterTuneKey(device) {
 // 调优结果校验：字段越界或 shared 内存超 16KB 的条目一律判无效并重调 ——
 // 坏条目会让 createRT 的 shader 校验失败，整条 RIFE 链路被迫降级。
 // 与 tuneConvRB / wgslConvRB 的约束保持一致（变体表见 rife-rt.js）。
-function sanitizeConvTune(raw, co, hasSubgroups) {
+function sanitizeConvBase(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const wgx = raw.wgx == null ? 8 : Number(raw.wgx);
   const wgy = raw.wgy == null ? 8 : Number(raw.wgy);
@@ -150,72 +147,92 @@ function sanitizeConvTune(raw, co, hasSubgroups) {
   if ((wgx !== 8 && wgx !== 16) || !wgyOk) return null;
   const slab = Number(raw.slab);
   if (!Number.isInteger(slab) || slab < 1 || slab > 32) return null;
-  let tune;
-  if (raw.v4) {
-    // ★ 第 4 条：v4 内核（对齐 pair staging + vec4 权重）固定 coc=4，不依赖
-    //   subgroups；shared = slab * TH * SP * 4（SP 取加列填充后的最小可行值，
-    //   这里按无填充的保守下界校验；生成器只会用更大的 SP，排布失败会 throw，
-    //   所以另外要求 co%4==0 且 W16 为偶数由 createRT 侧把关）。
-    if (Number(raw.coc) !== 4 || co % 4 !== 0) return null;
-    const th = wgy * 2 + 2;
-    const baseSp = Math.ceil((wgx * 2 + 3) / 2);
-    if (slab * th * baseSp * 4 > 16384) return null;
-    tune = { v4: true, coc: 4, slab };
-    if (wgx !== 8) tune.wgx = wgx;
-    if (wgy !== 8) tune.wgy = wgy;
-  } else {
-    const coc = Number(raw.coc);
-    if (coc !== 4 && coc !== 8 && coc !== 16) return null;
-    if (co % coc !== 0) return null;
-    // 设备不支持 subgroups 时 sg 变体不可用：降级成同参数的普通变体，但必须
-    // 重新验算 shared 内存（sg 省掉权重暂存，非 sg 版本可能装不下 16KB）。
-    const sg = !!raw.sg && hasSubgroups;
-    const w4 = !!raw.w4;
-    const v2 = w4 && !!raw.v2;
-    const ts = (wgx * 2 + 2) * (wgy * 2 + 2);
-    const shared = slab * ts * 2 + (sg ? 0 : coc * slab * 9 * (w4 ? 4 : 2));
-    if (shared > 16384) return null;
-    tune = { coc, slab, sg, w4, v2 };
-    if (wgx !== 8) tune.wgx = wgx;
-    if (wgy !== 8) tune.wgy = wgy;
+  return { wgx, wgy, slab };
+}
+
+function sanitizeV4Base(raw, base, co) {
+  // ★ 第 4 条：v4 内核（对齐 pair staging + vec4 权重）固定 coc=4，不依赖
+  //   subgroups；shared = slab * TH * SP * 4（SP 取加列填充后的最小可行值，
+  //   这里按无填充的保守下界校验；生成器只会用更大的 SP，排布失败会 throw，
+  //   所以另外要求 co%4==0 且 W16 为偶数由 createRT 侧把关）。
+  const { wgx, wgy, slab } = base;
+  if (Number(raw.coc) !== 4 || co % 4 !== 0) return null;
+  const th = wgy * 2 + 2;
+  const baseSp = Math.ceil((wgx * 2 + 3) / 2);
+  if (slab * th * baseSp * 4 > 16384) return null;
+  const tune = { v4: true, coc: 4, slab };
+  if (wgx !== 8) tune.wgx = wgx;
+  if (wgy !== 8) tune.wgy = wgy;
+  return tune;
+}
+
+function sanitizeLegacyBase(raw, base, co, hasSubgroups) {
+  const { wgx, wgy, slab } = base;
+  const coc = Number(raw.coc);
+  if (coc !== 4 && coc !== 8 && coc !== 16) return null;
+  if (co % coc !== 0) return null;
+  // 设备不支持 subgroups 时 sg 变体不可用：降级成同参数的普通变体，但必须
+  // 重新验算 shared 内存（sg 省掉权重暂存，非 sg 版本可能装不下 16KB）。
+  const sg = !!raw.sg && hasSubgroups;
+  const w4 = !!raw.w4;
+  const v2 = w4 && !!raw.v2;
+  const ts = (wgx * 2 + 2) * (wgy * 2 + 2);
+  const shared = slab * ts * 2 + (sg ? 0 : coc * slab * 9 * (w4 ? 4 : 2));
+  if (shared > 16384) return null;
+  const tune = { coc, slab, sg, w4, v2 };
+  if (wgx !== 8) tune.wgx = wgx;
+  if (wgy !== 8) tune.wgy = wgy;
+  return tune;
+}
+
+function sanitizeS2V4(s2r, co) {
+  const s2coc = Number(s2r.coc);
+  const s2slab = Number(s2r.slab);
+  const sx = s2r.wgx == null ? 8 : Number(s2r.wgx);
+  const sy = s2r.wgy == null ? 8 : Number(s2r.wgy);
+  const hoist = s2r.hoist == null ? 'all' : String(s2r.hoist);
+  if (!((s2coc === 4 || s2coc === 8 || s2coc === 16) && co % s2coc === 0
+    && Number.isInteger(s2slab) && s2slab >= 1 && s2slab <= 32
+    && (sx === 4 || sx === 8 || sx === 16) && (sy === 4 || sy === 8 || sy === 16)
+    && sx * sy <= 256
+    && (hoist === 'all' || hoist === 'ky' || hoist === 'tap'))) return null;
+  // ★ 2.2.5：conv0b v4 内核（对齐 pair staging + vec4 权重）。shared 上限
+  //   复算与 rife-rt.js s2V4Shared 同一套排布搜索（本文件不依赖 runtime 加载）。
+  const th = sy * 4 + 1, baseSp = sx * 2 + 1, nt = sx * sy;
+  let act = -1;
+  for (let pad = 0; pad <= 4; pad++) {
+    const sp = baseSp + pad;
+    const groups = Math.floor(nt / sp);
+    if (groups < 1) continue;
+    if (s2slab * th * sp * 4 > 16384) continue;
+    if (groups * sp > act) act = groups * sp;
   }
-  if (raw.s2 && typeof raw.s2 === 'object') {
-    const s2r = raw.s2;
-    if (s2r.v4) {
-      // ★ 2.2.5：conv0b v4 内核（对齐 pair staging + vec4 权重）。shared 上限
-      //   复算与 rife-rt.js s2V4Shared 同一套排布搜索（本文件不依赖 runtime 加载）。
-      const s2coc = Number(s2r.coc);
-      const s2slab = Number(s2r.slab);
-      const sx = s2r.wgx == null ? 8 : Number(s2r.wgx);
-      const sy = s2r.wgy == null ? 8 : Number(s2r.wgy);
-      const hoist = s2r.hoist == null ? 'all' : String(s2r.hoist);
-      if ((s2coc === 4 || s2coc === 8 || s2coc === 16) && co % s2coc === 0
-        && Number.isInteger(s2slab) && s2slab >= 1 && s2slab <= 32
-        && (sx === 4 || sx === 8 || sx === 16) && (sy === 4 || sy === 8 || sy === 16)
-        && sx * sy <= 256
-        && (hoist === 'all' || hoist === 'ky' || hoist === 'tap')) {
-        const th = sy * 4 + 1, baseSp = sx * 2 + 1, nt = sx * sy;
-        let act = -1;
-        for (let pad = 0; pad <= 4; pad++) {
-          const sp = baseSp + pad;
-          const groups = Math.floor(nt / sp);
-          if (groups < 1) continue;
-          if (s2slab * th * sp * 4 > 16384) continue;
-          if (groups * sp > act) act = groups * sp;
-        }
-        if (act > 0) {
-          tune.s2 = { v4: true, coc: s2coc, slab: s2slab, hoist };
-          if (sx !== 8) tune.s2.wgx = sx;
-          if (sy !== 8) tune.s2.wgy = sy;
-        }
-      }
-    } else {
-      const s2coc = Number(s2r.coc);
-      if ((s2coc === 8 || s2coc === 16) && co % s2coc === 0) {
-        tune.s2 = { coc: s2coc, w4: !!s2r.w4 };
-      }
-    }
+  if (!(act > 0)) return null;
+  const tune = { v4: true, coc: s2coc, slab: s2slab, hoist };
+  if (sx !== 8) tune.wgx = sx;
+  if (sy !== 8) tune.wgy = sy;
+  return tune;
+}
+
+function sanitizeS2Tune(s2r, co) {
+  if (!s2r || typeof s2r !== 'object') return null;
+  if (s2r.v4) return sanitizeS2V4(s2r, co);
+  const s2coc = Number(s2r.coc);
+  if ((s2coc === 8 || s2coc === 16) && co % s2coc === 0) {
+    return { coc: s2coc, w4: !!s2r.w4 };
   }
+  return null;
+}
+
+function sanitizeConvTune(raw, co, hasSubgroups) {
+  const base = sanitizeConvBase(raw);
+  if (!base) return null;
+  const tune = raw.v4
+    ? sanitizeV4Base(raw, base, co)
+    : sanitizeLegacyBase(raw, base, co, hasSubgroups);
+  if (!tune) return null;
+  const s2 = sanitizeS2Tune(raw.s2, co);
+  if (s2) tune.s2 = s2;
   return tune;
 }
 
@@ -433,6 +450,34 @@ function prewarm(device, w, h) {
   return false;
 }
 
+// 新 RT 入缓存：剔除同键旧项、换 device 的失效项，超出上限按最旧淘汰；
+// 旧实例在新实例建成后、队列静默后释放（destroy 掉的纹理可能仍被在途
+// submit 引用，Dawn 会报 Destroyed texture used in a submit）。
+function cacheRT(device, key, rt) {
+  const dropped = [];
+  _rtCache = _rtCache.filter((e) => {
+    if (e.device === device && e.key === key) { dropped.push(e); return false; }
+    if (e.device !== device) { dropped.push(e); return false; }
+    return true;
+  });
+  _rtCache.push({ device, key, rt });
+  while (_rtCache.length > RT_CACHE_MAX) dropped.push(_rtCache.shift());
+  _rt = rt;
+  _rtKey = key;
+  _rtDevice = device;
+  _initFailedAt = 0;
+  _initFailLogged = false;
+  for (const old of dropped) {
+    if (!old || !old.rt || old.rt === rt) continue;
+    const oldRt = old.rt;
+    const release = () => { try { oldRt.destroy(); } catch {} };
+    if (old.device === device && device.queue.onSubmittedWorkDone) {
+      device.queue.onSubmittedWorkDone().then(release).catch(release);
+    } else release();
+  }
+  return rt;
+}
+
 async function ensureRT(device, w, h) {
   // ★ 2.2.29：线性光 flow 估计开关（dataset 标志由 video.js 按设置同步）——
   //   线性化改变 trunk 输入分布，RT 管线与调优缓存都按它分叉
@@ -443,13 +488,11 @@ async function ensureRT(device, w, h) {
     _rt = cached; _rtKey = key; _rtDevice = device;
     return cached;
   }
-  if (_initPromise && _initDevice === device && _initKey === key) return _initPromise;
+  // _initFlights 是同键单飞的唯一事实源（不同尺寸可并行）；命中直接复用
   for (const f of _initFlights) if (f.device === device && f.key === key) return f.promise;
   // 失败退避：权重/编译错误不应每帧重试刷屏
   if (initBackedOff()) return null;
 
-  _initKey = key;
-  _initDevice = device;
   const flight = { device, key, promise: null };
   const promise = (async () => {
     try {
@@ -471,31 +514,7 @@ async function ensureRT(device, w, h) {
         convTune: convTune || undefined,
         linearFlow: lin,
       });
-      // 入缓存：剔除同键旧项、换 device 的失效项，超出上限按最旧淘汰
-      const dropped = [];
-      _rtCache = _rtCache.filter((e) => {
-        if (e.device === device && e.key === key) { dropped.push(e); return false; }
-        if (e.device !== device) { dropped.push(e); return false; }
-        return true;
-      });
-      _rtCache.push({ device, key, rt });
-      while (_rtCache.length > RT_CACHE_MAX) dropped.push(_rtCache.shift());
-      _rt = rt;
-      _rtKey = key;
-      _rtDevice = device;
-      _initFailedAt = 0;
-      _initFailLogged = false;
-      // 旧实例在新实例建成后、队列静默后释放（destroy 掉的纹理可能仍被
-      // 在途 submit 引用，Dawn 会报 Destroyed texture used in a submit）。
-      for (const old of dropped) {
-        if (!old || !old.rt || old.rt === rt) continue;
-        const oldRt = old.rt;
-        const release = () => { try { oldRt.destroy(); } catch {} };
-        if (old.device === device && device.queue.onSubmittedWorkDone) {
-          device.queue.onSubmittedWorkDone().then(release).catch(release);
-        } else release();
-      }
-      return rt;
+      return cacheRT(device, key, rt);
     } catch (e) {
       if (_rtKey === key && _rtDevice === device) { _rt = null; _rtKey = ''; _rtDevice = null; }
       // ★ 2026-12-22：扩展已更新/重载 —— 旧页面扩展上下文失效不是 RIFE 故障。
@@ -523,11 +542,9 @@ async function ensureRT(device, w, h) {
   })();
   flight.promise = promise;
   _initFlights.push(flight);
-  _initPromise = promise;
   const finish = () => {
     const i = _initFlights.indexOf(flight);
     if (i >= 0) _initFlights.splice(i, 1);
-    if (_initPromise === promise) _initPromise = null;
   };
   promise.then(finish, finish);
   return promise;
@@ -622,6 +639,40 @@ function staticSkipFrom(st) {
   return st && !staticSkipDisabled();
 }
 
+// 墙钟兜底（无时间戳能力/读回失败时用）：从提交到队列完成经过的墙钟时间。
+function wallClockDone(device, t0) {
+  return (device.queue.onSubmittedWorkDone
+    ? device.queue.onSubmittedWorkDone()
+    : Promise.resolve()).then(() => performance.now() - t0).catch(() => null);
+}
+
+// 静态场景探针：读取上一 mid 的 flow 统计并武装下一 mid 的 refine 跳过判定。
+// 默认每 2 帧采样一次（静态持久、延迟无感）；full 模式每次采样便于快速退出。
+function noteStaticProbe(rt) {
+  if (!rt.pollStatic) return;
+  const sample = _fullStaticMode() || (_staticProbeTick++ & 1) === 0;
+  if (!sample) return;
+  rt.pollStatic().then((st) => {
+    if (st === null) return;
+    const skip = staticSkipFrom(st);
+    rt.setStatic(skip);
+    // ★ 2.2.16：全图挂起只允许 dataset.rifeStaticSkip='full' 显式开启。
+    //   旧实现无条件按 skip 武装 _fullStaticArmed，默认设置下也会在
+    //   静态/静态占比高的画面触发「每 6 帧才生成一次」，而呈现侧仍按
+    //   输出节拍抽槽 —— 槽位耗尽后回退重复源帧，真机表现为周期性顿挫。
+    _noteFullStatic(skip && _fullStaticMode());
+  }).catch(() => {});
+}
+
+// generateMid / generateMids 共用完成回调：解析 pass 级 GPU 时间（不可用回退墙钟）
+// 并在回调里挂静态探针读回（mapAsync 自带队列同步语义，不额外 await）。
+function finishGpuDone(rt, wall, timed) {
+  return resolveGpuMs(wall, timed).then((gpuMs) => {
+    noteStaticProbe(rt);
+    return gpuMs;
+  });
+}
+
 // prepPair + runT（每对帧调用一次 trunk + 一次 head）
 // ★ 2.2.6：outTex 由调用方（每个 VideoRenderer）持有并传入 —— 多视频并存时
 //   各自写自己的 mid 输出纹理，不再共用全局 _midTex 导致互相销毁/覆盖。
@@ -651,35 +702,9 @@ async function generateMid(device, prevTex, currTex, w, h, outTex) {
     //   GPU 完成，取消下一帧输入拷贝与本帧 GPU 工作的重叠。改为后台记账：
     //   探针读回同样挂在完成回调上（mapAsync 自带队列同步语义，无需额外等待）。
     //   设备丢失等异常吞掉 —— gpuMs 传 null，由调用侧探针丢弃。
-    // ★ 2.2.2：墙钟只作无时间戳能力/读回失败时的兜底；done 优先解析为
-    //   pass 级时间戳差值（只含 RIFE 自身 GPU 执行时间，不受队列积压污染）。
-    const wall = (device.queue.onSubmittedWorkDone
-      ? device.queue.onSubmittedWorkDone()
-      : Promise.resolve()).then(() => performance.now() - t0).catch(() => null);
-    const done = resolveGpuMs(wall, timed);
     return {
       mid,
-      done: done.then((gpuMs) => {
-        // 静态场景早退：本 mid 的 flow 统计武装下一 mid 的 refine 链跳过
-        // （静态场景持续存在，决策延迟是稳定的；移动场景 stat≠0 自动走全链路）
-        if (rt.pollStatic) {
-          const sample = _fullStaticMode() || (_staticProbeTick++ & 1) === 0;
-          if (sample) {
-            rt.pollStatic().then((st) => {
-              if (st !== null) {
-                const skip = staticSkipFrom(st);
-                rt.setStatic(skip);
-                // ★ 2.2.16：全图挂起只允许 dataset.rifeStaticSkip='full' 显式开启。
-                //   旧实现无条件按 skip 武装 _fullStaticArmed，默认设置下也会在
-                //   静态/静态占比高的画面触发「每 6 帧才生成一次」，而呈现侧仍按
-                //   输出节拍抽槽 —— 槽位耗尽后回退重复源帧，真机表现为周期性顿挫。
-                _noteFullStatic(skip && _fullStaticMode());
-              }
-            }).catch(() => {});
-          }
-        }
-        return gpuMs;
-      }),
+      done: finishGpuDone(rt, wallClockDone(device, t0), timed),
     };
   } catch (e) {
     console.warn('[HDR Vision] RIFE 生成失败，降级帧混合:', e.message);
@@ -709,31 +734,9 @@ async function generateMids(device, prevTex, currTex, w, h, ts, outTexs) {
     } else {
       throw new Error('rt has no multi-timestep path');
     }
-    const wall = (device.queue.onSubmittedWorkDone
-      ? device.queue.onSubmittedWorkDone()
-      : Promise.resolve()).then(() => performance.now() - t0).catch(() => null);
-    const done = resolveGpuMs(wall, timed);
     return {
       mids: outTexs.slice(0, ts.length),
-      done: done.then((gpuMs) => {
-        if (rt.pollStatic) {
-          const sample = _fullStaticMode() || (_staticProbeTick++ & 1) === 0;
-          if (sample) {
-            rt.pollStatic().then((st) => {
-              if (st !== null) {
-                const skip = staticSkipFrom(st);
-                rt.setStatic(skip);
-                // ★ 2.2.16：全图挂起只允许 dataset.rifeStaticSkip='full' 显式开启。
-                //   旧实现无条件按 skip 武装 _fullStaticArmed，默认设置下也会在
-                //   静态/静态占比高的画面触发「每 6 帧才生成一次」，而呈现侧仍按
-                //   输出节拍抽槽 —— 槽位耗尽后回退重复源帧，真机表现为周期性顿挫。
-                _noteFullStatic(skip && _fullStaticMode());
-              }
-            }).catch(() => {});
-          }
-        }
-        return gpuMs;
-      }),
+      done: finishGpuDone(rt, wallClockDone(device, t0), timed),
     };
   } catch (e) {
     console.warn('[HDR Vision] RIFE 多相位生成失败，降级帧混合:', e.message);
@@ -755,9 +758,6 @@ function destroy() {
   if (_midTex) { try { _midTex.destroy(); } catch {} _midTex = null; }
   _rtKey = '';
   _rtDevice = null;
-  _initPromise = null;
-  _initKey = '';
-  _initDevice = null;
   _initFailedAt = 0;
   _initFailLogged = false;
   _ctxInvalidated = false;          // ★ 2026-12-22：模块销毁/测试复位清失效标记
