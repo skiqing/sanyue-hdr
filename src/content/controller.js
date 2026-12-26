@@ -116,10 +116,14 @@ class HDRController {
     this._deviceGeneration = 0;
     // P2-7 / P1-3：URL 变化时的延时 kick  timers 集中管理
     this._kickTimers = [];
-    // P4-2：页面出现媒体（video / 开启图片增强时的 img）后才启动 GPU
+    // P4-2：页面出现媒体（可播 video / 开启图片增强时的 img）后才启动 GPU
     this._gpuStarting = false;
     this._gpuStartPromise = null;
     this._videoWatch = null;
+    // ★ 2026-12-26：媒体就绪监视的附加状态（媒体事件监听 + 让出后启动的延时器）
+    this._mediaWatchEvents = null;
+    this._mediaWatchHandler = null;
+    this._mediaWatchTimer = null;
   }
 
   async init() {
@@ -254,26 +258,67 @@ class HDRController {
 
   // P4-2：页面上没有视频（也没开图片增强）时先不申请 device、不编译管线。
   // 大多数页面（首页 / 图文 / 列表）根本用不到，冷启动时这笔开销很明显。
+  // ★ 2026-12-26（B 站“播放遇到问题”）：只认「已经可播」的 video（readyState≥2
+  //   且有画面尺寸）。<video> 刚插入 DOM 时播放器还在取流 / 建 MSE / 起解码，
+  //   此时若立刻 requestDevice 并编译主管线（HDR 屏一次编 SDR + rgba16float，
+  //   auto 还会预取另一条取帧路径），会与播放器抢 GPU 进程与 CPU，把首次
+  //   canplay 拖过站点自己的加载超时阈值（B 站 ~15s → 弹“播放遇到问题”）。
+  //   等首帧可播后再启动，播放器的加载判定已经完成，不再受扩展影响。
   _pageNeedsGpu() {
-    if (document.querySelector('video')) return true;
+    try {
+      const videos = document.querySelectorAll ? document.querySelectorAll('video') : [];
+      for (const v of videos) {
+        if (v && v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0) return true;
+      }
+    } catch { /* 非 DOM 环境（单测沙箱）继续看图片分支 */ }
     return !!(this.settings?.enhanceImages && document.querySelector('img'));
   }
 
+  // 等待页面媒体可播：DOM 变化 + 媒体就绪事件（不冒泡，需捕获阶段）双路探测。
   _watchForMedia() {
     if (this._videoWatch || this._destroyed) return;
     const root = document.documentElement || document.body;
     if (!root) return;
-    this._videoWatch = new MutationObserver(() => {
+    const check = () => {
+      this._mediaWatchTimer = null;
+      if (this._destroyed || !this._videoWatch) return;
       if (!this._pageNeedsGpu()) return;
-      this._videoWatch?.disconnect();
-      this._videoWatch = null;
+      this._stopMediaWatch();
       this._startGpu();
-    });
+    };
+    const schedule = () => {
+      if (this._mediaWatchTimer !== null) return;
+      // 让出当前任务：等播放器自己本轮的首帧/事件处理收尾后再启动 GPU
+      this._mediaWatchTimer = setTimeout(check, 0);
+    };
+    const events = ['loadeddata', 'canplay', 'playing', 'resize'];
+    this._videoWatch = new MutationObserver(schedule);
     this._videoWatch.observe(root, { childList: true, subtree: true });
-    this._cleanupFns.push(() => {
-      this._videoWatch?.disconnect();
+    this._mediaWatchEvents = events;
+    this._mediaWatchHandler = schedule;
+    for (const ev of events) {
+      try { document.addEventListener(ev, schedule, true); } catch { /* ignore */ }
+    }
+    this._cleanupFns.push(() => this._stopMediaWatch());
+  }
+
+  // 幂等清掉媒体就绪监视（启动成功 / destroy / cleanup 共用）
+  _stopMediaWatch() {
+    if (this._videoWatch) {
+      try { this._videoWatch.disconnect(); } catch { /* ignore */ }
       this._videoWatch = null;
-    });
+    }
+    if (this._mediaWatchHandler && this._mediaWatchEvents) {
+      for (const ev of this._mediaWatchEvents) {
+        try { document.removeEventListener(ev, this._mediaWatchHandler, true); } catch { /* ignore */ }
+      }
+    }
+    this._mediaWatchEvents = null;
+    this._mediaWatchHandler = null;
+    if (this._mediaWatchTimer !== null) {
+      clearTimeout(this._mediaWatchTimer);
+      this._mediaWatchTimer = null;
+    }
   }
 
   // P0-1：拆掉绑在当前 device 上的渲染器，不碰 device 本身。
@@ -866,7 +911,7 @@ class HDRController {
     // P0-1：标记已销毁，lost 回调不再触发恢复
     this._destroyed = true;
     this._gpuStarting = false;
-    this._videoWatch = null;
+    this._stopMediaWatch();
     // P0-2：逐一移除 _init() 注册的监听并还原 history 补丁
     for (const fn of this._cleanupFns) {
       try { fn(); } catch (e) { console.warn('[HDR Vision] cleanup error:', e); }

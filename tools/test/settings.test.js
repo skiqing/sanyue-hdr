@@ -792,29 +792,71 @@ test('P4-1 行为：shared 只编译首选路径，另一条按需补建', async
   assert.deepEqual(made, ['video/copy/sdr', 'video/external/sdr'], '另一条路径首次请求时才补建');
 });
 
-test('P4-2：没有媒体时不申请 GPU，出现后再启动', () => {
+test('P4-2 / B 站首帧超时：只在可播 video（readyState≥2 且有尺寸）就绪后才启动 GPU', () => {
   const a = content.indexOf('_pageNeedsGpu() {');
   const b = content.indexOf('_watchForMedia() {', a);
   assert.ok(a > 0 && b > a);
   const block = content.slice(a, b).replace('_pageNeedsGpu()', 'function _pageNeedsGpu()');
 
-  const has = new Set();
-  const ctx = { document: { querySelector: (sel) => (has.has(sel) ? {} : null) } };
+  const videos = [];
+  const imgs = [];
+  const ctx = {
+    document: {
+      querySelector: (sel) => (sel === 'img' ? (imgs[0] || null) : (videos[0] || null)),
+      querySelectorAll: (sel) => (sel === 'video' ? videos : []),
+    },
+  };
   ctx.globalThis = ctx;
   vm.createContext(ctx);
   vm.runInContext(block + '\nthis.fn = _pageNeedsGpu;', ctx);
 
-  assert.equal(ctx.fn.call({ settings: { enhanceImages: false } }), false, '无媒体时不该启动 GPU');
-  has.add('video');
-  assert.equal(ctx.fn.call({ settings: { enhanceImages: false } }), true);
-  has.delete('video');
-  has.add('img');
-  assert.equal(ctx.fn.call({ settings: { enhanceImages: false } }), false, '图片增强关闭时 img 不应触发 GPU');
-  assert.equal(ctx.fn.call({ settings: { enhanceImages: true } }), true);
+  const self = { settings: { enhanceImages: false } };
+  assert.equal(ctx.fn.call(self), false, '无媒体时不启动 GPU');
+  videos.push({ readyState: 1, videoWidth: 0, videoHeight: 0 });
+  assert.equal(ctx.fn.call(self), false, 'video 仅插入 DOM 未到 HAVE_CURRENT_DATA 时不得启动（避免与播放器取流/解码抢资源）');
+  videos[0] = { readyState: 2, videoWidth: 0, videoHeight: 0 };
+  assert.equal(ctx.fn.call(self), false, '没有画面尺寸（纯音频）不启动');
+  videos[0] = { readyState: 2, videoWidth: 1920, videoHeight: 1080 };
+  assert.equal(ctx.fn.call(self), true, '可播首帧就绪后才放行');
+  videos.length = 0;
+  imgs.push({});
+  assert.equal(ctx.fn.call(self), false, '图片增强关闭时 img 不应触发 GPU');
+  assert.equal(ctx.fn.call({ settings: { enhanceImages: true } }), true, '图片增强开启时 img 仍触发');
 
   assert.ok(content.includes('await this._startGpu()'), '初始化应统一走 _startGpu');
   assert.ok(content.includes('if (this._destroyed || this._recovering) return;'), '_startGpu 需幂等且不与恢复流程并发');
-  assert.ok(content.includes("this._cleanupFns.push(() => {\n      this._videoWatch?.disconnect();"));
+  assert.ok(content.includes("this._cleanupFns.push(() => this._stopMediaWatch());"), '监视器清理统一走 _stopMediaWatch');
+  assert.ok(/document\.addEventListener\(ev, schedule, true\)/.test(content), '媒体就绪事件在捕获阶段监听');
+  const ctrlSrc = read('src/content/controller.js');
+  const dAt = ctrlSrc.indexOf('  destroy() {');
+  assert.ok(dAt > 0 && ctrlSrc.slice(dAt, dAt + 500).includes('this._stopMediaWatch();'), 'destroy 需清掉媒体就绪监听');
+});
+
+test('B 站首帧超时行为：video 未可播时 _startGpu 不申请 adapter；就绪事件到达后才启动', async () => {
+  let adapterRequests = 0;
+  const h = loadControllerHarness(async (adapter) => { adapterRequests++; return adapter; });
+  const c = new h.Ctrl();
+  c.settings = { enabled: true, enhanceImages: false, outputGain: 1 };
+  h.ctx.__doc.state.videos = [{ readyState: 0, videoWidth: 0, videoHeight: 0 }];
+
+  await c._startGpu();
+  assert.equal(adapterRequests, 0, '页面只有未就绪的 video 时不得抢跑申请 GPU');
+  assert.equal(c.device, null);
+  assert.ok(c._videoWatch, '应挂上 DOM 变化与媒体就绪监听');
+  assert.ok((h.ctx.__doc.listeners.canplay || []).length === 1, '应监听 canplay 等媒体就绪事件');
+
+  // 模拟播放器完成首帧解码：canplay 到达 → 让出当前任务后再启动 GPU
+  h.ctx.__doc.state.videos = [{ readyState: 2, videoWidth: 1280, videoHeight: 720 }];
+  h.ctx.__doc.listeners.canplay[0]({ type: 'canplay' });
+  assert.equal(adapterRequests, 0, '事件当轮先让出，不在播放器事件处理中间抢资源');
+  h.advance(0);
+  assert.ok(c._gpuStartPromise, '让出后触发 GPU 启动');
+  await c._gpuStartPromise;
+  assert.equal(adapterRequests, 1);
+  assert.ok(c.device && c.videoManager, 'device 与 manager 已建立');
+  assert.equal(c._videoWatch, null, '启动后撤掉媒体就绪监视');
+  assert.equal((h.ctx.__doc.listeners.canplay || []).length, 0, '撤掉媒体事件监听');
+  assert.equal(c._mediaWatchTimer, null, '无残留延时器');
 });
 
 test('1.2.16：分层子项随层数置灰，文案与当前实现一致', () => {
@@ -1025,6 +1067,15 @@ function loadControllerHarness(adapterBehaviour, opts) {
   const VideoManager = managerClass('video');
   const ImageManager = managerClass('image');
 
+  // 页面必须有可播 video（readyState≥2 且有画面尺寸），_pageNeedsGpu() 才放行
+  // （否则只会挂媒体就绪监听、不启动 GPU）
+  const docState = { videos: [{ readyState: 2, videoWidth: 640, videoHeight: 360 }] };
+  const docListeners = {};
+  class FakeMutationObserver {
+    constructor(cb) { this.cb = cb; }
+    observe() {}
+    disconnect() {}
+  }
   const ctx = {
     console,
     Promise,
@@ -1046,8 +1097,20 @@ function loadControllerHarness(adapterBehaviour, opts) {
     setTimeout: setTimeoutStub,
     clearTimeout: clearTimeoutStub,
     performance: { now: () => clock },
-    // 页面必须有 video，_pageNeedsGpu() 才会放行（否则只会挂监听不启动 GPU）
-    document: { querySelector: () => ({}) },
+    MutationObserver: FakeMutationObserver,
+    document: {
+      documentElement: {},
+      body: {},
+      querySelector: () => ({}),
+      querySelectorAll: (sel) => (sel === 'video' ? docState.videos : []),
+      addEventListener: (type, fn) => { (docListeners[type] || (docListeners[type] = [])).push(fn); },
+      removeEventListener: (type, fn) => {
+        const list = docListeners[type] || [];
+        const i = list.indexOf(fn);
+        if (i >= 0) list.splice(i, 1);
+      },
+    },
+    __doc: { state: docState, listeners: docListeners },
     navigator: {
       gpu: {
         requestAdapter: async () => adapterBehaviour({
