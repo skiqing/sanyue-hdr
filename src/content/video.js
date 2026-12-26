@@ -417,6 +417,7 @@ class VideoRenderer {
     this._rifeSeeking = false;        // ★ 2026-12-25：seek 进行中（seeking→seeked 之间冻结槽位/生成）
     this._rifeSeekingAt = 0;          // ★ 2026-12-25：seeking 事件时刻（超时兜底基准）
     this._rifeSeekingDrawAt = 0;      // ★ 2026-12-25：seek 冻结画面上次重绘时刻（200ms 节流）
+    this._rifeSeekingTex = null;      // ★ 2026-12-26：seek 开始时钉住的冻结帧（实际已上屏的帧，防起拖跳帧）
     this._rifeResumeGraceUntil = 0;   // 恢复宽限截止（宽限内空槽不计 miss 事件）
     this._rifeRateTargetKey = '';     // 倍速目标日志去重键
     this._rifeActualSrcHeld = 0;      // ★ 2026-12-23（P0-A）：浏览器丢帧时采用的实测源帧到达率（0=用理论壁钟值）
@@ -659,18 +660,41 @@ class VideoRenderer {
     this._onEnded = () => { this._onPause(); };
     // ★ 2026-12-25（seek 抖动）：seeking 先到 —— 立即冻结呈现/生成并清决策窗口。
     //   播放中拖动进度条期间不再继续播放/抽取旧位置槽位与生成跨 seek 的 mid。
+    // ★ 2026-12-26（起拖更抖根因）：冻结基准必须是「此刻已上屏的帧」而不是 _rifeMidTex：
+    //   _rifeMidTex 是最新完成生成的 mid，可能还在队列/lead 之后未上屏（或属于在途生成）。
+    //   旧实现在 seeking 当拍 _requestRepaint -> _drawOnce 走 _rifeFrameTexForDraw 取
+    //   _rifeMidTex，且冻结循环也优先 _rifeMidTex：起拖瞬间画面前跳一帧再冻住；拖动中
+    //   在途生成 .then 还会改写 _rifeMidTex，200ms 重绘再次跳变。这里：
+    //   ① 钉住 _rifeSeekingTex（播放中=最后实际绘制的帧；暂停中=暂停定格帧）；
+    //   ② 递增 epoch 作废在途生成（旧位置的 mid 不再落地）；
+    //   ③ 连续 seeking 事件只刷新超时基准，不重复清窗口/换钉帧；
+    //   ④ 不再 _requestRepaint（画布上本来就是该帧，避免自由重绘取到 _rifeMidTex）。
     this._onSeeking = () => {
+      const nowS = this._rifeNowMs();
+      if (this._rifeSeeking) {
+        this._rifeSeekingAt = nowS;   // 持续拖动：刷新超时基准，冻结帧/窗口保持不变
+        return;
+      }
+      const pausedS = !this.video || this.video.paused || this.video.ended;
+      const prevS = (this._rifeHasPrev && this._rifePrevTex) ? this._rifePrevTex : null;
+      this._rifeSeekingTex = pausedS
+        ? (typeof this._rifePausedFreezeTex === 'function'
+          ? this._rifePausedFreezeTex() : (this._rifeMidTex || prevS))
+        : (this._rifeLastShownTex || this._rifeMidTex || prevS);
       this._rifeSeeking = true;
-      this._rifeSeekingAt = this._rifeNowMs();
+      this._rifeSeekingAt = nowS;
       this._rifeSeekingDrawAt = 0;
       this._rifeResumePending = true;
+      this._rifeEpoch = (this._rifeEpoch || 0) + 1;   // 作废在途生成（不写回 _rifeMidTex）
+      this._rifeGenPending = false;
       this._resetRifeDecisionWindows();
-      this._requestRepaint();
+      this._resetMediaFpsSampling();
     };
     this._onSeeked = () => {
       this._rifeSeeking = false;        // seek 完成：解除呈现/生成冻结
       this._rifeSeekingAt = 0;
       this._rifeSeekingDrawAt = 0;
+      this._rifeSeekingTex = null;
       this._rifeResumePending = true;   // seek 同样是画面不连续
       // ★ 2026-12-25（腾讯视频问题 2）：seek 空档不是性能压力 —— 清决策窗口（与 _onPlay 对齐，
       //   避免拖动产生的一次性空档 miss 进入 3s 健康窗误降档），并给 seek 专用短宽限
@@ -2508,9 +2532,12 @@ class VideoRenderer {
       this._rifePairReady = false;
       this._rifeLastShownTex = null;   // ★ 2.2.36（P0-B）：重排后旧帧不再作为 hold 基准
       // ★ 2026-12-25（起播/seek 抖动）：目标重排 = 不连续点 —— 清空的队列由实时源帧宽限兜底
-      //   不计 miss，并让下一对重新拿到启动 lead（首批 mid 有生成提前量），避免重排瞬间顿挫
+      //   不计 miss，避免重排瞬间被记账成缺席事件。
+      // ★ 2026-12-26（起播刚开始更抖根因）：重排不再重置启动 lead —— 起播初期
+      //   _srcFps/_presentFps 收敛可能连续触发 mEff 重排，每次都发 2 槽 live-source lead
+      //   （24/30fps 实时源在 60Hz 上就是 3:2 顿挫）并推迟首批 mid 上屏。启动提前量只由
+      //   连续性重建/seek（_resetRifeTimePlan）发放。
       this._rifeResumeGraceUntil = this._rifeNowMs() + _RIFE_RESUME_GRACE_MS;
-      this._rifeTimeLeadPending = true;
     }
     this._rifeOutFps = out;
     this._rifeOutPeriod = 1000 / out;
@@ -2574,7 +2601,23 @@ class VideoRenderer {
     if (buf.length > 15) buf.shift();
     if (buf.length < 5) return;
     const sorted = buf.slice().sort((a, b) => a - b);
-    const med = sorted[Math.floor(sorted.length / 2)];
+    // ★ 2026-12-26（起播刚开始更抖根因）：呈现帧率原取中位数 —— 起播/换源瞬间页面
+    //   布局、解码、管线初始化会让前几个 rAF 间隔被拉长（30–60ms）；5 个样本里只要 3 个
+    //   被拉长，中位就落到 ~30ms → 吸附成 30fps。跟随刷新率时上限被压到 30：30fps 源
+    //   直接命中 _rifeFpsCapGate 自动关闭并清预热；24/25fps 源目标被钳成 30/33fps →
+    //   重排；随后采样窗口修回 60fps 又恢复重来 —— 起播前 0.2–0.5s 反复「关/重排→重建」。
+    //   口径：先取下四分位 q1 作为「未被卡顿污染」的基准，再丢弃 > q1×1.5 的拉长样本
+    //   （启动卡顿/偶发掉帧只会把间隔拉大），取保留样本的中位换算帧率；样本 <10 且
+    //   窗口内 max 明显超出 q1 时先不发布，等攒够样本再定值。
+    const q1 = sorted[Math.floor((sorted.length - 1) * 0.25)];
+    if (!(q1 >= 2)) return;
+    if (buf.length < 10 && sorted[sorted.length - 1] > q1 * 1.8) return;
+    const good = [];
+    for (const x of sorted) {
+      if (x > q1 * 1.5) break;
+      good.push(x);
+    }
+    const med = good[Math.floor((good.length - 1) * 0.5)];
     if (!(med >= 2)) return;
     let fps = Math.max(20, Math.min(360, 1000 / med));
     // 吸附到常见标称刷新率（±3%）：60Hz 屏实测中位 16.69ms → 59.9fps → 60fps
@@ -2619,6 +2662,7 @@ class VideoRenderer {
     this._rifeSeeking = false;
     this._rifeSeekingAt = 0;
     this._rifeSeekingDrawAt = 0;
+    this._rifeSeekingTex = null;
     this._rifeResumePending = true;
     this._rifeResumeGraceUntil = t + _RIFE_RESUME_GRACE_MS;
     return false;
@@ -2801,6 +2845,7 @@ class VideoRenderer {
     this._rifeSeeking = false;          // ★ 2026-12-25：隐藏/停摆挂起同时解除 seek 冻结
     this._rifeSeekingAt = 0;
     this._rifeSeekingDrawAt = 0;
+    this._rifeSeekingTex = null;
     this._rifeResumePending = true;
     this._resetRifePairContinuity();
     this._resetRifeDecisionWindows();
@@ -2825,6 +2870,7 @@ class VideoRenderer {
     this._rifeSeeking = false;
     this._rifeSeekingAt = 0;
     this._rifeSeekingDrawAt = 0;
+    this._rifeSeekingTex = null;
     this._rifeResumePending = true;
     this._resetRifeDecisionWindows();
     if (this._rifeWarming) this._rifeWarmingAt = now;
@@ -3504,6 +3550,8 @@ class VideoRenderer {
     if (this.video && this.video.paused) {
       // 暂停定格：优先最后 mid（= 暂停瞬间插值画面），没有则退回 prev 源帧。
       // 绝不返回 null 走实时路径 —— 暂停帧的 external texture 失效会画黑。
+      // ★ 2026-12-26：seek 冻结中（拖动中途暂停）用钉住的已上屏帧，避免切回 mid 跳帧
+      if (this._rifeSeeking && this._rifeSeekingTex) return this._rifeSeekingTex;
       return this._rifeMidTex || ((this._rifeHasPrev && this._rifePrevTex) ? this._rifePrevTex : null);
     }
     return this._rifeMidTex || this._rifeDrawTex || null;
@@ -3640,7 +3688,8 @@ class VideoRenderer {
     if (!v || (!v.paused && !v.ended)) return;
     if (typeof document !== 'undefined' && document.hidden) return;
     if (!this._rifePresentActive()) return;
-    const tex = this._rifePausedFreezeTex();
+    const tex = (this._rifeSeeking && this._rifeSeekingTex)
+      ? this._rifeSeekingTex : this._rifePausedFreezeTex();
     if (!tex) return;
     this._rifePausedDraws = (this._rifePausedDraws || 0) + 1;
     this._rifePausedDrawAt = performance.now();
@@ -3749,7 +3798,9 @@ class VideoRenderer {
     //   旧实现在整个拖动过程中继续按 60Hz 抽旧位置槽位，seeked 后到新帧到达前还继续播旧槽。
     if (this._rifeSeeking) {
       if (!this._rifeSeekingDrawAt || now - this._rifeSeekingDrawAt >= 200) {
-        const tex = this._rifeMidTex || this._rifeLastShownTex
+        // ★ 2026-12-26：优先用起拖时钉住的帧（_rifeSeekingTex = 已上屏帧），
+        //   无钉帧才退回 lastShown/mid/prev（旧顺序先取 mid 会把未上屏的生成帧画出来）
+        const tex = this._rifeSeekingTex || this._rifeLastShownTex || this._rifeMidTex
           || ((this._rifeHasPrev && this._rifePrevTex) ? this._rifePrevTex : null);
         if (tex) {
           this._rifeSeekingDrawAt = now;
@@ -5980,6 +6031,7 @@ class VideoRenderer {
     this._rifeSeeking = false;          // ★ 2026-12-25：seek 冻结态随状态重置作废
     this._rifeSeekingAt = 0;
     this._rifeSeekingDrawAt = 0;
+    this._rifeSeekingTex = null;
     this._mediaDtRef = 0;
     this._dtSmallRejects = 0;
     this._rifeLoopTickAt = 0;
@@ -6334,6 +6386,7 @@ class VideoRenderer {
     this._rifeSeeking = false;          // ★ 2026-12-25：换源解除 seek 冻结（旧源的 seeking 不再延续）
     this._rifeSeekingAt = 0;
     this._rifeSeekingDrawAt = 0;
+    this._rifeSeekingTex = null;
     this._resetFailureTracker();
     this._resetMediaFpsSampling();      // ★ 2026-12-25：新源首帧只作基线，旧源 mediaTime 样本作废
     this._rifeResumePending = true;
@@ -6890,6 +6943,7 @@ class VideoRenderer {
     this._rifeSeeking = false;
     this._rifeSeekingAt = 0;
     this._rifeSeekingDrawAt = 0;
+    this._rifeSeekingTex = null;
     this._mediaDtRef = 0;
     this._dtSmallRejects = 0;
     this._rifeResumeGraceUntil = 0;
