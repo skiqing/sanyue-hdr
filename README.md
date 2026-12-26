@@ -148,16 +148,6 @@ npm run rife:tune      # RIFE 卷积内核自动调优门禁（首次调优/缓�
 
 完全本地运行，不收集、不上传任何数据。详见 [隐私政策](https://skiqing.github.io/sanyue-hdr/privacy-policy.html)。
 
-## 赞助
-
-卅月 HDR **永久免费使用**，全部功能开放、没有付费墙。如果这个扩展让你看到了更舒服的 HDR 画面，欢迎扫码赞赏支持开发，完全自愿、金额随意。
-
-<img src="docs/sponsor/alipay.png" alt="支付宝赞赏码" width="260">
-
-支付宝「扫一扫」扫码 · 完全自愿，不影响任何功能
-
-插件页面里也能赞赏：扩展弹窗（点击浏览器工具栏图标打开）右上角的 **♥ 赞赏** 徽章，点开即可在扩展内直接显示同一张支付宝赞赏码。
-
 ## 许可与版权
 
 Copyright © 2026 卅月 · 版权所有（All Rights Reserved）
