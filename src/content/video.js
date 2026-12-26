@@ -3154,18 +3154,27 @@ class VideoRenderer {
     if (!(span > 0) || span > _RIFE_TIME_MAX_SPAN) return null;
     const pm = rate / out;
     if (!(pm > 0)) return null;
-    const eps = Math.min(span * 0.02, pm * 0.05);
     const tol = Math.max(1e-4, pm * 0.02);
     let g = this._rifeOutAnchorMt || 0;
     if (!(g > 0)) g = tA;
-    // 跳过已过期/落回起点的网格点（浮点误差/重置后残留）
+    // ★ 2026-12-26（首次播放 60fps 掉到 30fps → 缺席降档/原画档 starve，刷新重放才正常）：
+    //   原实现把边界处网格点切成三段：mid 只收 g < tB - eps、source 只收 |g - tB| <= tol
+    //   （tol ≈ 0.33ms < eps ≈ 0.67ms），夹在两者之间的网格点既不进 mid 也不进 source，
+    //   被静默吞掉；且跳过起点用 tA + eps 也会吞掉紧随上一对边界的网格点。
+    //   源帧率非整数倍（B 站 29.97/29.984fps 源 → 60fps 输出：每对 2.001 个槽位）时，
+    //   网格与真实时间戳每对漂移 ~0.03ms，约 0.3–1s 后必有一个点落进夹缝 → 该对只剩
+    //   1 个槽位 → 呈现侧每两拍缺席一拍（60fps 掉到 30fps 顿挫，3s 内 3 段缺席立刻
+    //   触发自适应降档重调 6s / 原画档直接 starve 停插帧）。随后每档/每次启用复现，
+    //   只有缓存调优后二次播放才「正常」。现在统一边界：past 仅跳过 g <= tA（浮点误差），
+    //   g 落在 [tB - tol, tB + tol] 一律输出真实源帧 B 槽（偏差 ≤ tol ≈ 0.33ms），
+    //   g 略晚于 tB 的点留给下一对作近 A 相位 mid —— 绝不丢网格点，槽率恒定 = out。
     let skipped = 0;
-    while (g <= tA + eps && skipped++ < 64) g += pm;
+    while (g <= tA + 1e-9 && skipped++ < 64) g += pm;
     if (!(g > tA)) g = tA + pm;
     const entries = [];
     const phases = [];
     let guard = 0;
-    while (g < tB - eps && guard++ < 32) {
+    while (g < tB - tol && guard++ < 32) {
       if (phases.length < _RIFE_MAX_PHASES) {
         const phase = (g - tA) / span;
         if (phase > 0 && phase < 1) {
@@ -3175,8 +3184,8 @@ class VideoRenderer {
       }
       g += pm;
     }
-    // 网格点命中 tB（±tol）→ 用真实源帧 B 作槽；否则锚点留给下一对
-    if (g >= tB - tol && g <= tB + tol) {
+    // 网格点命中 tB（±tol，含略早于 tB 的边界点）→ 用真实源帧 B 作槽；否则锚点留给下一对
+    if (g <= tB + tol) {
       entries.push({ type: 'source' });
       g += pm;
     }

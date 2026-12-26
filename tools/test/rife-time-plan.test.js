@@ -274,6 +274,43 @@ test('grid invariant: variable dm sequence -> slot times strictly uniform (Pm=ra
   for (const p of seq) assert.ok(p.entries.length >= 1 && p.entries.length <= 6);
 });
 
+test('non-integer source fps (B站 29.984 / 29.97 / 23.976 -> 60): boundary grid point is never dropped', () => {
+  const R = loadRuntime();
+  const proto = R.VideoRenderer.prototype;
+  for (const span of [1 / 29.984, 1 / 29.97, 1 / 23.976]) {
+    const out = 60, rate = 1, pm = rate / out;
+    const tol = Math.max(1e-4, pm * 0.02);
+    const stub = makeStub(R);
+    stub._rifeOutAnchorMt = 0;
+    const seq = [];
+    let t = 0;
+    const n = 400;
+    for (let i = 0; i < n; i++) {
+      const p = proto._planRifePairByTime.call(stub, t, t + span, out, rate);
+      seq.push(Object.assign({ tA: t, tB: t + span }, p));
+      stub._rifeOutAnchorMt = p.nextAnchor;
+      t += span;
+    }
+    // 旧实现：网格点落在 (tB - eps, tB - tol) 夹缝时既不进 mid 也不进 source 被静默吞掉；
+    // 29.984fps 在第 18 对后每对只剩 1 个 mid → 呈现侧每 2 拍缺席 1 拍（60→30fps）。
+    assert.equal(seq[18].entries.length >= 2, true,
+      '29.984 第 18 对不得退化到单槽：' + JSON.stringify(seq[18].entries));
+    const minPer = Math.min(...seq.map((p) => p.entries.length));
+    assert.ok(minPer >= Math.floor(span / pm), 'no pair loses a slot, min=' + minPer);
+    const total = seq.reduce((a, p) => a + p.entries.length, 0);
+    const expectSlots = t / pm;
+    assert.ok(Math.abs(total - expectSlots) <= 2,
+      'slot rate conserved: ' + total + ' vs ' + expectSlots.toFixed(2));
+    // 相邻槽位仍均匀：偏差不超过边界吸附容差 tol
+    const times = slotTimes(seq);
+    let maxDev = 0;
+    for (let i = 1; i < times.length; i++) {
+      maxDev = Math.max(maxDev, Math.abs(times[i] - times[i - 1] - pm));
+    }
+    assert.ok(maxDev <= tol + 1e-6, 'adjacent slot spacing within Pm+tol, got ' + maxDev);
+  }
+});
+
 test('equivalence: constant dm -> _planRifePairByTime matches _planRifePair for 1.6, 1.5, 4/3, 2, 2.667', () => {
   const R = loadRuntime();
   const cases = [
