@@ -472,8 +472,8 @@ test('2.2.13（C2）：RIFE 输入拷贝改 GPU 重采样（去 2D canvas 中转
   // 重采样 shader 两变体
   assert.ok(shaderSrc.includes("const rifeInputShaderCode = rifeInputShaderBody(\n  'texture_external',\n  'textureSampleBaseClampToEdge(rifeSourceTexture, rifeSourceSampler, srcUv)'"),
     'external 变体用 texture_external + textureSampleBaseClampToEdge');
-  assert.ok(shaderSrc.includes("const rifeInputShaderCopy = rifeInputShaderBody(\n  'texture_2d<f32>',\n  'textureSample(rifeSourceTexture, rifeSourceSampler, srcUv)'"),
-    'copy 变体用 texture_2d + textureSample');
+  assert.ok(shaderSrc.includes("const rifeInputShaderCopy = rifeInputShaderBody(\n  'texture_2d<f32>',\n  'textureSampleLevel(rifeSourceTexture, rifeSourceSampler, srcUv, 0.0)'"),
+    'copy 变体用 texture_2d + textureSampleLevel（显式 LOD）');
   assert.ok(!/drawImage\(this\.video/.test(body), '输入拷贝路径无 drawImage');
 });
 

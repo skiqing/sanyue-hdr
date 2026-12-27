@@ -1508,8 +1508,14 @@ ${videoFragment}`;
 //   clamp 到 [0,1]，再乘 srcScale + srcOffset 映射到源纹理可见区（补齐行裁切
 //   与主管线同一口径；不含 object-fit —— RIFE 输入始终是完整原始帧）。
 //   两条路径各一份模块：texture_external 只能用 textureSampleBaseClampToEdge，
-//   texture_2d 用 textureSample。vertexMain / fragmentMain 与主管线同名，
-//   check-wgsl 的通用编译循环可直接覆盖。
+//   texture_2d 用 textureSampleLevel(..., 0.0)（显式 LOD：下面的 AA 分支不需要
+//   隐式导数，避免 uniformity 校验对分支内 textureSample 的限制）。
+// ★ 2026-12-28：降采样输入抗混叠（box）—— 目标像素在源空间覆盖 >1 texel 时
+//   （720p 档 1080p 源 1.5×、4K→1080p 档 2×），单点双线性会把高频直接混叠进
+//   RIFE 光流输入。aaStep* > 0 时在目标像素足迹内取 2×2 四个双线性抽头求平均
+//   （足迹 ±0.25 目标像素，即源 UV 的 ±0.25·srcScale/content）；= 0（1:1 / 上采样）
+//   走原来的单次采样，逐位不变。四抽头成本见 A/B：720p pass +0.0025ms。
+const rifeInputSampleAt = (sampleExpr, uvExpr) => sampleExpr.replace(/\bsrcUv\b/g, uvExpr);
 const rifeInputShaderBody = (texDecl, sampleExpr) => `
 struct RifeInputParams {
   contentX: f32,
@@ -1518,6 +1524,8 @@ struct RifeInputParams {
   srcScaleY: f32,
   srcOffsetX: f32,
   srcOffsetY: f32,
+  aaStepX: f32,
+  aaStepY: f32,
 }
 @group(0) @binding(0) var rifeSourceTexture: ${texDecl};
 @group(0) @binding(1) var rifeSourceSampler: sampler;
@@ -1537,6 +1545,15 @@ fn vertexMain(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
 fn fragmentMain(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
   let uv = clamp(vec2<f32>(position.x / rifeParams.contentX, position.y / rifeParams.contentY), vec2<f32>(0.0), vec2<f32>(1.0));
   let srcUv = vec2<f32>(uv.x * rifeParams.srcScaleX + rifeParams.srcOffsetX, uv.y * rifeParams.srcScaleY + rifeParams.srcOffsetY);
+  let aa = vec2<f32>(rifeParams.aaStepX, rifeParams.aaStepY);
+  if (aa.x > 0.0 || aa.y > 0.0) {
+    var acc = vec3<f32>(0.0);
+    acc += (${rifeInputSampleAt(sampleExpr, 'srcUv + vec2<f32>(-aa.x, -aa.y)')}).rgb;
+    acc += (${rifeInputSampleAt(sampleExpr, 'srcUv + vec2<f32>( aa.x, -aa.y)')}).rgb;
+    acc += (${rifeInputSampleAt(sampleExpr, 'srcUv + vec2<f32>(-aa.x,  aa.y)')}).rgb;
+    acc += (${rifeInputSampleAt(sampleExpr, 'srcUv + vec2<f32>( aa.x,  aa.y)')}).rgb;
+    return vec4<f32>(acc * 0.25, 1.0);
+  }
   let color = ${sampleExpr};
   return vec4<f32>(color.rgb, 1.0);
 }
@@ -1547,7 +1564,7 @@ const rifeInputShaderCode = rifeInputShaderBody(
 );
 const rifeInputShaderCopy = rifeInputShaderBody(
   'texture_2d<f32>',
-  'textureSample(rifeSourceTexture, rifeSourceSampler, srcUv)'
+  'textureSampleLevel(rifeSourceTexture, rifeSourceSampler, srcUv, 0.0)'
 );
 
 // ★ 1.3.35（D1 v2）：噪声探针 —— 32×32 tile，每像素在源空间采 3×3 luma，

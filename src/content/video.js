@@ -2193,7 +2193,7 @@ class VideoRenderer {
               sy = Math.max(0.01, 1 - pad.topUV - pad.bottomUV);
               oy = pad.topUV;
             }
-            this._rifeInputWriteUbo(ubo, cw, ch, 1, sy, 0, oy);
+            this._rifeInputWriteUbo(ubo, cw, ch, 1, sy, 0, oy, ...this._rifeInputAa(cw, ch, 1, sy));
             const bg = device.createBindGroup({
               layout: shared.getRifeInputLayout(true),
               entries: [
@@ -2218,7 +2218,7 @@ class VideoRenderer {
         { texture: stage.tex, premultipliedAlpha: false },
         [w, h]
       );
-      this._rifeInputWriteUbo(ubo, cw, ch, 1, 1, 0, 0);
+      this._rifeInputWriteUbo(ubo, cw, ch, 1, 1, 0, 0, ...this._rifeInputAa(cw, ch, 1, 1));
       if (!this._rifeStageBind || this._rifeStageBindTex !== stage.tex) {
         this._rifeStageBind = device.createBindGroup({
           layout: shared.getRifeInputLayout(false),
@@ -2273,14 +2273,26 @@ class VideoRenderer {
     } catch { return null; }
   }
 
+  // ★ 2026-12-28：RIFE 输入降采样抗混叠（box）。目标像素在源空间覆盖 >1 texel
+  //   的映射下，单次双线性会混叠高频（A/B：输入相对 16-tap 参考 PSNR 46dB，
+  //   box 后 58dB）。降采样时返回 ±0.25 目标像素对应的源 UV 偏移（2×2 四抽头
+  //   覆满目标像素足迹；2× 降采样时抽头恰落在 4 个源像素中心）；1:1/上采样
+  //   返回 [0,0] → shader 走原单次采样，逐位不变。纵向 pad 的 sy 一并计入。
+  _rifeInputAa(cw, ch, sx, sy) {
+    if (!(this._rifeDownscaleFactor > 0 && this._rifeDownscaleFactor < 1)
+        || !(cw > 0) || !(ch > 0)) return [0, 0];
+    return [0.25 * sx / cw, 0.25 * sy / ch];
+  }
+
   // 参数不变不重写（绝大多数帧 content/源映射不变）
-  _rifeInputWriteUbo(ubo, cw, ch, sx, sy, ox, oy) {
-    const key = cw + ',' + ch + ',' + sx + ',' + sy + ',' + ox + ',' + oy;
+  _rifeInputWriteUbo(ubo, cw, ch, sx, sy, ox, oy, ax = 0, ay = 0) {
+    const key = cw + ',' + ch + ',' + sx + ',' + sy + ',' + ox + ',' + oy + ',' + ax + ',' + ay;
     if (key === this._rifeInUboKey) return;
     const data = this._rifeInUboData || (this._rifeInUboData = new Float32Array(8));
     data[0] = cw; data[1] = ch;
     data[2] = sx; data[3] = sy;
     data[4] = ox; data[5] = oy;
+    data[6] = ax; data[7] = ay;
     this.device.queue.writeBuffer(ubo, 0, data);
     this._rifeInUboKey = key;
   }

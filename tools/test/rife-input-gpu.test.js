@@ -32,23 +32,25 @@ test('2.2.13（C2）源码：重采样 shader 两变体，参数结构与 JS 写
   assert.ok(shaderSrc.includes("@group(0) @binding(0) var rifeSourceTexture: ${texDecl};"), 'binding 0 = 源纹理');
   assert.ok(shaderSrc.includes('@group(0) @binding(1) var rifeSourceSampler: sampler;'), 'binding 1 = 采样器');
   assert.ok(shaderSrc.includes('@group(0) @binding(2) var<uniform> rifeParams: RifeInputParams;'), 'binding 2 = 参数');
-  // struct 字段顺序必须与 _rifeInputWriteUbo 的 data[0..5] 写入一一对应
+  // struct 字段顺序必须与 _rifeInputWriteUbo 的 data[0..7] 写入一一对应
   const structAt = shaderSrc.indexOf('struct RifeInputParams {');
   const structBody = shaderSrc.slice(structAt, shaderSrc.indexOf('}', structAt));
   const fields = [...structBody.matchAll(/^\s*(\w+): f32,$/gm)].map((m) => m[1]);
   assert.deepEqual(fields, [
     'contentX', 'contentY', 'srcScaleX', 'srcScaleY', 'srcOffsetX', 'srcOffsetY',
-  ], '6 个 f32 字段顺序与 JS 写入顺序一致');
-  const uboAt = videoSrc.indexOf('_rifeInputWriteUbo(ubo, cw, ch, sx, sy, ox, oy) {');
-  const uboBody = videoSrc.slice(uboAt, uboAt + 700);
+    'aaStepX', 'aaStepY',
+  ], '8 个 f32 字段顺序与 JS 写入顺序一致（2.2.44 加 box AA 步长）');
+  const uboAt = videoSrc.indexOf('_rifeInputWriteUbo(ubo, cw, ch, sx, sy, ox, oy, ax = 0, ay = 0) {');
+  const uboBody = videoSrc.slice(uboAt, uboAt + 900);
   assert.ok(uboBody.includes('data[0] = cw; data[1] = ch;'), 'data[0..1] = content');
   assert.ok(uboBody.includes('data[2] = sx; data[3] = sy;'), 'data[2..3] = srcScale');
   assert.ok(uboBody.includes('data[4] = ox; data[5] = oy;'), 'data[4..5] = srcOffset');
+  assert.ok(uboBody.includes('data[6] = ax; data[7] = ay;'), 'data[6..7] = AA 步长');
   // 两个变体的采样函数不能混用：texture_external 只能用 BaseClampToEdge
   assert.ok(shaderSrc.includes("'texture_external',\n  'textureSampleBaseClampToEdge(rifeSourceTexture, rifeSourceSampler, srcUv)'"),
     'external 变体使用 textureSampleBaseClampToEdge');
-  assert.ok(shaderSrc.includes("'texture_2d<f32>',\n  'textureSample(rifeSourceTexture, rifeSourceSampler, srcUv)'"),
-    'copy 变体使用 textureSample');
+  assert.ok(shaderSrc.includes("'texture_2d<f32>',\n  'textureSampleLevel(rifeSourceTexture, rifeSourceSampler, srcUv, 0.0)'"),
+    'copy 变体使用显式 LOD 的 textureSampleLevel（AA 分支内无隐式导数约束）');
   assert.ok(!/textureSample\(rifeSourceTexture, rifeSourceSampler, srcUv\)/.test(
     shaderSrc.slice(shaderSrc.indexOf('const rifeInputShaderCode'), shaderSrc.indexOf('const rifeInputShaderCopy'))
   ), 'external 变体不得用普通 textureSample（WGSL 校验失败）');
@@ -135,8 +137,8 @@ test('2.2.13（C2）video：external 优先 → copy staging 兜底，参数键�
   assert.ok(dBody.includes('const pass = encoder.beginRenderPass({'), '单 render pass');
   assert.ok(dBody.includes('pass.draw(3);'), '全屏三角');
   assert.ok(dBody.includes('device.queue.submit([encoder.finish()]);'), '单次 submit');
-  // 参数键控：content/源映射不变时不重复 writeBuffer
-  const wAt = videoSrc.indexOf('_rifeInputWriteUbo(ubo, cw, ch, sx, sy, ox, oy) {');
+  // 参数键控：content/源映射/AA 步长不变时不重复 writeBuffer
+  const wAt = videoSrc.indexOf('_rifeInputWriteUbo(ubo, cw, ch, sx, sy, ox, oy, ax = 0, ay = 0) {');
   const wBody = videoSrc.slice(wAt, videoSrc.indexOf('\n  }', wAt));
   assert.ok(wBody.includes("if (key === this._rifeInUboKey) return;"), '参数未变跳过写入');
   assert.ok(wBody.includes('this.device.queue.writeBuffer(ubo, 0, data);'), '参数变化才写 UBO');
