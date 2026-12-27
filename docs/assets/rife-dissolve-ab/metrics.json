@@ -1,0 +1,17 @@
+{
+ "_note": "RIFE mid(t=0.5) vs linear blend (A+B)/2, 1920x1080 input padded to 1920x1088, SDR sRGB 8-bit, sparseRefine=true. psnr/meanAbs/fracGt16 compare RIFE mid against blend. lap = mean |Laplacian| of luma (stride-2 sampling). w = least-squares blend weight of mid on the A->B line (0.5 = temporal midpoint). res = residual energy off that line divided by |B-A|^2.",
+ "pairs": [
+  {"name":"ctl-1100","kind":"control-fast-motion","psnr":26.15,"meanAbs":6.87,"fracGt16":10.75,"lap":{"a":6.15,"b":6.21,"rife":4.64,"blend":5.26},"wRife":0.473,"resRife":0.3356,"resBlend":0.0673},
+  {"name":"ctl-2700","kind":"control-near-static","psnr":55.09,"meanAbs":0.09,"fracGt16":0.01,"lap":{"a":3.61,"b":3.61,"rife":3.53,"blend":3.59},"wRife":0.494,"resRife":4.1082,"resBlend":4.1509},
+  {"name":"d1-3700","kind":"real-dissolve-bili-tf-3699-3708","psnr":25.04,"meanAbs":6.77,"fracGt16":12.61,"lap":{"a":3.78,"b":3.41,"rife":2.48,"blend":3.02},"wRife":0.525,"resRife":0.1461,"resBlend":0.0092},
+  {"name":"d1-3702","kind":"real-dissolve-bili-tf-3699-3708","psnr":29.48,"meanAbs":3.85,"fracGt16":6.16,"lap":{"a":3.10,"b":3.00,"rife":2.18,"blend":2.52},"wRife":0.513,"resRife":0.1242,"resBlend":0.0144},
+  {"name":"d1-3704","kind":"real-dissolve-bili-tf-3699-3708","psnr":34.54,"meanAbs":2.02,"fracGt16":2.04,"lap":{"a":2.85,"b":2.72,"rife":2.18,"blend":2.42},"wRife":0.507,"resRife":0.1182,"resBlend":0.0378},
+  {"name":"d1-3706","kind":"real-dissolve-bili-tf-3699-3708","psnr":37.49,"meanAbs":1.43,"fracGt16":0.73,"lap":{"a":2.72,"b":2.63,"rife":2.29,"blend":2.46},"wRife":0.502,"resRife":0.1010,"resBlend":0.0560},
+  {"name":"d2-4574","kind":"real-dissolve-bili-tf-4574-4579","psnr":31.20,"meanAbs":3.60,"fracGt16":3.89,"lap":{"a":1.74,"b":1.73,"rife":1.34,"blend":1.53},"wRife":0.537,"resRife":0.0984,"resBlend":0.0076},
+  {"name":"d2-4576","kind":"real-dissolve-bili-tf-4574-4579","psnr":34.06,"meanAbs":2.41,"fracGt16":2.05,"lap":{"a":1.83,"b":1.80,"rife":1.53,"blend":1.64},"wRife":0.547,"resRife":0.0794,"resBlend":0.0144},
+  {"name":"d2-4578","kind":"real-dissolve-bili-tf-4574-4579","psnr":35.96,"meanAbs":1.89,"fracGt16":1.12,"lap":{"a":2.05,"b":2.17,"rife":1.82,"blend":1.94},"wRife":0.522,"resRife":0.0869,"resBlend":0.0307},
+  {"name":"m-25","kind":"synthetic-motion-to-motion-dissolve-0.8s","psnr":30.99,"meanAbs":3.20,"fracGt16":4.01,"lap":{"a":6.44,"b":6.38,"rife":5.65,"blend":6.00}},
+  {"name":"m-27","kind":"synthetic-motion-to-motion-dissolve-0.8s","psnr":30.54,"meanAbs":3.40,"fracGt16":4.57,"lap":{"a":6.07,"b":6.08,"rife":5.43,"blend":5.72}},
+  {"name":"m-29","kind":"synthetic-motion-to-motion-dissolve-0.8s","psnr":29.57,"meanAbs":4.12,"fracGt16":5.42,"lap":{"a":6.04,"b":6.22,"rife":5.43,"blend":5.75}}
+ ]
+}
