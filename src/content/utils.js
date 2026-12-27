@@ -483,6 +483,11 @@ function computeUniformData(
   const srcTexelH = extra?.sourceTexelHeight;
   out[U.sourceTexelWidth] = srcTexelW > 0 ? srcTexelW : texelW;
   out[U.sourceTexelHeight] = srcTexelH > 0 ? srcTexelH : texelH;
+  // 2026-12-27: bound texture texel (RIFE mid/source texW x texH); 0 = not bound
+  const boundTexelW = extra?.boundTexelWidth;
+  const boundTexelH = extra?.boundTexelHeight;
+  out[U.boundTexelWidth] = boundTexelW > 0 ? boundTexelW : 0.0;
+  out[U.boundTexelHeight] = boundTexelH > 0 ? boundTexelH : 0.0;
   out[U.uvScaleX] = uvParams?.scaleX ?? 1.0;
   out[U.uvScaleY] = uvParams?.scaleY ?? 1.0;
   out[U.uvOffsetX] = uvParams?.offsetX ?? 0.0;

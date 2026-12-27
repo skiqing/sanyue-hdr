@@ -196,7 +196,8 @@ async function main() {
   //   写入点：computeUniformData（utils.js）。
   // 阶段 4：帧插值 2 字段（frameInterpolation/frameIndex），52 → 54。
   //   写入点：computeUniformData（utils.js）。
-  const EXPECTED_FIELDS = 54;
+  // 2026-12-27：RIFE output-canvas tap ratio 2 fields (boundTexelWidth/Height), 54 -> 56.
+  const EXPECTED_FIELDS = 56;
   console.log('uniform 字段数:', fieldCount, '(期望 ' + EXPECTED_FIELDS + ')');
   if (fieldCount !== EXPECTED_FIELDS) {
     console.error('uniform 字段数异常，跳过 GPU 编译');

@@ -555,7 +555,8 @@ test('P3-1 / P3-2：fragment 与 uniform/LUT 单一来源', () => {
   // 阶段 2：加色域映射一个字段（gamutMapping），51 → 52。
   // 阶段 4：加帧插值两个字段（frameInterpolation/frameIndex），52 → 54。
   // 这个数是有意冻结的：加减字段必须同时确认着色器结构体与所有写入点。
-  assert.equal((fields.match(/'/g) || []).length / 2, 54);
+  // 2026-12-27: + boundTexelWidth/boundTexelHeight for RIFE output-canvas tap ratio (54 -> 56).
+  assert.equal((fields.match(/'/g) || []).length / 2, 56);
   assert.ok(!/out\[\d+\]/.test(content));
   assert.ok(content.includes('out[U.outputGain]'));
   assert.ok(content.includes('${LUT_SIZE}.0'));

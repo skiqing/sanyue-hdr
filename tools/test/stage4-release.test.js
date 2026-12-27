@@ -278,8 +278,10 @@ test('2.2.0：tier 降档画面异常 —— 拷贝落内容区 + UV 修正每�
   assert.ok(/const kx = this\._rifeContentW \/ this\._rifeTexW;/.test(src), 'x 轴修正 kx');
   assert.ok(/const ky = \(this\._rifeContentH \|\| this\.video\.videoHeight\) \/ this\._rifeTexH;/.test(src),
     'y 轴修正 ky');
-  assert.ok(/scaleX: uv\.scaleX \* kx, scaleY: uv\.scaleY \* ky,/.test(src), '双轴 scale 修正');
-  assert.ok(/offsetX: uv\.offsetX \* kx, offsetY: uv\.offsetY \* ky,/.test(src), '双轴 offset 修正');
+  assert.ok(/out\.scaleX = fit\.scaleX \* kx;/.test(src) && /out\.scaleY = fit\.scaleY \* ky;/.test(src),
+    '双轴 scale 修正（基于 _uvParamsFit，不含 external pad）');
+  assert.ok(/out\.offsetX = fit\.offsetX \* kx;/.test(src) && /out\.offsetY = fit\.offsetY \* ky;/.test(src),
+    '双轴 offset 修正');
   assert.ok(/uv = this\._uvParams \|\| null;/.test(src) && /computeUniformData\(\s*this\.settings,\s*this\.canvas\.width,[\s\S]{0,200}uv,/.test(src),
     '修正后的 uv 传给 computeUniformData');
   assert.ok(/tier 升降不触发/.test(src), '注释口径：布局不重跑的问题');

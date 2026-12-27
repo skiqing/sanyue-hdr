@@ -8,6 +8,10 @@ const UNIFORM_FIELDS = [
   //   画布收敛到显示尺寸后，shader 需要知道「一个画布像素跨了几个源像素」才能
   //   正确地多点降采样；deband 的环形半径也改用它，才不随 renderScale 漂移。
   'sourceTexelWidth', 'sourceTexelHeight',
+  // ★ 2026-12-27（RIFE 输出画布修复 2）：绑定纹理 texel（RIFE mid/源帧 texW×texH）。
+  //   只喂 sampleScaleRatio 的倍率分档；0 = 未绑定 RIFE → shader 回退 sourceTexel*，
+  //   旧 harness 零初始化逐位不变。54 → 56。
+  'boundTexelWidth', 'boundTexelHeight',
   // ★ 1.3.34：A1 输出抖动 + A2 胶片颗粒（常量数组方案，零 bind group 改动）。
   //   ditherEnabled/grainEnabled 是守卫，amount/scale 是颗粒参数；抖动幅度
   //   固定 ±0.5 LSB（正确剂量，不暴露强度滑块）。基线 harness 零初始化 uniform，
@@ -643,8 +647,12 @@ let canvasW = max(uniforms.canvasWidth, 1.0);
 let canvasH = max(uniforms.canvasHeight, 1.0);
 let stepX = uniforms.uvScaleX / canvasW;
 let stepY = uniforms.uvScaleY / canvasH;
-return max(stepX / max(uniforms.sourceTexelWidth, 1e-9),
-           stepY / max(uniforms.sourceTexelHeight, 1e-9));
+// boundTexel* > 0 => bound texture is RIFE mid/source (texW x texH);
+// use its texel for the tap ratio. 0 falls back to sourceTexel* (non-RIFE).
+let txW = select(uniforms.sourceTexelWidth, uniforms.boundTexelWidth, uniforms.boundTexelWidth > 0.0);
+let txH = select(uniforms.sourceTexelHeight, uniforms.boundTexelHeight, uniforms.boundTexelHeight > 0.0);
+return max(stepX / max(txW, 1e-9),
+           stepY / max(txH, 1e-9));
 }
 
 fn sampleVideoBase(uv: vec2<f32>, ratio: f32) -> vec3<f32> {

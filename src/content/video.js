@@ -518,6 +518,10 @@ class VideoRenderer {
     this._detectCanvas = null;
     this._detectCtx = null;
     this._uvParams = null;
+    // ★ 2026-12-27（RIFE 输出画布修复 1）：不含 external 补齐行修正的 object-fit 参数。
+    //   RIFE 纹理内容区只含可见帧（补齐行在输入拷贝已裁），输出端不能再叠 pad 窗口。
+    this._uvParamsFit = null;
+    this._rifeUvOut = null;
     // ★ 1.2.51：画布尺寸收敛的输入（显示尺寸 × DPR）与按需重绘句柄
     this._displaySize = null;
     this._devicePixelRatio = 1;
@@ -1271,6 +1275,14 @@ class VideoRenderer {
     const left = videoRect.left + borderX - containerRect.left + offsetX;
     const top = videoRect.top + borderY - containerRect.top + offsetY;
 
+    // ★ 2026-12-27（RIFE 输出画布修复 1）：先存一份只含 object-fit 的参数。
+    //   RIFE 渲染绑定的 mid/源帧纹理内容区只有可见帧，补齐行在 _copyVideoToRifeTex
+    //   已裁掉；输出端若再把下面 pad 修正叠加到 k 修正上，1080p external 源会被裁
+    //   两次（visScale × ky），底部约 8 行被切 + 纵向拉长 ~0.75%。
+    this._uvParamsFit = {
+      scaleX: uvScaleX, scaleY: uvScaleY, offsetX: uvOffsetX, offsetY: uvOffsetY,
+    };
+
     // ★ 1.2.64：只采可见区，全部用 uv 表达 —— 不依赖纹理真实高度。
     //   采样窗严格等于 [topUV, 1 - bottomUV]：既不缺行（绿线），也不越界（错位）。
     //   offset 要一起乘 visScale，否则 contain 留边时窗口会多移一点。
@@ -1421,6 +1433,14 @@ class VideoRenderer {
     x.inputBT2020 = this.probe?.bt2020 === true;
     x.sourceTexelWidth = srcW > 0 ? 1 / srcW : 0;
     x.sourceTexelHeight = srcH > 0 ? 1 / srcH : 0;
+    // ★ 2026-12-27（RIFE 输出画布修复 2）：绑定纹理是 RIFE mid/源帧（texW×texH）时，
+    //   sampleScaleRatio 必须按它的 texel 算倍率。sourceTexel* 仍是源视频 texel
+    //   （deband / CAS 半径的语义不变），这里另给一组绑定纹理 texel；0 = 未绑定，
+    //   shader 回退 sourceTexel*（非 RIFE / 旧 harness 零初始化逐位不变）。
+    const rifeBound = this.settings?.frameInterpolation >= 2 && !this._rifeDegraded
+      && this._rifeTexActive && this._rifeTexW && this._rifeTexH;
+    x.boundTexelWidth = rifeBound ? 1 / this._rifeTexW : 0;
+    x.boundTexelHeight = rifeBound ? 1 / this._rifeTexH : 0;
     // ★ 阶段 4：帧混合位置（0=原帧, 0.5=中间帧）
     x.frameIndex = this.settings?.frameInterpolation > 0 ? 0.5 : 0.0;
     // 指纹不变时 update 是空操作；上传失败时置 useLUT=0，跳过色调映射避免黑屏
@@ -1441,14 +1461,20 @@ class VideoRenderer {
     let uv = this._uvParams || null;
     if (uv && this.settings?.frameInterpolation >= 2 && !this._rifeDegraded
         && this._rifeTexActive && this._rifeTexW && this._rifeContentW) {
+      // 2026-12-27：RIFE 纹理内容区已裁掉补齐行（_copyVideoToRifeTex），输出端只用
+      // 不含 pad 的 _uvParamsFit —— 旧实现拿已乘 visScale / 加 topUV 的 _uvParams
+      // 再乘 ky，1080p external 源被双裁（底部 ~8 行丢失 + 纵向拉长 ~0.75%）。
+      const fit = this._uvParamsFit || uv;
       const kx = this._rifeContentW / this._rifeTexW;
       const ky = (this._rifeContentH || this.video.videoHeight) / this._rifeTexH;
-      if (kx !== 1 || ky !== 1) {
-        uv = {
-          scaleX: uv.scaleX * kx, scaleY: uv.scaleY * ky,
-          offsetX: uv.offsetX * kx, offsetY: uv.offsetY * ky,
-        };
-      }
+      const out = this._rifeUvOut || (this._rifeUvOut = {
+        scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0,
+      });
+      out.scaleX = fit.scaleX * kx;
+      out.scaleY = fit.scaleY * ky;
+      out.offsetX = fit.offsetX * kx;
+      out.offsetY = fit.offsetY * ky;
+      uv = out;
     }
     computeUniformData(
       this.settings,

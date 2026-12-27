@@ -67,7 +67,7 @@ test('行为：UNIFORM_FIELDS 含 2 个新字段（denoiseEnabled/denoiseStrengt
   for (const f of ['denoiseEnabled', 'denoiseStrength']) {
     assert.ok(FIELDS.includes(f), `缺字段 ${f}`);
   }
-  assert.equal(FIELDS.length, 54, '48 → 50 → 51 → 52 → 54（阶段 4 加 2 字段）');
+  assert.equal(FIELDS.length, 56, '48 -> 50 -> 51 -> 52 -> 54 -> 56 (boundTexel fields)');
 });
 
 test('行为：applyPreDenoise 只在 video 模板（图片路径不接）', () => {
