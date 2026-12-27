@@ -8,6 +8,55 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [2.2.43] — 2026-12-28
+
+修复 RIFE 输出画布的两处映射问题：1080p 补齐行源（coded 1088）的二次裁剪，以及降采样档位下
+采样倍率按源尺寸计算导致的过度滤波。
+
+### 修复
+
+**RIFE 输出 UV 与补齐行（pad 双重裁剪）**
+- `video.js` 在 `_updateCanvasSize` 应用 external 纹理补齐行修正之前，另存一份只含 object-fit
+  的 `_uvParamsFit`；`_updateUniformBuffer` 在 RIFE 绑定 mid/源帧纹理时改用 `_uvParamsFit × kx/ky`，
+  不再在已乘 `visScale`、加过 `topUV` 的 `_uvParams` 上叠乘。修复 1080p H.264（coded 1088，
+  底部 8 行补齐）RIFE 路径底部约 8 行被二次裁掉、纵向拉伸约 0.75% 的问题；补齐行探针报 0 行
+  或非 external 路径的行为不变。复用的 `_rifeUvOut` 避免每帧分配。
+
+**采样倍率按绑定纹理 texel 计算**
+- `shaders.js` 新增 uniform 字段 `boundTexelWidth/Height`（共 54 → 56），`sampleScaleRatio`
+  在绑定纹理为 RIFE mid/源帧（`boundTexel* > 0`）时按其 texel 计算 tap 倍率，否则回退
+  `sourceTexel*`；`utils.js` 写入新字段（默认 0），`video.js` 在 RIFE 生效时提供
+  `1/_rifeTexW`、`1/_rifeTexH`。修复降采样档倍率虚高 `1/factor` 倍（4K→1080p 档真实 1.0 算成
+  2.0、1080p→720p 档 1.0 算成 1.5），1:1 场景不再误套 2×2/3×3 滤波；deband / CAS 半径仍按
+  `sourceTexel*` 计算，语义不变。
+
+### 测试
+
+- 新增 `tools/test/rife-output-canvas.test.js`（12 用例）：覆盖 RIFE 输出 UV 丢弃 pad 窗口、
+  object-fit 参数保留、4K→1080p 与 1080p→720p 倍率 1.0、未启用/降级回退，以及 3 个 T1 补测
+  （驱动真实 `_updateCanvasSize → _updateUniformBuffer` 链路：探针 0 行时新旧公式逐位相同、
+  8 行补齐时 `_uvParamsFit` 先落盘且 scaleY 只乘 ky、顶行补齐不重复叠加 offsetY）。
+- 同步字段数/锚点断言：`tools/test/settings.test.js`、`pre-denoise.test.js`、`stage4-release.test.js`、
+  `tools/check-wgsl.js`。
+
+### 调研与验收（未改线上逻辑）
+
+- 叠化检测调研与 A/B：真实叠化段 RIFE mid 时间相位正确（w=0.50–0.55）、单层清晰无鬼影，
+  优于线性混合的双重边；现有 64×36 读回数据的检测器无法区分雾/烟/隧道，精确率仅 2%–25%，
+  且抑制 mid 无收益，结论为关闭 P1 叠化检测项。
+- 真机验收（Chrome 159，旧版 `8daf432` vs 修复版）：4K→1080p（1080p 档）竖条梯度
+  94.0/58.9 → 117.0/79.3（+24.5% / +34.6%），修复 2 生效；RIFE off 逐像素一致；
+  T1 本机补齐行探针未测到绿色行（`uv scaleY=1`），修复 1 为 no-op，由 3 个 T1 单测覆盖；
+  1080p→720p 的 1.5 边界旧版未落 2×2，无收益无回归。
+
+### 验证
+
+- `npm test` 727/727、`npm run lint` 0、`npm run check` 全 PASS（baseline 0/48 超阈、最大差异 0.00000）。
+- 报告：`docs/rife-dissolve-detection-2026-12-28.md`、`docs/rife-dissolve-ab-2026-12-28.md`、
+  `docs/rife-canvas-acceptance-2026-12-28.md`。
+
+---
+
 ## [2.2.42] — 2026-12-27
 
 修复 B 站“播放遇到问题”、首次播放/拖动进度条/起播时的抖动，以及腾讯视频切集、拖动、
