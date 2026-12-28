@@ -8,6 +8,53 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [2.2.44] — 2026-12-28
+
+提升 RIFE 输入质量并修复一处循环播放抖动：降采样档位的输入纹理改为盒式抗混叠，循环回跳后
+背景/环境不再来回抖动。
+
+### 修复
+
+**循环回跳后背景抖动（RIFE 输入纹理池）**
+- 根因：`source` 槽位引用「发布时的输入纹理」上屏，旧实现只有 prev/curr 两张乒乓。循环或拖动
+  重建后待播队列变深（lead 残留，队深 ≥3 槽约 50ms），后续帧对的拷贝会覆盖仍在排队的源槽
+  纹理，使该槽显示成 2 帧后的未来帧，呈现序列变成「前跳 2 帧 → 回退半帧」的来回振荡；画面
+  主体（如居中车辆）变化占主导时不明显，背景/环境则表现为持续抖动。
+- `video.js` 新增输入纹理池 `_rifeInPool`（`_createRifeInTex` / `_pickRifeInTex`）：
+  `_maybeGenerateRifeMid` 拷贝前挑一张既不是 `prev`（下一代生成输入）、也未被待播 `source`
+  槽位引用的纹理，不足以避让时按需扩容（上限 `_RIFE_IN_TEX_MAX = 6`）；`_ensureRifeTextures`
+  首次建池、尺寸/档位重建时销毁旧池；销毁流程统一释放整个输入池。
+
+**RIFE 输入降采样 box 抗混叠**
+- 1.5×/2× 降采样档位原先对输入只做单次双线性采样（仅取约 2×2 源 texel），限带不足，
+  源画面高频残留被 RIFE 放大成背景抖动与爬行噪点。
+- `shaders.js` `RifeInputParams` 新增 `aaStepX/aaStepY`（仍 8×f32 = 32B）：`aa > 0` 时在目标
+  像素足迹内取 2×2 四个双线性抽头求平均（等效 4×4 源 texel 盒式滤波），`= 0` 走原单次采样
+  逐位不变；copy 变体改用显式 `textureSampleLevel(..., 0.0)` 避免分支内隐式导数 uniformity
+  限制；external 路径保持 `textureSampleBaseClampToEdge`。
+- `video.js` 新增 `_rifeInputAa(cw, ch, sx, sy)`，仅 `0 < factor < 1` 时返回
+  `[0.25*sx/cw, 0.25*sy/ch]`（含纵向补齐 `sy`），1:1、上采样与非法尺寸返回 0；
+  `_copyVideoToRifeTex` 两条路径写入 UBO `data[6..7]` 并纳入参数键控。
+- 效果与成本：输入相对 16-tap 参考 +10–12dB；静态 UI 场景 mid PSNR 39.60 → 40.27（+0.67dB）；
+  运动细节 +0.02–0.03dB（略软）；成本约 +2.5µs/帧（720p）、+2µs/帧（4K→1080p）。
+
+### 测试
+
+- 新增 `tools/test/rife-input-aa.test.js`（4 用例）：降采样步长计算、UBO 写入与键控、
+  shader 四抽头与回退分支、两条拷贝路径传参。
+- 新增 `tools/test/rife-input-pool.test.js`（5 用例）：池分配避让 prev 与待播源槽、按需扩容
+  与上限、重建销毁旧池、无池回退旧行为、销毁清单覆盖整池。
+- 同步锚点：`tools/test/rife-input-gpu.test.js`（6 → 8 字段、新签名、copy 表达式）、
+  `tools/test/stage4-release.test.js`、`tools/test/rife-multivideo.test.js`。
+- 真机验证（调试扩展，片源循环 4 圈/40s，队列深 3 槽的 631 对）：修复前 34s 内 38 次覆盖、
+  37 个源槽显示未来帧；修复后 copy `srcRefs = 0`、源槽帧错配 0、池按需扩到 3 张。
+
+### 验证
+
+- `npm test` 736/736、`npm run lint` 0、`npm run check` 全 PASS（baseline 0/48 超阈，最大差异 0.00000）。
+
+---
+
 ## [2.2.43] — 2026-12-28
 
 修复 RIFE 输出画布的两处映射问题：1080p 补齐行源（coded 1088）的二次裁剪，以及降采样档位下
