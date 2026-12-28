@@ -85,7 +85,7 @@
 
 ```bash
 npm install        # 安装 eslint 等开发依赖
-npm run check      # 完整门禁：check:node + WGSL 编译 + shader parity + 双输出 + 旋钮实测 + 基线比对
+npm run check      # 完整门禁：check:node + WGSL 编译 + shader parity + 双输出 + HDR 色彩数值 + 旋钮实测 + 基线比对
 npm run check:node # 纯 Node 子集（CI 用的就是这一条）：lint + 单元测试 + 验收报告
 npm test           # 仅单元测试
 npm run lint       # 仅 eslint
@@ -93,6 +93,7 @@ npm run pack       # 打商店包到 dist/hdr-vision-<version>.zip
 npm run verify     # 生成跨版本目视验收报告（tools/baseline/report-*.html）
 npm run baseline   # 抓一份当前画质基线（默认按 package.json 版本命名）
 npm run baseline:check # 只比对当前基线，不重抓（check 链里跑的就是这一条）
+npm run check:hdr  # HDR 色彩 GPU 数值门禁（PQ/HLG/软肩/BT.2020 线性域 OKLab 色域映射）
 npm run band       # detail 频响扫频
 npm run noise      # 压缩退化测量
 npm run perf       # 在 Chrome 里实测单帧 CPU 耗时
@@ -109,7 +110,7 @@ npm run quality:check  # 画质基准门禁：最新结果 vs tools/quality-base
 npm run quality:report # 生成 Markdown 画质报表
 ```
 
-`check` 与 `check:node` 的关系是**一条链加一个子集**：`check:node` 只装纯 Node 能跑的环节，CI（`.github/workflows/check.yml`）也只调它，两边共用同一份定义。往 `check` 里加环节时**必须同时加进 `check:node`**，否则本地绿、远端不查，两边就开始漂移。`check-wgsl` / `check-shader-parity` / `check-dual-output` / `probe-knobs` / `check-rife-contract` / `check-rife-parity` / `check-rife-tune` / `baseline` 需要真实 Chrome + WebGPU，刻意留在 `check` 里 —— 托管 runner 没有 GPU，放进去只会变成假红灯（`check-rife-contract` / `check-rife-tune` 无 f16 时记 SKIP 而非失败）。`check-coverage` 是纯 Node，同时进 `check` 与 `check:node`。
+`check` 与 `check:node` 的关系是**一条链加一个子集**：`check:node` 只装纯 Node 能跑的环节，CI（`.github/workflows/check.yml`）也只调它，两边共用同一份定义。往 `check` 里加环节时**必须同时加进 `check:node`**，否则本地绿、远端不查，两边就开始漂移。`check-wgsl` / `check-shader-parity` / `check-dual-output` / `check-hdr-color` / `probe-knobs` / `check-rife-contract` / `check-rife-parity` / `check-rife-tune` / `baseline` 需要真实 Chrome + WebGPU，刻意留在 `check` 里 —— 托管 runner 没有 GPU，放进去只会变成假红灯（`check-rife-contract` / `check-rife-tune` 无 f16 时记 SKIP 而非失败）。`check-coverage` 是纯 Node，同时进 `check` 与 `check:node`。
 
 工具脚本都在 `tools/`：
 
@@ -118,6 +119,7 @@ npm run quality:report # 生成 Markdown 画质报表
 | `check-wgsl.js` | 真实编译 WGSL 着色器，捕获保留字等静默错误 |
 | `check-shader-parity.js` | 用真实 WebGPU 对比视频/图片着色器输出一致性 |
 | `check-dual-output.js` | 验证双层开关的高光亮度一致性 |
+| `check-hdr-color.js` | HDR 色彩 GPU 数值门禁：PQ/HLG 解码与软肩、物理峰值限幅、BT.2020 线性域 OKLab 色域映射色相保持 |
 | `probe-knobs.js` | 实测整体强度与细节增益的真实作用 |
 | `baseline.js` | 抓/比对画质基线；`--band` 频响扫频、`--noise` 压缩退化、`--temporal` 时域实验 |
 | `verify-baseline.js` | 生成跨版本目视验收报告（缺失的基线目录会跳过并在报告里点名） |

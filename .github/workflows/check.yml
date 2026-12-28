@@ -8,7 +8,7 @@ name: check
 # 正是这个结构造成的：check 不含 verify，CI 也不含。
 # 现在两边共用 check:node 这一份定义，改一处即同时生效。
 #
-# 刻意不含 check-wgsl / check-shader-parity / check-dual-output / probe-knobs /
+# 刻意不含 check-wgsl / check-shader-parity / check-dual-output / check-hdr-color / probe-knobs /
 # baseline —— 它们要真实 Chrome + WebGPU，托管 runner 上只会变成假红灯。
 # 那些仍靠本地 `npm run check` 把关。
 
