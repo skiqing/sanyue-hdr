@@ -1715,14 +1715,17 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
   const Z0A = C1 % 4 === 0 ? C1 / 4 : C1; // conv0a kernel packs 4 channels only when C1 is /4
 
   const allBufs = []; // everything bufBytes made - destroy() releases the lot
+  let bufferBytesTotal = 0; // 中间激活缓冲总字节数（供 rife.js 缓存显存预算核算）
   // ★ 2.2.14（C3）：submit 计数（诊断面板核对合并提交是否生效：pairs 对 / submits 次）
   //   只统计生产生成路径（recordMulti / runPair / runT / prepPair），不含初始化权重转换、
   //   调优与 profile 探针。timed 变体与普通变体共用同一 submit，不会重复计数。
   const stats = { submits: 0, pairs: 0, phases: 0 };
   const bufBytes = (bytes, usage = GPUBufferUsage.STORAGE) => {
+    const size = Math.ceil(bytes / 4) * 4;
     const b = device.createBuffer({
-      size: Math.ceil(bytes / 4) * 4,
+      size,
       usage: usage | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
+    bufferBytesTotal += size;
     allBufs.push(b);
     return b;
   };
@@ -2703,7 +2706,7 @@ async function createRT(device, { w, h, weightsBin, weightsManifest, convTune,
 
   return { run, runMulti, prepPair, runT, runPair, runPairTimed,
     runPairMulti, runPairMultiTimed, profile, profileT, destroy, w, h,
-    setStatic, pollStatic, pollStaticRaw, stats, linearFlow };
+    setStatic, pollStatic, pollStaticRaw, stats, linearFlow, bufferBytes: bufferBytesTotal };
 }
 
 

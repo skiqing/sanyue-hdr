@@ -134,25 +134,29 @@ test('同尺寸并发只初始化一次（同键单飞不被另一尺寸覆盖�
   assert.notEqual(r1, r2);
 });
 
-test('RT 缓存上限 2：第三个尺寸淘汰最旧并等队列静默后销毁', async () => {
+test('RT 缓存容量 4 真 LRU：命中提位后最久未用项被淘汰并等队列静默后销毁', async () => {
   const device = makeDevice();
   const rts = [];
   const { HdrRife } = makeCtx(async (dev, opts) => {
-    const rt = { w: opts.w, h: opts.h, destroyed: false, destroy() { this.destroyed = true; } };
+    const rt = { w: opts.w, h: opts.h, bufferBytes: 1024, destroyed: false, destroy() { this.destroyed = true; } };
     rts.push(rt);
     return rt;
   });
+  const sizes = [[640, 368], [368, 368], [320, 368], [512, 288]];
+  for (const [w, h] of sizes) await HdrRife.ensureRT(device, w, h);
+  // 触摸 rts[0]（提到最近使用末尾），顺序变为 rts[1], rts[2], rts[3], rts[0]
   await HdrRife.ensureRT(device, 640, 368);
-  await HdrRife.ensureRT(device, 368, 368);
-  await HdrRife.ensureRT(device, 320, 368);
+  await HdrRife.ensureRT(device, 720, 416);
   await flush(); await flush();
-  assert.equal(rts.length, 3);
-  assert.equal(rts[0].destroyed, true, '最旧的实例被淘汰释放');
-  assert.equal(rts[1].destroyed, false, '近期使用的实例保留');
+  assert.equal(rts.length, 5);
+  assert.equal(rts[1].destroyed, true, '最久未访问的 rts[1] 被淘汰释放（不是插入最早的 rts[0]）');
+  assert.equal(rts[0].destroyed, false, '命中过的 rts[0] 因 LRU 提位保留');
   assert.equal(rts[2].destroyed, false);
-  const keep = await HdrRife.ensureRT(device, 368, 368);
-  assert.equal(keep, rts[1], '保留的实例仍命中缓存');
-  assert.equal(rts.length, 3, '命中缓存不新建');
+  assert.equal(rts[3].destroyed, false);
+  assert.equal(rts[4].destroyed, false);
+  const keep = await HdrRife.ensureRT(device, 640, 368);
+  assert.equal(keep, rts[0], '保留的实例仍命中缓存');
+  assert.equal(rts.length, 5, '命中缓存不新建');
 });
 
 test('generateMid 优先写调用方自持 outTex；未传时回退全局 ensureMidTex', async () => {
@@ -239,10 +243,10 @@ test('源码锚点：video.js 每渲染器自持 mid 输出纹理并传给 gener
 });
 
 test('源码锚点：rife.js 多尺寸缓存/单飞/outTex 回退', () => {
-  assert.ok(/const RT_CACHE_MAX = 2;/.test(rifeSrc));
+  assert.ok(/const RT_CACHE_MAX = 4;/.test(rifeSrc));
   assert.ok(/let _rtCache = \[\];/.test(rifeSrc));
   assert.ok(/const _initFlights = \[\];/.test(rifeSrc));
-  assert.ok(/for \(const e of _rtCache\) \{/.test(rifeSrc), 'ensureRT 先查多尺寸缓存');
+  assert.ok(/function findCacheEntry\(device, key, touch = true\)/.test(rifeSrc), '缓存查找带 LRU touch');
   assert.ok(/async function generateMid\(device, prevTex, currTex, w, h, outTex\) \{/.test(rifeSrc));
   assert.ok(/const mid = outTex \|\| ensureMidTex\(device, w, h\);/.test(rifeSrc), 'outTex 优先，未传回退全局');
   assert.ok(/for \(const e of _rtCache\) drop\(e\.rt\);/.test(rifeSrc), 'destroy 释放全部缓存实例');

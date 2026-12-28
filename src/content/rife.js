@@ -11,18 +11,27 @@ let _midTexDevice = null;
 let _midTexW = 0;
 let _midTexH = 0;
 let _f16Supported = false;
-let _initFailedAt = 0;
-let _initFailLogged = false;
+// 按「device + 缓存键」隔离的失败退避：预热水位/某个尺寸初始化失败不得把主尺寸
+// 或其他视频的运行时一起停 30s。值结构 { at, device }。
+const _initBackoff = new Map();
 let _ctxInvalidated = false;         // ★ 2026-12-22：扩展上下文已失效 → 永久停试
 let _ctxInvalidatedLogged = false;
 // 初始化失败后的退避重试间隔（权重 fetch/编译失败不应变成每帧重试）
 const INIT_RETRY_MS = 30000;
 
-// 初始化失败后的退避窗口（prewarm / ensureRT 共用同一口径）
-function initBackedOff() {
+// 初始化失败后的退避窗口（prewarm / ensureRT 共用同一口径，按 key 隔离）
+function initBackedOff(key, device) {
   // ★ 2026-12-22：扩展重载/更新后旧页面上下文永久失效 —— 不再周期重试
   if (_ctxInvalidated) return true;
-  return !!_initFailedAt && performance.now() - _initFailedAt < INIT_RETRY_MS;
+  if (!key) return false;
+  const rec = _initBackoff.get(key);
+  if (!rec) return false;
+  if (device && rec.device !== device) return false;
+  if (performance.now() - rec.at >= INIT_RETRY_MS) {
+    _initBackoff.delete(key);
+    return false;
+  }
+  return true;
 }
 
 // ★ 2026-12-22：扩展上下文是否已失效（chrome.runtime 不可用 / runtime.id 变空）。
@@ -60,16 +69,27 @@ function datasetFlag(name) {
   catch { return ''; }
 }
 
+// 在途权重加载 Promise：预热水位与主尺寸并发初始化时共享同一次 2.9MB fetch，
+// 失败清空允许退避后重试；成功后直接命中 _weightCache。
+let _weightFlight = null;
+
 // 加载权重（Chrome 扩展内 fetch；成功后缓存，失败留给退避逻辑重试）
 async function loadWeights() {
   if (_weightCache.bin && _weightCache.manifest) return _weightCache;
-  const binUrl = chrome.runtime.getURL('src/content/weights/rt_v7s.bin');
-  const jsonUrl = chrome.runtime.getURL('src/content/weights/rt_v7s.json');
-  const [binRes, jsonRes] = await Promise.all([fetch(binUrl), fetch(jsonUrl)]);
-  if (!binRes.ok || !jsonRes.ok) throw new Error('权重加载失败');
-  _weightCache.bin = await binRes.arrayBuffer();
-  _weightCache.manifest = await jsonRes.json();
-  return _weightCache;
+  if (_weightFlight) return _weightFlight;
+  const p = (async () => {
+    const binUrl = chrome.runtime.getURL('src/content/weights/rt_v7s.bin');
+    const jsonUrl = chrome.runtime.getURL('src/content/weights/rt_v7s.json');
+    const [binRes, jsonRes] = await Promise.all([fetch(binUrl), fetch(jsonUrl)]);
+    if (!binRes.ok || !jsonRes.ok) throw new Error('权重加载失败');
+    _weightCache.bin = await binRes.arrayBuffer();
+    _weightCache.manifest = await jsonRes.json();
+    return _weightCache;
+  })();
+  _weightFlight = p;
+  const clear = () => { if (_weightFlight === p) _weightFlight = null; };
+  p.then(clear, clear);
+  return p;
 }
 
 // ---------------------------------------------------------------------------
@@ -403,9 +423,12 @@ async function ensureConvTune(device, w, h, manifest, lin = false) {
 // ★ 2.2.6：真实站点常有多个 <video>（主视频 + 预览/小窗，尺寸各异）同时走
 //   RIFE。旧实现只保留全局唯一 rt：不同尺寸互相替换，且单飞 promise 也被覆盖；
 //   现按 (device, 尺寸) 缓存最多 RT_CACHE_MAX 个，同键单飞按 flight 表跟踪。
-const RT_CACHE_MAX = 2;
-let _rtCache = [];            // [{ device, key, rt }] 多尺寸并存（LRU 淘汰）
-const _initFlights = [];      // [{ device, key, promise }] 同键单飞（不同尺寸可并行）
+// 容量 4：覆盖「主视频 + 第二路小窗 + 1 个预热水位」及档位切换余量，避免
+// 两个前台尺寸 + 一个预热尺寸就把主运行时挤出去重建。另加缓冲显存预算护栏。
+const RT_CACHE_MAX = 4;
+const RT_CACHE_BYTES_MAX = 384 * 1024 * 1024;
+let _rtCache = [];            // [{ device, key, rt, bg }] 多尺寸并存（真 LRU，bg=仅预热未用于生成）
+const _initFlights = [];      // [{ device, key, bg, promise }] 同键单飞（不同尺寸可并行）
 
 // ★ 2.2.31 修复：RT 缓存 key 统一入口 —— 与 ensureRT 的写入 key 同口径
 //   （线性光 flow 开启时带 ':lin' 后缀）。旧实现 findReadyRT / getRuntimeInfo
@@ -418,13 +441,37 @@ function rtCacheKey(w, h) {
   return w + 'x' + h + (lin ? ':lin' : '');
 }
 
-// RT 查找统一入口：当前实例快路径 + 多尺寸缓存；调用方决定是否提升为当前 _rt。
-function findCachedRT(device, key) {
-  if (_rt && _rtDevice === device && _rtKey === key) return _rt;
-  for (const e of _rtCache) {
-    if (e.device === device && e.key === key) return e.rt;
+// 估算 RT 中间激活缓冲占用（真实实例带 bufferBytes；测试桩缺省时按像素近似）
+function rtBufferBytes(e) {
+  if (e && e.rt && Number.isFinite(e.rt.bufferBytes) && e.rt.bufferBytes > 0) return e.rt.bufferBytes;
+  const m = /^(\d+)x(\d+)/.exec((e && e.key) || '');
+  return m ? Number(m[1]) * Number(m[2]) * 64 : 16 * 1024 * 1024;
+}
+
+// 内部查找：touch=true 命中后移到末尾（最近使用），实现真 LRU 而非插入序 FIFO。
+function findCacheEntry(device, key, touch = true) {
+  for (let i = 0; i < _rtCache.length; i++) {
+    const e = _rtCache[i];
+    if (e.device === device && e.key === key) {
+      if (touch && i !== _rtCache.length - 1) {
+        _rtCache.splice(i, 1);
+        _rtCache.push(e);
+      }
+      _rt = e.rt; _rtKey = key; _rtDevice = device;
+      return e;
+    }
   }
   return null;
+}
+
+function findCachedRT(device, key, touch = true) {
+  const e = findCacheEntry(device, key, touch);
+  return e ? e.rt : null;
+}
+
+function markCacheForeground(device, key) {
+  const e = findCacheEntry(device, key, false);
+  if (e) e.bg = false;
 }
 
 // ★ 2.2.23：初始化/首次调优与播放解耦 —— 供渲染器非阻塞预热。
@@ -433,7 +480,7 @@ function findCachedRT(device, key) {
 //   不阻塞调用方；渲染器在预热期间继续实时源帧渲染，就绪后再从当前帧起插。
 function findReadyRT(device, w, h) {
   const key = rtCacheKey(w, h);
-  return findCachedRT(device, key);
+  return findCachedRT(device, key, false);
 }
 
 function isReady(device, w, h) {
@@ -444,29 +491,35 @@ function prewarm(device, w, h) {
   if (!device || !(w > 0) || !(h > 0)) return false;
   if (findReadyRT(device, w, h)) return true;
   if (!detectF16(device)) return false;   // 无 shader-f16：不预热也不刷日志
-  if (initBackedOff()) return false;
-  const p = ensureRT(device, w, h);
+  if (initBackedOff(rtCacheKey(w, h), device)) return false;
+  const p = ensureRT(device, w, h, { background: true });
   if (p && typeof p.catch === 'function') p.catch(() => {});
   return false;
 }
 
-// 新 RT 入缓存：剔除同键旧项、换 device 的失效项，超出上限按最旧淘汰；
+// 新 RT 入缓存：剔除同键旧项、换 device 的失效项；超出条数或字节预算时优先
+// 淘汰最久未使用的「仅预热、从未用于生成」项（bg=true），其次才淘汰最久未用项。
 // 旧实例在新实例建成后、队列静默后释放（destroy 掉的纹理可能仍被在途
 // submit 引用，Dawn 会报 Destroyed texture used in a submit）。
-function cacheRT(device, key, rt) {
+function cacheRT(device, key, rt, bg = false) {
   const dropped = [];
   _rtCache = _rtCache.filter((e) => {
     if (e.device === device && e.key === key) { dropped.push(e); return false; }
     if (e.device !== device) { dropped.push(e); return false; }
     return true;
   });
-  _rtCache.push({ device, key, rt });
-  while (_rtCache.length > RT_CACHE_MAX) dropped.push(_rtCache.shift());
+  _rtCache.push({ device, key, rt, bg: !!bg });
+  _initBackoff.delete(key);
+  const totalBytes = () => _rtCache.reduce((s, e) => s + rtBufferBytes(e), 0);
+  while (_rtCache.length > 1 && (_rtCache.length > RT_CACHE_MAX || totalBytes() > RT_CACHE_BYTES_MAX)) {
+    let victimIdx = _rtCache.findIndex((e) => e.bg && e.rt !== rt);
+    if (victimIdx < 0) victimIdx = _rtCache.findIndex((e) => e.rt !== rt);
+    if (victimIdx < 0) break;
+    dropped.push(_rtCache.splice(victimIdx, 1)[0]);
+  }
   _rt = rt;
   _rtKey = key;
   _rtDevice = device;
-  _initFailedAt = 0;
-  _initFailLogged = false;
   for (const old of dropped) {
     if (!old || !old.rt || old.rt === rt) continue;
     const oldRt = old.rt;
@@ -478,22 +531,30 @@ function cacheRT(device, key, rt) {
   return rt;
 }
 
-async function ensureRT(device, w, h) {
+async function ensureRT(device, w, h, opts) {
   // ★ 2.2.29：线性光 flow 估计开关（dataset 标志由 video.js 按设置同步）——
   //   线性化改变 trunk 输入分布，RT 管线与调优缓存都按它分叉
   const lin = (globalThis.document?.documentElement?.dataset?.rifeLinearFlow || '') === '1';
-  const key = w + 'x' + h + (lin ? ':lin' : '');
-  const cached = findCachedRT(device, key);
+  const key = rtCacheKey(w, h);
+  const isBg = !!(opts && opts.background);
+  const cached = findCachedRT(device, key, true);
   if (cached) {
-    _rt = cached; _rtKey = key; _rtDevice = device;
+    if (!isBg) markCacheForeground(device, key);
     return cached;
   }
   // _initFlights 是同键单飞的唯一事实源（不同尺寸可并行）；命中直接复用
-  for (const f of _initFlights) if (f.device === device && f.key === key) return f.promise;
-  // 失败退避：权重/编译错误不应每帧重试刷屏
-  if (initBackedOff()) return null;
+  for (const f of _initFlights) {
+    if (f.device === device && f.key === key) {
+      return isBg ? f.promise : f.promise.then((rt) => {
+        if (rt) markCacheForeground(device, key);
+        return rt;
+      });
+    }
+  }
+  // 失败退避：按尺寸键隔离，预热水位失败不影响主尺寸或其他视频
+  if (initBackedOff(key, device)) return null;
 
-  const flight = { device, key, promise: null };
+  const flight = { device, key, bg: isBg, promise: null };
   const promise = (async () => {
     try {
       _f16Supported = detectF16(device);
@@ -514,7 +575,7 @@ async function ensureRT(device, w, h) {
         convTune: convTune || undefined,
         linearFlow: lin,
       });
-      return cacheRT(device, key, rt);
+      return cacheRT(device, key, rt, isBg);
     } catch (e) {
       if (_rtKey === key && _rtDevice === device) { _rt = null; _rtKey = ''; _rtDevice = null; }
       // ★ 2026-12-22：扩展已更新/重载 —— 旧页面扩展上下文失效不是 RIFE 故障。
@@ -523,7 +584,7 @@ async function ensureRT(device, w, h) {
       //   误导排查方向。这里识别后一次性停试，仅提示刷新页面。
       if (isContextInvalidatedError(e) || extensionContextGone()) {
         _ctxInvalidated = true;
-        _initFailedAt = 0;
+        _initBackoff.clear();
         if (!_ctxInvalidatedLogged) {
           _ctxInvalidatedLogged = true;
           console.info('[HDR Vision] 扩展已更新或重载，旧页面停止初始化 RIFE'
@@ -531,11 +592,12 @@ async function ensureRT(device, w, h) {
         }
         return null;
       }
-      _initFailedAt = performance.now();
-      if (!_initFailLogged) {
-        _initFailLogged = true;
-        console.warn('[HDR Vision] RIFE 初始化失败，' + Math.round(INIT_RETRY_MS / 1000)
-          + 's 后重试（本窗口内用帧混合）:', e && e.message ? e.message : String(e));
+      const now = performance.now();
+      const prev = _initBackoff.get(key);
+      _initBackoff.set(key, { at: now, device });
+      if (!prev || prev.device !== device || now - prev.at >= INIT_RETRY_MS) {
+        console.warn('[HDR Vision] RIFE 初始化失败（' + w + 'x' + h + '），'
+          + Math.round(INIT_RETRY_MS / 1000) + 's 后重试该尺寸:', e && e.message ? e.message : String(e));
       }
       return null;
     }
@@ -758,8 +820,7 @@ function destroy() {
   if (_midTex) { try { _midTex.destroy(); } catch {} _midTex = null; }
   _rtKey = '';
   _rtDevice = null;
-  _initFailedAt = 0;
-  _initFailLogged = false;
+  _initBackoff.clear();
   _ctxInvalidated = false;          // ★ 2026-12-22：模块销毁/测试复位清失效标记
   _ctxInvalidatedLogged = false;
   _midTexDevice = null;

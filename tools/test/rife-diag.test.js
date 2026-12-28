@@ -29,7 +29,7 @@ const localeEn = JSON.parse(read('_locales/en/messages.json'));
 test('2.2.14（C3）rife-rt：submit 计数覆盖生产路径，多相位单 submit 只记一次', () => {
   const statsAt = rifeRtSrc.indexOf('const stats = { submits: 0, pairs: 0, phases: 0 };');
   assert.ok(statsAt > 0, 'createRT 需建立 stats 计数对象');
-  assert.ok(rifeRtSrc.includes('setStatic, pollStatic, pollStaticRaw, stats, linearFlow };'), 'rt 返回对象暴露 stats');
+  assert.ok(rifeRtSrc.includes('setStatic, pollStatic, pollStaticRaw, stats, linearFlow, bufferBytes: bufferBytesTotal };'), 'rt 返回对象暴露 stats 与中间缓冲字节数');
 
   // recordMulti：唯一 submit 前计数一次，phases 按 ts.length 累计
   const rmAt = rifeRtSrc.indexOf('function recordMulti(a, b, ts, outTexs, timedSlot, tsEndTs) {');

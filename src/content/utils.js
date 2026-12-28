@@ -112,6 +112,15 @@ function resolveHDRMode(settings, probe) {
   return probe?.transfer || 0;
 }
 
+// 实际送进 shader 的帧插值模式（0=off, 1=blend, 2=rife）。
+// HDR 源不生成 RIFE（mid 为 SDR 域，按 PQ/HLG 解码会错色/闪烁），用户选 RIFE 时
+// 主管线有效回退到 blend(1)。旧实现只停了生成，uniform 仍是 2，不满足 shader
+// (0.5, 1.5) 混合条件，画面静默退成原帧率直通。
+function resolveFrameInterpolationMode(settings, hdrMode) {
+  const fi = (settings && typeof settings.frameInterpolation === 'number') ? settings.frameInterpolation : 0;
+  return (hdrMode > 0 && fi === 2) ? 1 : fi;
+}
+
 // 色调求解由 src/shared/tone-math.js 提供（与弹窗共用同一份实现）
 // 每帧都会调用，缓存「同一 bt 对象 + 目标值 + 画布能力」的结果，避免重复的字符串指纹与查表
 const toneCache = { bt: null, w: NaN, m: NaN, hdr: null, result: null };
@@ -563,7 +572,10 @@ function computeUniformData(
   // ★ 阶段 2：色域映射（0=off, 1=clip, 2=compress）
   out[U.gamutMapping] = typeof settings.gamutMapping === 'number' ? settings.gamutMapping : 0;
   // ★ 阶段 4：帧插值（0=off, 1=blend, 2=rife）+ 插值位置（0=原帧, 0.5=中间帧）
-  out[U.frameInterpolation] = typeof settings.frameInterpolation === 'number' ? settings.frameInterpolation : 0;
+  // HDR 源选 RIFE 时有效回退 blend=1（与 resolveFrameInterpolationMode 同式；
+  // 此处内联保持 computeUniformData 独立可抽取单测）。
+  const fiRaw = typeof settings.frameInterpolation === 'number' ? settings.frameInterpolation : 0;
+  out[U.frameInterpolation] = (hdrMode > 0 && fiRaw === 2) ? 1 : fiRaw;
   out[U.frameIndex] = extra?.frameIndex ?? 0.0;
 }
 // ============ 1D 色调 LUT（阶段 2）============

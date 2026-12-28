@@ -402,8 +402,9 @@ test('P0：ensureRT 按 device+尺寸键控、失败退避、权重缓存、awai
   const src = readSrc('src/content/rife.js');
   assert.ok(/let _rtKey = ''/.test(src) && /let _rtDevice = null/.test(src),
     'rt 必须同时按尺寸与 device 键控（分辨率/设备切换都要重建）');
-  assert.ok(/for \(const f of _initFlights\) if \(f\.device === device && f\.key === key\) return f\.promise;/.test(src), '同键单飞（_initFlights 唯一事实源）');
-  assert.ok(/const INIT_RETRY_MS = 30000;/.test(src) && /_initFailedAt/.test(src), '失败退避 30s');
+  assert.ok(/for \(const f of _initFlights\) \{[\s\S]{0,160}if \(f\.device === device && f\.key === key\)/.test(src), '同键单飞（_initFlights 唯一事实源）');
+  assert.ok(/const INIT_RETRY_MS = 30000;/.test(src) && /_initBackoff/.test(src)
+    && /initBackedOff\(key, device\)/.test(src), '失败退避 30s 且按尺寸键隔离');
   assert.ok(/_weightCache\.bin/.test(src), '权重必须缓存（重建不重新 fetch 2.9MB）');
   // await ensureRT 必须在 try 内 —— 否则初始化失败会变成未捕获异常/永久 rejected
   const at = src.indexOf('async function generateMid');

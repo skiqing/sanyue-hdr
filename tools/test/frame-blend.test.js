@@ -83,3 +83,116 @@ test('2.2.11 回归：帧混合/关闭模式不得在后台生成 RIFE（仅 rif
   assert.ok(head.indexOf('frameInterpolation') < head.indexOf('_rifeProbeLogged'),
     '模式判断在探测日志与一切生成逻辑之前');
 });
+
+// ============================================================================
+// P0：HDR 源选 RIFE 回退 blend 的有效模式与 prevFrameTexture 生命周期
+// ============================================================================
+const vm = require('vm');
+
+function loadBlendBundle() {
+  const noop = () => {};
+  class FakeObserver {
+    observe() {} unobserve() {} disconnect() {} takeRecords() { return []; }
+  }
+  const ctx = {
+    console: { log: noop, info: noop, warn: noop, error: noop },
+    Promise, Map, Set, WeakSet, WeakMap, Math, Object, Array, JSON,
+    String, Number, Boolean, Error, TypeError, Float32Array, Uint16Array, Uint8Array, Date,
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    performance: { now: () => 0 },
+    document: {
+      createElement: () => ({ style: {}, getContext: () => null }),
+      querySelectorAll: () => [], querySelector: () => null,
+      addEventListener: noop, body: null, documentElement: null,
+    },
+    window: {}, navigator: { platform: 'Win32', gpu: null },
+    MutationObserver: FakeObserver, IntersectionObserver: FakeObserver,
+    requestAnimationFrame: () => 0, cancelAnimationFrame: noop,
+    GPUBufferUsage: {}, GPUShaderStage: {}, GPUMapMode: {},
+    GPUTextureUsage: { TEXTURE_BINDING: 1, COPY_DST: 2, STORAGE_BINDING: 4, RENDER_ATTACHMENT: 8, COPY_SRC: 16 },
+    VideoFrame: class { close() {} },
+  };
+  ctx.globalThis = ctx;
+  vm.createContext(ctx);
+  const bundle = [
+    '../shared/settings-schema.js', 'core.js', 'shaders.js', 'utils.js', 'tone-lut.js',
+    'shared-resources.js', 'base.js', 'video.js',
+  ].map((name) => read('src/content/' + name)).join('\n');
+  vm.runInContext(bundle + '\nthis.__B = { VideoRenderer, computeUniformData, resolveFrameInterpolationMode, U, UNIFORM_FLOATS, HDRSettings };', ctx);
+  return ctx.__B;
+}
+
+test('P0 行为：HDR 源选 RIFE 时 computeUniformData 输出 blend=1，SDR 仍为 2，且与解析函数一致', () => {
+  const B = loadBlendBundle();
+  const base = B.HDRSettings.deepClone(B.HDRSettings.DEFAULT_SETTINGS);
+  const settingsWithFi = (fi) => {
+    const s = B.HDRSettings.deepClone(base);
+    s.frameInterpolation = fi;
+    return s;
+  };
+  for (const hdrMode of [0, 1, 2]) {
+    for (const fi of [0, 1, 2]) {
+      const s = settingsWithFi(fi);
+      const out = new Float32Array(B.UNIFORM_FLOATS);
+      B.computeUniformData(s, 1920, 1080, 1 / 1920, 1 / 1080, 0, null, out, { hdrMode });
+      const expectFi = (hdrMode > 0 && fi === 2) ? 1 : fi;
+      assert.equal(out[B.U.frameInterpolation], expectFi,
+        `hdrMode=${hdrMode} fi=${fi} → uniform ${out[B.U.frameInterpolation]}`);
+      assert.equal(B.resolveFrameInterpolationMode(s, hdrMode), expectFi, 'resolveFrameInterpolationMode 与 uniform 同口径');
+    }
+  }
+});
+
+test('P0 行为：prevFrameTexture 可从未建状态首次创建（不再死锁于早退）、带 RENDER_ATTACHMENT 并失效 copy 绑定缓存', async () => {
+  const B = loadBlendBundle();
+  const created = [];
+  const copies = [];
+  const stub = Object.create(B.VideoRenderer.prototype);
+  Object.assign(stub, {
+    video: { videoWidth: 1920, videoHeight: 1080 },
+    device: {
+      createTexture: (desc) => {
+        const t = { desc, destroyed: false, destroy() { this.destroyed = true; }, createView() { return { t }; } };
+        created.push(t);
+        return t;
+      },
+      queue: {
+        copyExternalImageToTexture: (src, dst) => copies.push({ src, dst }),
+        onSubmittedWorkDone: () => new Promise(() => {}), // 挂起模拟在途队列：旧纹理不能立即销毁
+      },
+    },
+    _prevFrameTexture: null,
+    _prevFrameW: 0,
+    _prevFrameH: 0,
+    _copyBindGroup: { old: true },
+    _copyBindGroupTexture: { old: true },
+  });
+  const P = B.VideoRenderer.prototype;
+  assert.equal(stub._prevFrameTexture, null, '初始 prevFrameTexture 为空（复现旧 bug 前置状态）');
+  // 旧实现此处直接 return、永远不创建纹理；修复后必须建出来
+  P._copyCurrentToPrevFrame.call(stub);
+  assert.equal(created.length, 1, '首次调用即创建 prevFrameTexture');
+  const usage = created[0].desc.usage;
+  assert.ok(usage & 8, '带 RENDER_ATTACHMENT（copyExternalImageToTexture 规范用途要求）');
+  assert.ok(usage & 1 && usage & 2, '带 TEXTURE_BINDING | COPY_DST');
+  assert.equal(copies.length, 1, '拷贝当前帧到 prevFrameTexture');
+  assert.equal(stub._prevFrameTexture, created[0]);
+  assert.equal(stub._copyBindGroup, null, 'prev 纹理变化使缓存的 _copyBindGroup 失效（binding 5 不残留旧 view）');
+  assert.equal(stub._copyBindGroupTexture, null);
+
+  // 同尺寸再次调用复用纹理；尺寸变化重建且旧纹理延迟到队列静默后销毁
+  P._copyCurrentToPrevFrame.call(stub);
+  assert.equal(created.length, 1, '同尺寸复用不重建');
+  stub.video.videoWidth = 1280; stub.video.videoHeight = 720;
+  P._copyCurrentToPrevFrame.call(stub);
+  assert.equal(created.length, 2, '尺寸变化重建 prevFrameTexture');
+  assert.equal(created[0].destroyed, false, '在途队列未静默前不立即销毁旧 prev 纹理');
+});
+
+test('P0 接线：_renderFrame 用有效模式 blendDraw 初始化/首帧对齐并更新 prev 帧', () => {
+  const videoSrc = read('src/content/video.js');
+  assert.ok(videoSrc.includes('const blendDraw = resolveFrameInterpolationMode(this.settings, this.hdrMode) === 1;'),
+    '_renderFrame 按有效模式判定 blend（含 HDR 回退）');
+  assert.ok(videoSrc.includes('if (blendDraw) {\n        // 帧混合（含 HDR RIFE 回退 blend）'),
+    '画完更新 prev 帧同样走 blendDraw 而非原 settings.frameInterpolation');
+});

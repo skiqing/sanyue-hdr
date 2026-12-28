@@ -143,6 +143,6 @@ test('源码锚点：上下文失效判定与退避短路接线', () => {
   assert.ok(/_ctxInvalidated = true;/.test(rifeSrc), 'catch 分支置失效标记');
   assert.ok(/扩展已更新或重载，旧页面停止初始化 RIFE/.test(rifeSrc), '一次性提示文案');
   const catchAt = rifeSrc.indexOf('if (isContextInvalidatedError(e) || extensionContextGone()) {');
-  const retryAt = rifeSrc.indexOf('_initFailedAt = performance.now();', catchAt);
+  const retryAt = rifeSrc.indexOf('_initBackoff.set(key,', catchAt);
   assert.ok(catchAt > 0 && retryAt > catchAt, '失效分支在普通失败退避之前返回');
 });

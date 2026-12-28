@@ -296,6 +296,10 @@ class VideoRenderer {
     this._rifeDegradeAt = 0;      // 降级时刻（恢复探测的冷却基准）
     this._rifeCorsBlocked = false; // 跨域污染：RIFE 输入拷贝永久失败（本视频元素生命周期内）
     this._rifeHdrLogged = false;   // HDR 源不支持 RIFE 的日志只打一次
+    this._prevFrameTexture = null;
+    this._prevFrameW = 0;
+    this._prevFrameH = 0;
+    this._prevFrameValid = false;  // prev 纹理内容是否已是最近一帧
     this._rifeHalfRate = false;    // 半速 RIFE：隔帧生成（dispatch 开销减半）
     this._rifeFrameIdx = 0;        // 半速门控的帧计数
     // ★ P1-6：RIFE 的 prev/curr 双纹理乒乓。与取帧方式解耦（external 路径没有
@@ -1956,20 +1960,31 @@ class VideoRenderer {
     this._videoTextureFormat = format;
   }
 
-  // ★ 阶段 4：上一帧纹理（帧混合 / RIFE 的 prev 输入）
+  // ★ 阶段 4：上一帧纹理（帧混合的 prev 输入）。返回 true 表示新建/重建了纹理。
   _ensurePrevFrameTexture(w, h) {
-    if (this._prevFrameTexture && this._prevFrameW === w && this._prevFrameH === h) return;
-    if (this._prevFrameTexture) {
-      try { this._prevFrameTexture.destroy(); } catch {}
-      this._prevFrameTexture = null;
+    if (this._prevFrameTexture && this._prevFrameW === w && this._prevFrameH === h) return false;
+    const old = this._prevFrameTexture;
+    this._prevFrameTexture = null;
+    if (old) {
+      // 旧纹理可能仍被在途 submit 采样：等队列静默后再销毁
+      const destroyOld = () => { try { old.destroy(); } catch {} };
+      if (this.device.queue && this.device.queue.onSubmittedWorkDone) {
+        this.device.queue.onSubmittedWorkDone().then(destroyOld).catch(destroyOld);
+      } else destroyOld();
     }
     this._prevFrameTexture = this.device.createTexture({
       size: [w, h, 1],
       format: 'rgba16float',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      // RENDER_ATTACHMENT：copyExternalImageToTexture 目标纹理的规范要求用途
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
+        (GPUTextureUsage.RENDER_ATTACHMENT || 0),
     });
     this._prevFrameW = w;
     this._prevFrameH = h;
+    // copy 路径绑定组按 videoTexture 缓存，prev 纹理换新后必须让它重建（binding 5）
+    this._copyBindGroup = null;
+    this._copyBindGroupTexture = null;
+    return true;
   }
 
   _prevFrameView() {
@@ -1979,10 +1994,11 @@ class VideoRenderer {
 
   // ★ 阶段 4：把当前视频帧拷进 prevFrameTexture（帧混合用）
   _copyCurrentToPrevFrame() {
-    if (!this._prevFrameTexture || !this.video || !this.video.videoWidth) return;
+    if (!this.video || !this.video.videoWidth || !this.device) return;
     const w = this.video.videoWidth;
     const h = this.video.videoHeight;
     this._ensurePrevFrameTexture(w, h);
+    if (!this._prevFrameTexture) return;
     try {
       this.device.queue.copyExternalImageToTexture(
         { source: this.video, flipY: false, premultipliedAlpha: false },
@@ -4273,7 +4289,7 @@ class VideoRenderer {
       this._rifeMidTex = null;   // 防止残留 mid 被当 HDR 采样
       if (!this._rifeHdrLogged) {
         this._rifeHdrLogged = true;
-        console.info('[HDR Vision] HDR 源不支持 RIFE 帧插值（mid 为 8bit SDR 域），已用帧混合');
+        console.info('[HDR Vision] HDR 源不支持 RIFE 帧插值（mid 为 SDR 域），已自动回退为帧混合（blend）');
       }
       return;
     }
@@ -6809,6 +6825,20 @@ class VideoRenderer {
       // ★ 每个片源检测一次顶部绿条（源帧自带时裁掉）；换源必须重新判定（P1-1）
       if (!this._syncSourceState()) return this._skip('source');
 
+      // 有效帧混合（含 HDR 源选 RIFE 时的 blend 回退）：确保 prevFrameTexture
+      // 已建且尺寸匹配；首帧先拷当前帧作 prev，混合退化为恒等（不闪黑、不混黑），
+      // 画完后再把本帧存为下一帧的 prev。
+      const blendDraw = resolveFrameInterpolationMode(this.settings, this.hdrMode) === 1;
+      if (blendDraw) {
+        const prevFresh = this._ensurePrevFrameTexture(this.video.videoWidth, this.video.videoHeight);
+        if (prevFresh || !this._prevFrameValid) {
+          this._copyCurrentToPrevFrame();
+          this._prevFrameValid = true;
+        }
+      } else {
+        this._prevFrameValid = false;
+      }
+
       // ★ 2.2.7：RIFE 呈现调度 —— source tick 画延迟一帧的源帧（prevTex），
       //   mid tick 画刚生成的 mid，两拍交替 = 30fps 源输出 60 次/秒。
       //   rVFC 回调时新帧刚到达、mid 还没生成，所以源帧延迟一帧显示。
@@ -6941,8 +6971,8 @@ class VideoRenderer {
       //（RIFE mid 生成已挪到源帧回调：_renderWithVideoFrameCallback /
       //  _renderWithAnimationFrame 每帧调用一次 _maybeGenerateRifeMid，
       //  60Hz 呈现拍的 _renderFrame 不再触发生成）
-      if (this.settings?.frameInterpolation > 0 && this.settings?.frameInterpolation < 2) {
-        // 帧混合：prevFrameTexture 在「画完之后」更新为当前帧
+      if (blendDraw) {
+        // 帧混合（含 HDR RIFE 回退 blend）：prevFrameTexture 在「画完之后」更新为当前帧
         this._copyCurrentToPrevFrame();
       }
 
