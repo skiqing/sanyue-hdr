@@ -102,6 +102,11 @@ npm run test:acceptance # 真机验收矩阵（有头 Chrome + 扩展加载 + �
 npm run coverage       # 覆盖率门禁（tools 单测口径，对 §6.1 门槛设防）
 npm run rife:contract  # RIFE 帧插值数值契约（无头 Chrome 真跑 runtime）
 npm run rife:tune      # RIFE 卷积内核自动调优门禁（首次调优/缓存命中/数值等价/吞吐）
+npm run quality:prepare -- --id slow-01 --category slow --src clip.mp4 --smoke # 画质基准：抽帧准备语料
+npm run quality:smoke  # 画质基准 smoke 套件（30fps 抽取重建；缺语料/无 f16 记 SKIP）
+npm run quality        # 画质基准 full 套件
+npm run quality:check  # 画质基准门禁：最新结果 vs tools/quality-baseline.json（缺基线记 SKIP）
+npm run quality:report # 生成 Markdown 画质报表
 ```
 
 `check` 与 `check:node` 的关系是**一条链加一个子集**：`check:node` 只装纯 Node 能跑的环节，CI（`.github/workflows/check.yml`）也只调它，两边共用同一份定义。往 `check` 里加环节时**必须同时加进 `check:node`**，否则本地绿、远端不查，两边就开始漂移。`check-wgsl` / `check-shader-parity` / `check-dual-output` / `probe-knobs` / `check-rife-contract` / `check-rife-parity` / `check-rife-tune` / `baseline` 需要真实 Chrome + WebGPU，刻意留在 `check` 里 —— 托管 runner 没有 GPU，放进去只会变成假红灯（`check-rife-contract` / `check-rife-tune` 无 f16 时记 SKIP 而非失败）。`check-coverage` 是纯 Node，同时进 `check` 与 `check:node`。
@@ -127,6 +132,8 @@ npm run rife:tune      # RIFE 卷积内核自动调优门禁（首次调优/缓�
 | `profile-rife.js` | RIFE 帧时分解：GPU 忙时（pass 时间戳，requestDevice 申请 `timestamp-query`）/ 吞吐 / 墙钟三口径 + 逐 pass 分解；无时间戳设备只给吞吐/墙钟；`--check` CI 阈值（默认 7.0ms，`RIFE_PERF_MAX_MS` 可覆盖） |
 
 `tools/local-video/` 是本地调试用的静态服务器与测试页（Windows 下双击 `start.cmd`）。
+
+`tools/quality/` 是离线画质基准（30fps 抽取重建：生产 RIFE 单 mid vs 60fps 真值；指标 PSNR-Y / SSIM-Y / HF-PSNR / 时序误差，另带 nearest/blend 参照）。语料与结果放在 `bench/quality/`（版权/体积原因不入库），仓库只提交 `tools/quality-baseline.json`；口径与语料要求见 `docs/quality-bench-design-2026-12-28.md`。
 
 ## 目录结构
 

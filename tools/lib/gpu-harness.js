@@ -82,9 +82,10 @@ function freePort() {
 
 /**
  * 在无头 Chrome 里执行 pageHtml 中的 expression。
- * @param {string} pageHtml  完整 HTML（含 <script>）
+ * @param {string} pageHtml  完整 HTML（含 <script>）；给了 pageUrl 时可传空串
  * @param {string} expression  要 evaluate 的 JS 表达式，通常是 'window.__run()'
- * @param {{port?:number, warmupMs?:number, timeoutMs?:number}} [opts]
+ * @param {{port?:number, warmupMs?:number, timeoutMs?:number, pageUrl?:string}} [opts]
+ *   pageUrl：跳过本地临时文件，直接导航到给定 URL（画质基准用本地 HTTP 托管 PNG 与页面）
  * @returns {Promise<any>} expression 的返回值（returnByValue）
  */
 async function runInChrome(pageHtml, expression, opts = {}) {
@@ -93,8 +94,12 @@ async function runInChrome(pageHtml, expression, opts = {}) {
   const timeoutMs = opts.timeoutMs || 120000;
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hdrvision-gpu-'));
-  const page = path.join(tmp, 'page.html');
-  fs.writeFileSync(page, pageHtml, 'utf8');
+  let page = null;
+  if (!opts.pageUrl) {
+    page = path.join(tmp, 'page.html');
+    fs.writeFileSync(page, pageHtml, 'utf8');
+  }
+  const pageUrl = opts.pageUrl || ('file:///' + page.replace(/\\/g, '/'));
 
   const chromePath = findChrome();
   const chrome = spawn(chromePath, [
@@ -134,7 +139,7 @@ async function runInChrome(pageHtml, expression, opts = {}) {
       ws.send(JSON.stringify({ id, method, params }));
     });
     await send('Page.enable');
-    await send('Page.navigate', { url: 'file:///' + page.replace(/\\/g, '/') });
+    await send('Page.navigate', { url: pageUrl });
     await sleep(warmupMs);
     const r = await send('Runtime.evaluate', {
       expression,

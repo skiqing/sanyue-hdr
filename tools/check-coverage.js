@@ -28,6 +28,7 @@ const EXCLUDES = [
   'tools/baseline/**',         // 基线工具：运行验证
   'tools/check-*.js',           // 各门禁脚本自身（check-wgsl/parity/dual/contract/coverage）
   'tools/lib/**',               // 被门禁脚本引用的骨架，由各 check-* 运行验证
+  'tools/quality/**',           // 画质基准：prepare/bench/check/report 运行验证；metrics 由 quality-metrics 单测覆盖
 ];
 
 const THRESHOLDS = { lines: 50, branches: 52, functions: 24 };

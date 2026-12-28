@@ -20,3 +20,6 @@ _*.svg
 
 # 基线验收报告（派生产物，用 npm run verify 重新生成）
 tools/baseline/report-*.html
+
+# 画质基准语料与结果（版权/体积原因不入库；只提交 tools/quality-baseline.json）
+bench/

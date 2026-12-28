@@ -21,7 +21,12 @@
     "rife:contract": "node tools/check-rife-contract.js",
     "rife:tune": "node tools/check-rife-tune.js",
     "perf:frames": "node tools/perf-frames.js",
-    "test:acceptance": "node tools/acceptance.js"
+    "test:acceptance": "node tools/acceptance.js",
+    "quality:prepare": "node tools/quality/prepare.js",
+    "quality:smoke": "node tools/quality/bench.js --suite smoke",
+    "quality": "node tools/quality/bench.js --suite full",
+    "quality:check": "node tools/quality/check.js",
+    "quality:report": "node tools/quality/report.js"
   },
   "devDependencies": {
     "eslint": "^9.0.0",
