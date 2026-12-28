@@ -234,8 +234,8 @@ test('源码锚点：video.js 每渲染器自持 mid 输出纹理并传给 gener
   assert.ok(/this\._rifeMidTex = null;/.test(body), '尺寸变化后作废旧 mid 引用');
   assert.ok(videoSrc.includes('generateMid(this.device, prevTex, currTex, this._rifeTexW, this._rifeTexH, this._rifeOutTex)'),
     '生成调用传入自持 outTex');
-  assert.ok(/const rifeTexs = \[this\._rifeOutTex, this\._rifePrevTex, this\._rifeCurrTex\]/.test(videoSrc),
-    '销毁时统一延迟释放 RIFE 三张纹理');
+  assert.ok(/const rifeTexs = \[this\._rifeOutTex\]\s*\n\s*\.concat\(this\._rifeInPool \|\| \[this\._rifePrevTex, this\._rifeCurrTex\]\)/.test(videoSrc),
+    '销毁时统一延迟释放 RIFE 输出 + 输入纹理池全部纹理');
 });
 
 test('源码锚点：rife.js 多尺寸缓存/单飞/outTex 回退', () => {

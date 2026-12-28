@@ -123,6 +123,10 @@ const _RIFE_SEEK_STUCK_MS = 1500;
 const _RIFE_TIME_QUEUE_MAX = 6;        // 时基模式队列上限（可容纳 3–4 槽跳帧对 + 余槽）
 const _RIFE_TIME_LEAD_SLOTS = 2;       // 重建后首批槽启动 lead（推后 2 个输出槽周期，约 33ms）
 const _RIFE_TIME_MAX_SPAN = 0.5;       // 单对最大媒体跨度（秒）；超过按不连续重建
+// ★ 2.2.44（循环回跳后背景抖动）：RIFE 输入纹理池上限 —— prev（下一代输入）+ 待在
+//   队列里上屏的 source 槽位引用（时基队深最多 3 张）+ 少量余量，按需扩容；
+//   正常浅队深仍只用初始 2 张。
+const _RIFE_IN_TEX_MAX = 6;
 // ★ 2.2.26：显式质量档阶梯（模块级 —— _stepRifeTier 与 _ensureRifeTextures 共用）。
 //   Q0 画质基准实测 sharp 细节保留：基准档 0.63–0.69 / 720p 0.41–0.45 / 480p
 //   0.28–0.48 / 360p 0.34–0.44；PSNR 因「模糊奖励」随降档反而升高，不能当判据。
@@ -298,6 +302,8 @@ class VideoRenderer {
     //   videoTexture，也从 <video> 直接拷），并保证 prev 真的是上一帧而不是刚拷的当前帧。
     this._rifePrevTex = null;
     this._rifeCurrTex = null;
+    // ★ 2.2.44：RIFE 输入纹理池（prev/curr 只是池中两员；按需扩容，见 _pickRifeInTex）
+    this._rifeInPool = [];
     this._rifeOutTex = null;  // ★ 2.2.6：每渲染器自持的 mid 输出纹理（多视频并存互不销毁）
     this._rifeOutTexs = [];   // ★ 2.2.8：多相位 mid 输出纹理组（每对最多 _RIFE_MAX_PHASES 张，按倍率取用）
     // ★ 2.2.16：弹性槽位队列跨对保留未消费 mid 时，新一对生成需要另一组输出纹理，
@@ -2047,6 +2053,58 @@ class VideoRenderer {
     };
   }
 
+  // ★ 2.2.44：建一张 RIFE 输入纹理（rgba8unorm，16 对齐尺寸）。
+  _createRifeInTex() {
+    try {
+      if (!this.device || typeof this.device.createTexture !== 'function') return null;
+      return this.device.createTexture({
+        size: [this._rifeTexW, this._rifeTexH, 1],
+        format: 'rgba8unorm',
+        // ★ 2.1 修复：同 mid 纹理 —— 补 RENDER_ATTACHMENT，兼容把 copy 目标
+        //   与 attachment 引用合并校验的 Chrome/Dawn 版本
+        // ★ 2.2.0：补 COPY_SRC —— 诊断转储（_dumpTex）要从输入纹理读回，
+        //   缺它 copyTextureToBuffer 直接报 uncaptured error（蓝框转储静默失败）
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
+          GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+      });
+    } catch { return null; }
+  }
+
+  // ★ 2.2.44（循环回跳后背景抖动）：为当前帧挑一张「不在途」的输入纹理。
+  //   根因：source 槽位引用发布时的输入纹理上屏；旧实现只有 prev/curr 两张乒乓，
+  //   当待播队列深 ≥3 槽（lead/重建后常见，约 50ms 延迟）时，下一对/下下对的拷贝
+  //   会在该槽位仍排队时覆盖这张纹理 —— 该槽实际显示成 2 帧后的未来帧，呈现序列
+  //   变成「前跳 2 帧 → 回退半帧」的来回振荡（背景/环境明显抖动）。
+  //   避让集合：prev（下一代生成的输入）+ 待播 source 槽位引用的纹理；池不够按需扩
+  //   容到 _RIFE_IN_TEX_MAX。没有池（单测/旧 stub）时维持旧行为返回 _rifeCurrTex。
+  _pickRifeInTex() {
+    const pool = this._rifeInPool;
+    if (!pool || !pool.length) return this._rifeCurrTex || null;
+    const busy = new Set();
+    if (this._rifePrevTex) busy.add(this._rifePrevTex);
+    const slots = this._rifeSlots || [];
+    for (let i = this._rifeSlotIdx || 0; i < slots.length; i++) {
+      const d = slots[i];
+      if (d && d.kind === 'source' && d.tex) busy.add(d.tex);
+    }
+    for (const t of pool) {
+      if (t && !busy.has(t)) return t;
+    }
+    if (pool.length < _RIFE_IN_TEX_MAX) {
+      const fresh = this._createRifeInTex();
+      if (fresh) {
+        pool.push(fresh);
+        this._rifeInPool = pool;
+        return fresh;
+      }
+    }
+    // 兜底（理论到不了：池上限 ≥ prev + 最大在途源槽数）：复用非 prev 的任意一张
+    for (const t of pool) {
+      if (t && t !== this._rifePrevTex) return t;
+    }
+    return this._rifeCurrTex || null;
+  }
+
   _ensureRifeTextures(w, h) {
     // ★ P1-6：RIFE 输入的 prev/curr 双纹理（乒乓），与取帧路径解耦。
     //   external 路径没有 videoTexture，这里统一从 <video> 直接拷当前帧。
@@ -2072,19 +2130,23 @@ class VideoRenderer {
     this._rifeContentH = f.contentH;
     if (this._rifePrevTex && this._rifeCurrTex && this._rifeOutTex
         && this._rifeTexW === texW && this._rifeTexH === texH) return;
-    for (const key of ['_rifePrevTex', '_rifeCurrTex']) {
-      if (this[key]) { try { this[key].destroy(); } catch {} }
-      this[key] = this.device.createTexture({
-        size: [texW, texH, 1],
-        format: 'rgba8unorm',
-        // ★ 2.1 修复：同 mid 纹理 —— 补 RENDER_ATTACHMENT，兼容把 copy 目标
-        //   与 attachment 引用合并校验的 Chrome/Dawn 版本
-        // ★ 2.2.0：补 COPY_SRC —— 诊断转储（_dumpTex）要从输入纹理读回，
-        //   缺它 copyTextureToBuffer 直接报 uncaptured error（蓝框转储静默失败）
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
-          GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
-      });
+    // ★ 2.2.44：输入纹理改由池管理（见 _pickRifeInTex）。尺寸/档位变化重建时
+    //   把旧池全部销毁；初始两张仍作 prev/curr。
+    const oldPool = this._rifeInPool || [];
+    for (const t of oldPool) { try { t.destroy(); } catch {} }
+    if (this._rifePrevTex && !oldPool.includes(this._rifePrevTex)) {
+      try { this._rifePrevTex.destroy(); } catch {}
     }
+    if (this._rifeCurrTex && !oldPool.includes(this._rifeCurrTex)) {
+      try { this._rifeCurrTex.destroy(); } catch {}
+    }
+    this._rifeInPool = [];
+    this._rifeTexW = texW;
+    this._rifeTexH = texH;
+    this._rifePrevTex = this._createRifeInTex();
+    this._rifeCurrTex = this._createRifeInTex();
+    if (this._rifePrevTex) this._rifeInPool.push(this._rifePrevTex);
+    if (this._rifeCurrTex) this._rifeInPool.push(this._rifeCurrTex);
     // ★ 2.2.6：mid 输出纹理改为每渲染器自持（经 generateMid/generateMids 的
     //   outTex 传入）。旧实现由 HdrRife 全局唯一 _midTex 复用：同一页面两个
     //   <video>（主视频 + 预览/小窗）尺寸不同时，后生成的一路把前一路仍在渲染
@@ -4343,6 +4405,10 @@ class VideoRenderer {
     }
     // ★ 2.2.14（C3）：量主线程取帧提交耗时（import/copy + submit，窗口最近 16 次）
     const inputT0 = performance.now();
+    // ★ 2.2.44：从输入纹理池挑一张未被「prev / 待播 source 槽位」引用的纹理承接当前帧，
+    //   避免队深 ≥3 槽时覆盖仍排队的源帧纹理（否则该槽显示未来帧 → 背景来回抖动）。
+    const inTex = this._pickRifeInTex();
+    if (inTex) this._rifeCurrTex = inTex;
     const copied = this._copyVideoToRifeTex(this._rifeCurrTex, w, h);
     if (!copied) return;
     this._rifeInputCpuTimes.push(performance.now() - inputT0);
@@ -7056,7 +7122,8 @@ class VideoRenderer {
     // ★ 2.2.6：RIFE 纹理清理 —— mid 输出纹理归渲染器自持；在途 generateMid
     //   可能仍引用它们，统一等队列静默再销毁（Dawn 不再报 Destroyed texture）。
     this._rifeMidTex = null;
-    const rifeTexs = [this._rifeOutTex, this._rifePrevTex, this._rifeCurrTex]
+    const rifeTexs = [this._rifeOutTex]
+      .concat(this._rifeInPool || [this._rifePrevTex, this._rifeCurrTex])
       .concat((this._rifeOutTexs || []).slice(1))
       .concat(this._rifeOutTexs2 || [])
       .filter(Boolean);
@@ -7065,6 +7132,7 @@ class VideoRenderer {
     this._rifeOutTexs2 = [];
     this._rifePrevTex = null;
     this._rifeCurrTex = null;
+    this._rifeInPool = [];
     this._rifeMidTexs = [];
     this._rifeSlots = [];
     this._rifeLastShownTex = null;
