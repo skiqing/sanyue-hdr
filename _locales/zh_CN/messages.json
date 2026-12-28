@@ -1181,7 +1181,7 @@
    },
    "gamutMappingDesc": {
       "description": "Popup UI text (2.1 i18n)",
-      "message": "默认关闭。**clip** 等比缩放保持色相；**compress** 软压缩边界导数连续，比 clip 更平滑"
+      "message": "默认关闭（不改动色域）。开启后在线性光域按 OKLab 保持色相与明度压缩超色域色度，HDR BT.2020 源不再逐通道砍负偏色（推荐广色域片源选 **compress**）；**clip** 硬收敛到色域边界，**compress** 膝点后软压缩更平滑"
    },
    "gamutOff": {
       "description": "Popup UI text (2.1 i18n)",
@@ -1189,11 +1189,11 @@
    },
    "gamutClip": {
       "description": "Popup UI text (2.1 i18n)",
-      "message": "Clip（等比缩放）"
+      "message": "Clip（线性域硬收敛）"
    },
    "gamutCompress": {
       "description": "Popup UI text (2.1 i18n)",
-      "message": "Compress（软压缩）"
+      "message": "Compress（线性域软压缩）"
    },
    "collapseSection": {
       "description": "Popup UI text (2.1 i18n)",

@@ -1181,7 +1181,7 @@
    },
    "gamutMappingDesc": {
       "description": "Popup UI text (2.1 i18n)",
-      "message": "Off by default. **clip** scale keeps hue; **compress** soft-clamps boundary with continuous derivative, smoother than clip"
+      "message": "Off by default. When enabled, compresses out-of-gamut chroma in linear light (OKLab, preserving hue and lightness) so BT.2020 HDR sources no longer hue-shift from per-channel negative clipping (compress recommended for wide-gamut sources). **clip** maps hard to the gamut boundary; **compress** uses a smoother soft knee."
    },
    "gamutOff": {
       "description": "Popup UI text (2.1 i18n)",
@@ -1189,11 +1189,11 @@
    },
    "gamutClip": {
       "description": "Popup UI text (2.1 i18n)",
-      "message": "Clip (scale)"
+      "message": "Clip (linear-light hard)"
    },
    "gamutCompress": {
       "description": "Popup UI text (2.1 i18n)",
-      "message": "Compress (soft)"
+      "message": "Compress (linear-light soft)"
    },
    "collapseSection": {
       "description": "Popup UI text (2.1 i18n)",

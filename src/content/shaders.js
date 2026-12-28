@@ -365,21 +365,105 @@ return vec3<f32>(
 );
 }
 
-// ★ 阶段 2：色域映射 —— BT.2020 linear → sRGB gamut clip
-//   在 OKLab 之后、srgbEncode 之前调用（线性空间）。
-//   off=旁路；clip=等比缩放到 gamut 内；compress=软压缩（边界处平滑收敛）
+// ★ 线性光域 OKLab 色域映射（目标工作空间：BT.709 / sRGB 线性原色）
+//   原理：在线性光域按固定 OKLab 明度 L 与色相角 (a,b 方向) 二分求最大安全色度 Cmax，
+//   只压缩超出色域的那部分色度 C，不再按最大通道等比拉伸（那会改亮度），也不提前逐通道砍负
+//   （BT.2020 纯绿转 709 有负 R/B 分量，提前归零会造成明显色相偏移）。
+//   off=完全旁路；clip=硬收敛到 Cmax 内；compress=0.75*Cmax 膝点以上 C1 软压缩、渐近 Cmax。
+fn oklabCbrtSigned(x: f32) -> f32 {
+  return sign(x) * pow(max(abs(x), 1e-12), 1.0 / 3.0);
+}
+
+// 不做 max(c,0) 预截断的 OKLab 正/逆变换：允许输入带色域矩阵产生的少量负通道
+fn linearToOklabRaw(c: vec3<f32>) -> vec3<f32> {
+  let l = 0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b;
+  let m = 0.2119034982 * c.r + 0.6806995451 * c.g + 0.1073969566 * c.b;
+  let s = 0.0883024619 * c.r + 0.2817188376 * c.g + 0.6299787005 * c.b;
+  let l_ = oklabCbrtSigned(l);
+  let m_ = oklabCbrtSigned(m);
+  let s_ = oklabCbrtSigned(s);
+  return vec3<f32>(
+    0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+    1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+    0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_
+  );
+}
+
+fn oklabRawToLinear(lab: vec3<f32>) -> vec3<f32> {
+  let l_ = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
+  let m_ = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
+  let s_ = lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z;
+  let l = l_ * l_ * l_;
+  let m = m_ * m_ * m_;
+  let s = s_ * s_ * s_;
+  return vec3<f32>(
+     4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+    -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+    -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+  );
+}
+
+fn oklabInGamut01(c: vec3<f32>) -> bool {
+  return c.r >= -0.0002 && c.g >= -0.0002 && c.b >= -0.0002
+      && c.r <= 1.0002 && c.g <= 1.0002 && c.b <= 1.0002;
+}
+
+// 固定 L 与色相方向，二分 [0, 0.42] 求落入 [0,1] RGB 立方体的最大色度（10 次精度≈4e-4）。
+// sRGB 最大 OKLab 色度约 0.33 < 0.42，故 hi=0.42 在 [0,1] 明度范围内恒为色域外上界。
+fn oklabGamutMap01(labIn: vec3<f32>, compress: bool) -> vec3<f32> {
+  let C = length(labIn.yz);
+  let L = clamp(labIn.x, 0.0, 1.0);
+  if (C < 1e-6) { return vec3<f32>(L, 0.0, 0.0); }
+  var lo = 0.0;
+  var hi = 0.42;
+  let dir = labIn.yz / C;
+  for (var i = 0; i < 10; i = i + 1) {
+    let mid = (lo + hi) * 0.5;
+    if (oklabInGamut01(oklabRawToLinear(vec3<f32>(L, dir.x * mid, dir.y * mid)))) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  let cMax = lo;
+  var cNew = C;
+  if (compress) {
+    let cStart = 0.75 * cMax;
+    if (C <= cStart && oklabInGamut01(labIn)) { return vec3<f32>(L, labIn.y, labIn.z); }
+    if (C > cStart) {
+      let t = (C - cStart) / max(cMax - cStart, 1e-5);
+      cNew = cStart + (cMax - cStart) * (t / (1.0 + t));
+    }
+  } else {
+    if (C <= cMax && oklabInGamut01(labIn)) { return vec3<f32>(L, labIn.y, labIn.z); }
+    cNew = min(C, cMax);
+  }
+  let outLin = oklabRawToLinear(vec3<f32>(L, dir.x * cNew, dir.y * cNew));
+  return max(outLin, vec3<f32>(0.0));
+}
+
+// 输出端 [0,1] 线性光色域收敛：供肩点/饱和度调整之后的线性 RGB 使用
+fn gamutMapDisplayLinear01(lin: vec3<f32>) -> vec3<f32> {
+  return oklabGamutMap01(linearToOklabRaw(lin), uniforms.gamutMapping > 1.5);
+}
+
+// 解码后、软肩前的线性色域锥映射：保留 HDR 亮度尺度 mx（高光可 >1），只把 BT.2020→BT.709
+// 矩阵产生的负通道色度收进非负色域锥。色度本就在锥内的颜色原样返回（逐位不变）。
+fn gamutConeMapLinear(rgb: vec3<f32>) -> vec3<f32> {
+  let mx = max(rgb.r, max(rgb.g, rgb.b));
+  if (mx <= 1e-5) { return max(rgb, vec3<f32>(0.0)); }
+  if (min(rgb.r, min(rgb.g, rgb.b)) >= 0.0) { return rgb; }
+  let u = rgb / mx;
+  let mappedU = oklabGamutMap01(linearToOklabRaw(u), uniforms.gamutMapping > 1.5);
+  return max(mappedU, vec3<f32>(0.0)) * mx;
+}
+
+// SDR 路径调用入口：c 为 sRGB 编码域值（可能含 OKLab 饱和度产生的负值），
+// 先解码到线性光（srgbDecode1 线性段对负值仍成立），在线性光域做色域映射后再编码回。
 fn gamutClipLinear(c: vec3<f32>) -> vec3<f32> {
   if (uniforms.gamutMapping < 0.5) { return c; }
-  let mx = max(c.r, max(c.g, c.b));
-  if (mx <= 1.0) { return c; }
-  if (uniforms.gamutMapping < 1.5) {
-    // clip：等比缩放，保持色相
-    return c / mx;
-  }
-  // compress：软压缩 —— 超 1.0 的部分按比例收敛，边界处导数连续
-  let excess = mx - 1.0;
-  let softScale = 1.0 / (1.0 + excess * 0.5);
-  return c * softScale;
+  let mapped = gamutMapDisplayLinear01(srgbDecodeVec(c));
+  return vec3<f32>(srgbEncode1(mapped.r), srgbEncode1(mapped.g), srgbEncode1(mapped.b));
 }
 
 fn boostHighlights(color: vec3<f32>, threshold: f32, maxBoost: f32) -> vec3<f32> {
@@ -580,6 +664,10 @@ if (uniforms.inputBT2020 > 0.5) {
 }
 
 let refWhite = max(uniforms.refWhiteNits, 1.0);
+if (uniforms.gamutMapping > 0.5) {
+  // 线性光域色域锥映射：不提前逐通道砍负（BT.2020 饱和色负分量在 OKLab 恒色相下压缩）
+  return gamutConeMapLinear(lin) * uniforms.exposureMultiplier / refWhite;
+}
 return max(lin, vec3<f32>(0.0)) * uniforms.exposureMultiplier / refWhite;
 }
 
@@ -588,6 +676,32 @@ fn mapHDROutput(linIn: vec3<f32>) -> vec3<f32> {
 var lin = linIn;
 let refWhite = max(uniforms.refWhiteNits, 1.0);
 let peakRatio = max(uniforms.displayPeakNits, refWhite) / refWhite;
+
+if (uniforms.gamutMapping > 0.5) {
+  // 线性光域路径：软肩（线性）→ 线性光 OKLab 饱和度 → 线性域色域映射 → OETF。
+  // 不再先把高光 sRGB 编码后再套 OKLab、也不在末端逐通道 clamp 掩盖超色域。
+  if (uniforms.outputIsHDR > 0.5) {
+    let l = max(luminance(max(lin, vec3<f32>(0.0))), 1e-6);
+    lin = lin * (displayPeakShoulder(l, peakRatio) / l);
+  } else {
+    let l = max(luminance(max(lin, vec3<f32>(0.0))), 1e-6);
+    lin = lin * (softShoulder(l, ${wgslNum(HDR_SRC_SDR_KNEE)}, ${wgslNum(HDR_SRC_SDR_KNEE_WIDTH)}) / l);
+  }
+  lin = max(lin, vec3<f32>(0.0));
+  if (uniforms.skipSaturation < 0.5) {
+    // 在线性光 OKLab 域直接调色度（processInOKLab 的 L 权重按编码域设计，勿直接喂线性值）
+    let lab = linearToOklabRaw(lin);
+    let satW = mix(0.25, 1.0, smoothstep(0.10, 0.60, clamp(lab.x, 0.0, 1.0)));
+    let satEff = 1.0 + (uniforms.saturation - 1.0) * satW;
+    lin = max(oklabRawToLinear(vec3<f32>(lab.x, lab.y * satEff, lab.z * satEff)), vec3<f32>(0.0));
+  }
+  if (uniforms.outputIsHDR > 0.5) {
+    lin = gamutConeMapLinear(lin);
+    return vec3<f32>(srgbEncode1(max(lin.r, 0.0)), srgbEncode1(max(lin.g, 0.0)), srgbEncode1(max(lin.b, 0.0)));
+  }
+  lin = gamutMapDisplayLinear01(lin);
+  return vec3<f32>(srgbEncode1(lin.r), srgbEncode1(lin.g), srgbEncode1(lin.b));
+}
 
 var outc: vec3<f32>;
 if (uniforms.outputIsHDR > 0.5) {

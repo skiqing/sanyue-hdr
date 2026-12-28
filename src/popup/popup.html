@@ -353,11 +353,11 @@
           <div class="setting-header">
             <label for="gamut-mapping" data-i18n="gamutMappingLabel">色域映射</label>
           </div>
-          <p class="setting-desc" data-i18n="gamutMappingDesc">默认关闭。**clip** 等比缩放保持色相；**compress** 软压缩边界导数连续，比 clip 更平滑</p>
+          <p class="setting-desc" data-i18n="gamutMappingDesc">默认关闭（不改动色域）。开启后在线性光域按 OKLab 保持色相与明度压缩超色域色度，HDR BT.2020 源不再逐通道砍负偏色（推荐广色域片源选 **compress**）；**clip** 硬收敛到色域边界，**compress** 膝点后软压缩更平滑</p>
           <select id="gamut-mapping" class="select-input">
             <option value="off" data-i18n="gamutOff">关闭（默认）</option>
-            <option value="clip" data-i18n="gamutClip">Clip（等比缩放）</option>
-            <option value="compress" data-i18n="gamutCompress">Compress（软压缩）</option>
+            <option value="clip" data-i18n="gamutClip">Clip（线性域硬收敛）</option>
+            <option value="compress" data-i18n="gamutCompress">Compress（线性域软压缩）</option>
           </select>
         </div>
 
