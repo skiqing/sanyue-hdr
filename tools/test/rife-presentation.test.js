@@ -492,8 +492,8 @@ test('2.2.8 源码锚点：rVFC 取帧+生成，呈现走按输出周期抽槽�
   assert.ok(/if \(\(this\._rifeEpoch \|\| 0\) !== rifeEpoch\) return;/.test(videoSrc));
   assert.ok(videoSrc.includes('this._planRifePair(target.mEff)'), '按有效倍率规划相位');
   assert.ok(videoSrc.includes('globalThis.HdrRife.generateMids('), '多相位生成走 generateMids');
-  assert.ok(videoSrc.includes('generateMid(this.device, prevTex, currTex, this._rifeTexW, this._rifeTexH, this._rifeOutTex)'),
-    '无 generateMids 时保留单相位 generateMid 回退');
+  assert.ok(videoSrc.includes('generateMid(this.device, prevTex, currTex, this._rifeTexW, this._rifeTexH, outTexs[0] || null)'),
+    '无 generateMids 时保留单相位 generateMid 回退（用本批借出的 outTexs[0]）');
   assert.ok(videoSrc.includes('const pairId = this._publishRifePairSlots(plan, currTex);'),
     '2.2.36（P0-B）：生成前先发布本对槽位（source 带 B / mid 占位）');
   assert.ok(videoSrc.includes('this._fillRifePairMids(pairId, mids);'),
@@ -893,53 +893,66 @@ test('2.2.15（P0）源码锚点：跟随刷新率辅助、呈现采样循环在
   assert.ok(videoSrc.includes('const _RIFE_MAX_PHASES = 6;'), '每对最多 6 相位（= MAXT）');
 });
 
-test('2.2.16 行为：弹性槽位队列 —— 待播 mid 引用 A 组时生成换用 B 组，避免覆盖在播纹理', () => {
+test('统一租约池行为：待播 mid / hold 引用的纹理不被下一对借出覆盖，预算满背压不清队列', () => {
   const R = loadRuntime();
   const proto = R.VideoRenderer.prototype;
-  const A = [{ id: 'a0' }, { id: 'a1' }, { id: 'a2' }, { id: 'a3' }];
-  let bid = 0;
-  const stub = makeStub(R, {
-    _rifeOutTexs: A.slice(), _rifeOutTexs2: [], _rifeTexW: 1280, _rifeTexH: 720,
-    device: { createTexture: () => ({ id: 'b' + (++bid) }) },
-    _rifeSlots: [{ kind: 'mid', tex: A[0] }, { kind: 'source', tex: { id: 's' } }],
-    _rifeSlotIdx: 0,
-  });
-  const picked = proto._pickRifeOutTexs.call(stub, 2);
-  assert.equal(stub._rifeOutTexs2.length, 6, '需要时按需分配 6 张备用输出纹理（MAXT=6）');
-  assert.ok(picked.every((t) => stub._rifeOutTexs2.includes(t)), '选用不含待播 mid 的 B 组');
-  assert.equal(picked.length, 2);
+  const PoolCtor = R.ctx.LeaseTexturePool;
+  const makeDev = () => {
+    let seq = 0;
+    const created = [];
+    return {
+      created,
+      queue: { onSubmittedWorkDone: () => Promise.resolve() },
+      createTexture: (d) => {
+        const t = { id: 'm' + (++seq), format: d.format, size: d.size, destroy() {} };
+        created.push(t);
+        return t;
+      },
+    };
+  };
 
-  // 待播只有 source（无 mid 引用）→ 继续用 A 组，不分配 B
-  const stub2 = makeStub(R, {
-    _rifeOutTexs: A.slice(), _rifeOutTexs2: [], _rifeTexW: 1280, _rifeTexH: 720,
-    _rifeSlots: [{ kind: 'source', tex: { id: 's' } }], _rifeSlotIdx: 0,
-  });
-  const p2 = proto._pickRifeOutTexs.call(stub2, 2);
-  assert.deepEqual(p2, A.slice(0, 2));
-  assert.equal(stub2._rifeOutTexs2.length, 0, '无 mid 冲突时不额外占显存');
+  const device = makeDev();
+  const pool = new PoolCtor({ device, maxCount: 20 });
+  const stub = makeStub(R, { device, _rifeTexPool: pool, _rifeTexW: 1280, _rifeTexH: 720 });
 
-  // n=6（MAXT）：B 组 6 张可一次给满（A 桩只有 4 张）
-  const stub5 = makeStub(R, {
-    _rifeOutTexs: A.slice(), _rifeOutTexs2: [], _rifeTexW: 1280, _rifeTexH: 720,
-    device: { createTexture: () => ({ id: 'bb' + (++bid) }) },
-    _rifeSlots: [{ kind: 'mid', tex: A[0] }, { kind: 'source', tex: { id: 's' } }],
-    _rifeSlotIdx: 0,
-  });
-  const p5 = proto._pickRifeOutTexs.call(stub5, 6);
-  assert.equal(stub5._rifeOutTexs2.length, 6);
-  assert.equal(p5.length, 6, '6 相位全部避开待播 A[mid]');
-  assert.ok(p5.every((t) => stub5._rifeOutTexs2.includes(t)));
+  // 第 1 批借 2 张 → 落入待播 mid 槽位与 hold 引用 → 归还批次租约（转 externalRefs 保护）
+  const b1 = proto._pickRifeOutTexs.call(stub, 2);
+  assert.equal(b1.length, 2);
+  assert.notEqual(b1[0], b1[1], '同批两张不同实例');
+  stub._rifeSlots = [{ kind: 'mid', tex: b1[0] }, { kind: 'source', tex: { id: 's' } }];
+  stub._rifeLastShownTex = b1[1]; // 模拟 hold 正在显示 b1[1]
+  proto._releaseRifeGenOutLeases.call(stub);
 
-  // 两组都被排队引用（严重积压）：清待播队列后复用 A，避免覆盖在播纹理
-  const stub3 = makeStub(R, {
-    _rifeOutTexs: A.slice(), _rifeOutTexs2: [{ id: 'b0' }, { id: 'b1' }, { id: 'b2' }, { id: 'b3' }, { id: 'b4' }, { id: 'b5' }],
-    _rifeSlots: [{ kind: 'mid', tex: A[1] }, { kind: 'mid', tex: stub2._rifeOutTexs2 ? {} : {} }, { kind: 'mid', tex: { id: 'xB' } }],
-    _rifeSlotIdx: 0,
-  });
-  stub3._rifeSlots[1].tex = stub3._rifeOutTexs2[0];
-  const p3 = proto._pickRifeOutTexs.call(stub3, 1);
-  assert.deepEqual(p3, [A[0]]);
-  assert.equal(stub3._rifeSlots.length, 0, '两组都冲突时清空旧待播队列');
+  const b2 = proto._pickRifeOutTexs.call(stub, 2);
+  assert.equal(b2.length, 2);
+  assert.ok(b2.every((t) => t !== b1[0] && t !== b1[1]), '待播槽位与 hold 引用的纹理不被借出覆盖');
+  proto._releaseRifeGenOutLeases.call(stub);
+
+  // 未消费保护解除后可复用池内纹理，不无限新建
+  const countAfterB2 = device.created.length;
+  stub._rifeSlots = [];
+  stub._rifeLastShownTex = null;
+  pool.setExternalRefs(new Set());
+  const b3 = proto._pickRifeOutTexs.call(stub, 2);
+  assert.equal(b3.length, 2);
+  assert.equal(device.created.length, countAfterB2, '释放引用后复用池内空闲项不新建');
+  proto._releaseRifeGenOutLeases.call(stub);
+
+  // 硬预算耗尽（maxCount=2，全部仍被待播槽引用）：返回 [] 且不清空待播槽位
+  const dev2 = makeDev();
+  const smallPool = new PoolCtor({ device: dev2, maxCount: 2 });
+  const busy = proto._pickRifeOutTexs.call(makeStub(R, { device: dev2, _rifeTexPool: smallPool, _rifeTexW: 1280, _rifeTexH: 720 }), 2);
+  void busy;
+  const sStub = makeStub(R, { device: dev2, _rifeTexPool: smallPool, _rifeTexW: 1280, _rifeTexH: 720 });
+  sStub._rifeGenOutTexs = busy;
+  const sSlots = [{ kind: 'mid', tex: busy[0] }, { kind: 'mid', tex: busy[1] }];
+  sStub._rifeSlots = sSlots;
+  sStub._rifeSlotIdx = 0;
+  proto._releaseRifeGenOutLeases.call(sStub); // refs 归零但 externalRefs/槽位仍引用两张
+
+  const noOut = proto._pickRifeOutTexs.call(sStub, 1);
+  assert.equal(Array.isArray(noOut) && noOut.length, 0, '池预算满且无空闲可用时返回空数组');
+  assert.equal(sStub._rifeSlots.length, 2, '预算背压跳过：保留待播队列，不清空强写');
 });
 
 test('2.2.16 行为：full 静态挂起复用槽位 —— 不生成也按相位补发，避免回退重复源帧', () => {
@@ -980,7 +993,7 @@ test('2.2.16 源码锚点：静态挂起仅 full 显式开启；发布保留队�
     '生成前按待播槽位引用选择输出纹理组');
   assert.ok(videoSrc.includes('if (this._rifeFullStaticTick % 6 !== 0 && this._reuseRifeSlotsForStatic()) return;'),
     'full 静态挂起跳过帧仍补发复用槽位');
-  assert.ok(videoSrc.includes('.concat(this._rifeOutTexs2 || [])'), '销毁时释放备用输出组');
+  assert.ok(videoSrc.includes('this._rifeTexPool.destroy()'), '销毁时统一纹理池释放全部 RIFE 纹理');
 });
 
 test('2.2.17（P3-A）：呈现节拍吸附 —— 同频整数拍不因 rAF 抖动丢拍，异频保留容差', () => {
@@ -1207,16 +1220,20 @@ test('2.2.36（P0-C）：稀疏滑期窗口退场 —— 决策改 miss 窗口 +
   assert.ok(/dataset\?\.rifeGenDelay/.test(src), 'P0-B 测试钩子仍在');
 });
 
-test('2.2.18（P3-E）源码锚点与 6× 输出组：相位上限 6 / 输出纹理组 6 张', () => {
+test('2.2.18（P3-E）源码锚点与 6× 相位上限：统一池按需足额提供 6 相位输出', () => {
   const R = loadRuntime();
   const proto = R.VideoRenderer.prototype;
   const plan = proto._planRifePair;
-  const A = [{ id: 'a0' }, { id: 'a1' }, { id: 'a2' }, { id: 'a3' }, { id: 'a4' }, { id: 'a5' }];
-  const stub = makeStub(R, { _rifeOutTexs: A.slice(), _rifeOutTexs2: [], _rifeSlotIdx: 0, _rifeSlots: [] });
+  const device = {
+    queue: { onSubmittedWorkDone: () => Promise.resolve() },
+    createTexture: (d) => ({ format: d.format, size: d.size, destroy() {} }),
+  };
+  const stub = makeStub(R, { device, _rifeTexW: 1280, _rifeTexH: 720, _rifeSlotIdx: 0, _rifeSlots: [] });
   stub._rifeSlots = [{ kind: 'source', tex: { id: 's' } }];
   const picked = proto._pickRifeOutTexs.call(stub, 6);
-  assert.deepEqual(picked, A, 'A 组 6 张可直接服务 6×/5.76× 一对');
-  assert.equal(stub._rifeOutTexs2.length, 0, '无冲突不分配备用组');
+  assert.equal(picked.length, 6, '统一池一次足额借出 6 相位 mid（服务 6×/5.76× 一对）');
+  assert.ok(picked.every((t) => t.format === 'rgba16float' && t.size[0] === 1280), '借出均为 rgba16float 输入同尺寸纹理');
+  proto._releaseRifeGenOutLeases.call(stub);
 
   // 5.76×（144Hz 25×4）：每对最多 5 相位，carry 跨对保证平均 5.76 槽
   const sp = makeStub(R, {});
@@ -1245,8 +1262,6 @@ test('2.2.18（P3-E）源码锚点与 6× 输出组：相位上限 6 / 输出纹
   assert.ok(videoSrc.includes('const _RIFE_MAX_PHASES = 6;'), '相位上限常量（= MAXT 6）');
   assert.ok(rifeRtSrc.includes('const MAXT = 6;'), 'rife-rt 相位上限 6');
   assert.ok(videoSrc.includes('} else if (phases.length < _RIFE_MAX_PHASES) {'), '相位规划放开到 5');
-  assert.ok(/for \(let i = 1; i < _RIFE_MAX_PHASES; i\+\+\) \{\s*this\._rifeOutTexs\.push/.test(videoSrc),
-    'A 组输出纹理 5 张');
-  assert.ok(/for \(let i = 0; i < _RIFE_MAX_PHASES; i\+\+\) \{\s*arr\.push\(this\.device\.createTexture/.test(videoSrc),
-    'B 组输出纹理 5 张');
+  assert.ok(videoSrc.includes('_rifeMidDesc()'), 'mid 统一走 _rifeMidDesc 描述符向池借出');
+  assert.ok(videoSrc.includes("pool.acquire(desc, { tag: 'rife-mid', protect })"), 'mid 经统一池 acquire 借出租约');
 });

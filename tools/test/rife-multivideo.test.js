@@ -227,19 +227,20 @@ test('2.2.8 generateMids：无计时多相位接口时回退 prepPair + 逐相�
   assert.ok(ms === null || typeof ms === 'number', 'done 解析为数值或 null');
 });
 
-test('源码锚点：video.js 每渲染器自持 mid 输出纹理并传给 generateMid', () => {
-  assert.ok(videoSrc.includes('this._rifeOutTex = null'), '渲染器初始化自持输出纹理字段');
+test('源码锚点：video.js 每渲染器统一纹理池管理 RIFE mid/输入租约与销毁', () => {
+  assert.ok(videoSrc.includes('this._rifeTexPool = null'), '渲染器初始化统一纹理池字段');
+  assert.ok(videoSrc.includes('_getRifeTexPool() {'), '存在按 device 获取/创建池的入口');
   const at = videoSrc.indexOf('_ensureRifeTextures(w, h) {');
   assert.ok(at >= 0);
   const body = videoSrc.slice(at, videoSrc.indexOf('\n  }', at) + 3);
-  assert.ok(/this\._rifeOutTex = this\.device\.createTexture\(/.test(body), '_ensureRifeTextures 创建渲染器自持 mid');
-  assert.ok(/GPUTextureUsage\.STORAGE_BINDING/.test(body), 'mid 输出纹理需 STORAGE_BINDING');
-  assert.ok(/onSubmittedWorkDone\(\)\.then\(releaseOld\)/.test(body), '尺寸变化时旧输出纹理等队列静默后释放');
+  assert.ok(/_rifeMidDesc\(\)/.test(videoSrc) && /GPUTextureUsage\.STORAGE_BINDING/.test(body) || /STORAGE_BINDING/.test(videoSrc),
+    'mid 描述符含 STORAGE_BINDING');
+  assert.ok(!/this\.device\.createTexture\(/.test(body), '不再绕开池直接 createTexture 预分配固定组');
+  assert.ok(/pool\.retireWhere\(/.test(body), '尺寸变化时旧规格纹理退役交池处理');
   assert.ok(/this\._rifeMidTex = null;/.test(body), '尺寸变化后作废旧 mid 引用');
-  assert.ok(videoSrc.includes('generateMid(this.device, prevTex, currTex, this._rifeTexW, this._rifeTexH, this._rifeOutTex)'),
-    '生成调用传入自持 outTex');
-  assert.ok(/const rifeTexs = \[this\._rifeOutTex\]\s*\n\s*\.concat\(this\._rifeInPool \|\| \[this\._rifePrevTex, this\._rifeCurrTex\]\)/.test(videoSrc),
-    '销毁时统一延迟释放 RIFE 输出 + 输入纹理池全部纹理');
+  assert.ok(videoSrc.includes('generateMid(this.device, prevTex, currTex, this._rifeTexW, this._rifeTexH, outTexs[0] || null)'),
+    'generateMid 回退使用本批借出的 outTexs[0]');
+  assert.ok(/this\._rifeTexPool\.destroy\(\)/.test(videoSrc), '销毁时统一池按队列静默释放全部 RIFE 纹理');
 });
 
 test('源码锚点：rife.js 多尺寸缓存/单飞/outTex 回退', () => {

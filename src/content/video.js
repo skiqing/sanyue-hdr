@@ -83,7 +83,7 @@ const _PRESENT_RATES = [24, 25, 30, 48, 50, 60, 72, 75, 90, 100, 120, 144, 165, 
 //   抬到 144（6×）、25fps×4=100 → 144（5.76×）；120Hz 原有 24fps×2/×3/×4 →
 //   60/120/120（≤5×）不变。分数倍率（如 5.76×）单对最坏 ceil(mEff)-1 = 6 个
 //   内部相位（相位落点可能整对不踩边界），故相位上限 = rife-rt MAXT = 6，
-//   输出纹理组（A/B）各 6 张；`_planRifePair` 的 `phases.length < _RIFE_MAX_PHASES`。
+//   输出由统一带租约纹理池按实际相位按需借出；`_planRifePair` 的 `phases.length < _RIFE_MAX_PHASES`。
 const _RIFE_ALIGN_MAX_MUL = 6;
 // ★ 2.2.18（P3-E）：每对最多 mid 相位（= rife-rt MAXT=6；整数 6× 实际用 5 个）
 const _RIFE_MAX_PHASES = 6;
@@ -123,10 +123,11 @@ const _RIFE_SEEK_STUCK_MS = 1500;
 const _RIFE_TIME_QUEUE_MAX = 6;        // 时基模式队列上限（可容纳 3–4 槽跳帧对 + 余槽）
 const _RIFE_TIME_LEAD_SLOTS = 2;       // 重建后首批槽启动 lead（推后 2 个输出槽周期，约 33ms）
 const _RIFE_TIME_MAX_SPAN = 0.5;       // 单对最大媒体跨度（秒）；超过按不连续重建
-// ★ 2.2.44（循环回跳后背景抖动）：RIFE 输入纹理池上限 —— prev（下一代输入）+ 待在
-//   队列里上屏的 source 槽位引用（时基队深最多 3 张）+ 少量余量，按需扩容；
-//   正常浅队深仍只用初始 2 张。
-const _RIFE_IN_TEX_MAX = 6;
+// ★ 统一带租约纹理池预算（输入 rgba8unorm 与 mid rgba16float 共用同一个池）：
+//   张数/字节硬上限防积压时无限扩张；空闲缓存超 maxIdleCount 按 LRU 退役（等队列静默销毁）。
+const _RIFE_POOL_MAX_COUNT = 40;
+const _RIFE_POOL_MAX_BYTES = 512 * 1024 * 1024;
+const _RIFE_POOL_MAX_IDLE = 12;
 // ★ 2.2.26：显式质量档阶梯（模块级 —— _stepRifeTier 与 _ensureRifeTextures 共用）。
 //   Q0 画质基准实测 sharp 细节保留：基准档 0.63–0.69 / 720p 0.41–0.45 / 480p
 //   0.28–0.48 / 360p 0.34–0.44；PSNR 因「模糊奖励」随降档反而升高，不能当判据。
@@ -304,15 +305,11 @@ class VideoRenderer {
     this._rifeFrameIdx = 0;        // 半速门控的帧计数
     // ★ P1-6：RIFE 的 prev/curr 双纹理乒乓。与取帧方式解耦（external 路径没有
     //   videoTexture，也从 <video> 直接拷），并保证 prev 真的是上一帧而不是刚拷的当前帧。
-    this._rifePrevTex = null;
+    this._rifePrevTex = null;      // 统一纹理池输入租约持有字段（各持 1 次引用，swap 交换所有权）
     this._rifeCurrTex = null;
-    // ★ 2.2.44：RIFE 输入纹理池（prev/curr 只是池中两员；按需扩容，见 _pickRifeInTex）
-    this._rifeInPool = [];
-    this._rifeOutTex = null;  // ★ 2.2.6：每渲染器自持的 mid 输出纹理（多视频并存互不销毁）
-    this._rifeOutTexs = [];   // ★ 2.2.8：多相位 mid 输出纹理组（每对最多 _RIFE_MAX_PHASES 张，按倍率取用）
-    // ★ 2.2.16：弹性槽位队列跨对保留未消费 mid 时，新一对生成需要另一组输出纹理，
-    //   避免覆盖仍在排队的 mid（按需分配，未发生跨对 mid 时零额外显存）。
-    this._rifeOutTexs2 = [];
+    // ★ 统一带租约纹理池（输入与 mid 共用一个池实例，替换旧手写输入数组与固定 A/B 组缓存）。
+    this._rifeTexPool = null;
+    this._rifeGenOutTexs = [];     // 在途生成的 mid 批次租约（交付后释放，转由槽位/hold 字段 protect 保护）
     this._rifeTexW = 0;
     this._rifeTexH = 0;
     this._rifeHasPrev = false;
@@ -2069,138 +2066,130 @@ class VideoRenderer {
     };
   }
 
-  // ★ 2.2.44：建一张 RIFE 输入纹理（rgba8unorm，16 对齐尺寸）。
-  _createRifeInTex() {
-    try {
-      if (!this.device || typeof this.device.createTexture !== 'function') return null;
-      return this.device.createTexture({
-        size: [this._rifeTexW, this._rifeTexH, 1],
-        format: 'rgba8unorm',
-        // ★ 2.1 修复：同 mid 纹理 —— 补 RENDER_ATTACHMENT，兼容把 copy 目标
-        //   与 attachment 引用合并校验的 Chrome/Dawn 版本
-        // ★ 2.2.0：补 COPY_SRC —— 诊断转储（_dumpTex）要从输入纹理读回，
-        //   缺它 copyTextureToBuffer 直接报 uncaptured error（蓝框转储静默失败）
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
-          GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+  // 取得当前 device 的统一纹理池（device 变化时销毁旧池、用旧 device 队列静默释放旧纹理），
+  // 并同步外部字段/槽位直接引用集到池（借出与销毁双重保护）。
+  _getRifeTexPool() {
+    const PoolCtor = (typeof LeaseTexturePool !== 'undefined')
+      ? LeaseTexturePool : globalThis.LeaseTexturePool;
+    if (!PoolCtor || !this.device || typeof this.device.createTexture !== 'function') return null;
+    const cur = this._rifeTexPool;
+    let pool = cur;
+    if (!pool || pool.device !== this.device || pool._destroyed) {
+      if (pool) { try { pool.destroy(); } catch {} }
+      pool = new PoolCtor({
+        device: this.device,
+        maxCount: _RIFE_POOL_MAX_COUNT,
+        maxBytes: _RIFE_POOL_MAX_BYTES,
+        maxIdleCount: _RIFE_POOL_MAX_IDLE,
       });
-    } catch { return null; }
+      this._rifeTexPool = pool;
+    }
+    if (typeof pool.setExternalRefs === 'function') {
+      pool.setExternalRefs(this._rifePoolProtectSet());
+    }
+    return pool;
   }
 
-  // ★ 2.2.44（循环回跳后背景抖动）：为当前帧挑一张「不在途」的输入纹理。
-  //   根因：source 槽位引用发布时的输入纹理上屏；旧实现只有 prev/curr 两张乒乓，
-  //   当待播队列深 ≥3 槽（lead/重建后常见，约 50ms 延迟）时，下一对/下下对的拷贝
-  //   会在该槽位仍排队时覆盖这张纹理 —— 该槽实际显示成 2 帧后的未来帧，呈现序列
-  //   变成「前跳 2 帧 → 回退半帧」的来回振荡（背景/环境明显抖动）。
-  //   避让集合：prev（下一代生成的输入）+ 待播 source 槽位引用的纹理；池不够按需扩
-  //   容到 _RIFE_IN_TEX_MAX。没有池（单测/旧 stub）时维持旧行为返回 _rifeCurrTex。
-  _pickRifeInTex() {
-    const pool = this._rifeInPool;
-    if (!pool || !pool.length) return this._rifeCurrTex || null;
-    const busy = new Set();
-    if (this._rifePrevTex) busy.add(this._rifePrevTex);
-    const slots = this._rifeSlots || [];
-    for (let i = this._rifeSlotIdx || 0; i < slots.length; i++) {
-      const d = slots[i];
-      if (d && d.kind === 'source' && d.tex) busy.add(d.tex);
-    }
-    for (const t of pool) {
-      if (t && !busy.has(t)) return t;
-    }
-    if (pool.length < _RIFE_IN_TEX_MAX) {
-      const fresh = this._createRifeInTex();
-      if (fresh) {
-        pool.push(fresh);
-        this._rifeInPool = pool;
-        return fresh;
-      }
-    }
-    // 兜底（理论到不了：池上限 ≥ prev + 最大在途源槽数）：复用非 prev 的任意一张
-    for (const t of pool) {
-      if (t && t !== this._rifePrevTex) return t;
-    }
-    return this._rifeCurrTex || null;
+  // RIFE 输入描述符：rgba8unorm，16 对齐尺寸，usage 与 2.2.44 完全一致。
+  _rifeInDesc() {
+    return {
+      size: [this._rifeTexW, this._rifeTexH, 1],
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
+        GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    };
   }
 
-  _ensureRifeTextures(w, h) {
-    // ★ P1-6：RIFE 输入的 prev/curr 双纹理（乒乓），与取帧路径解耦。
-    //   external 路径没有 videoTexture，这里统一从 <video> 直接拷当前帧。
-    //   尺寸补齐到 16 的倍数（1080 → 1088）：RIFE 的 1/8 网络网格要求宽高
-    //   都能被 16 整除，1080 % 16 = 8 —— 不补齐的话 1080p 视频永远静默不生成。
-    // ★ 2.1：rifeDownscale 开启且长边 > 720 时把 RIFE 输入降到真 720p
-    //   （1280×720，按短边算系数：16:9 源两轴同乘 2/3，其他比例 fit 进
-    //   720p 框）。算力随像素数近似线性：1080p 实测均值 28ms（> 8ms 降级
-    //   阈值），720p 像素数约为其 (720/1080)² ≈ 44%；GPU 耗时随像素超线性，
-    //   实际耗时以真机降级链实测为准。主管线不受影响 —— mid 纹理上采样到
-    //   画布时由主管线 shader 的 UV 完成（见 _uvParams 修正）。
-    // ★ Phase 2（P2-4）：源长边 > 1440（2K/4K）一律降到 720p 输入 —— 4K 关闭
-    //   降采样时每帧 33MB 外部拷贝（≈2GB/s 带宽）必然击穿预算并连锁降级。
-    //   开关只影响 1080p 档（≤1440）：1080p 拷贝 8.3MB/帧尚可，开关交给用户。
-    const f = this._rifeFactorFor(w, h);
-    this._rifeDownscaleFactor = f.factor;
-    const texW = f.texW;
-    const texH = f.texH;
-    // ★ 2.2.0：内容实际尺寸（拷贝落点 + UV 修正用）。降采样时 external 拷贝
-    //   写 [contentW, contentH] 内容区而不是整幅纹理 —— 16 对齐留出的边距
-    //   不进画面；非降采样时内容 = 源尺寸（高补齐行由两段式拷贝填充）。
-    this._rifeContentW = f.contentW;
-    this._rifeContentH = f.contentH;
-    if (this._rifePrevTex && this._rifeCurrTex && this._rifeOutTex
-        && this._rifeTexW === texW && this._rifeTexH === texH) return;
-    // ★ 2.2.44：输入纹理改由池管理（见 _pickRifeInTex）。尺寸/档位变化重建时
-    //   把旧池全部销毁；初始两张仍作 prev/curr。
-    const oldPool = this._rifeInPool || [];
-    for (const t of oldPool) { try { t.destroy(); } catch {} }
-    if (this._rifePrevTex && !oldPool.includes(this._rifePrevTex)) {
-      try { this._rifePrevTex.destroy(); } catch {}
-    }
-    if (this._rifeCurrTex && !oldPool.includes(this._rifeCurrTex)) {
-      try { this._rifeCurrTex.destroy(); } catch {}
-    }
-    this._rifeInPool = [];
-    this._rifeTexW = texW;
-    this._rifeTexH = texH;
-    this._rifePrevTex = this._createRifeInTex();
-    this._rifeCurrTex = this._createRifeInTex();
-    if (this._rifePrevTex) this._rifeInPool.push(this._rifePrevTex);
-    if (this._rifeCurrTex) this._rifeInPool.push(this._rifeCurrTex);
-    // ★ 2.2.6：mid 输出纹理改为每渲染器自持（经 generateMid/generateMids 的
-    //   outTex 传入）。旧实现由 HdrRife 全局唯一 _midTex 复用：同一页面两个
-    //   <video>（主视频 + 预览/小窗）尺寸不同时，后生成的一路把前一路仍在渲染
-    //   采样的 mid 销毁，Dawn 报「Destroyed texture used in a submit」风暴。
-    // ★ 2.2.8：一次分配 _RIFE_MAX_PHASES 张（2.2.18 起 6 张，覆盖 6× 及 5.76× 的 6 相位），
-    //   首张仍写 _rifeOutTex（旧口径/诊断/销毁锚点沿用），其余放 _rifeOutTexs。
-    const oldOut = this._rifeOutTex;
-    const oldOuts = (this._rifeOutTexs && this._rifeOutTexs.length)
-      ? this._rifeOutTexs.slice() : (oldOut ? [oldOut] : []);
-    if (this._rifeOutTexs2 && this._rifeOutTexs2.length) {
-      for (const t of this._rifeOutTexs2) oldOuts.push(t);
-    }
-    this._rifeOutTex = this.device.createTexture({
-      size: [texW, texH, 1],
-      // ★ 2.2.26：mid 输出改 rgba16float —— 8bit 舍入（±1 LSB）在渐变/暗部
-      //   产生不可逆色带，dither 只能掩盖不能恢复；画布本身是 f16，采样零转换。
+  // RIFE mid 输出描述符：rgba16float，usage 与 2.2.26 完全一致。
+  _rifeMidDesc() {
+    return {
+      size: [this._rifeTexW, this._rifeTexH, 1],
       format: 'rgba16float',
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
         GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT |
         GPUTextureUsage.COPY_SRC,
-    });
-    this._rifeOutTexs = [this._rifeOutTex];
-    for (let i = 1; i < _RIFE_MAX_PHASES; i++) {
-      this._rifeOutTexs.push(this.device.createTexture({
-        size: [texW, texH, 1],
-        format: 'rgba16float',
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
-          GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT |
-          GPUTextureUsage.COPY_SRC,
-      }));
+    };
+  }
+
+  // 仍被渲染器字段直接引用的纹理集合（acquire 时作为 protect 额外保护）。
+  // 注意：不含裸 _rifeCurrTex —— 若它未被 prev/待播槽/hold 引用，允许被下一拍拷贝复用。
+  _rifePoolProtectSet() {
+    const s = new Set();
+    const add = (t) => { if (t) s.add(t); };
+    add(this._rifePrevTex);
+    add(this._rifeLastShownTex);
+    add(this._rifeMidTex);
+    add(this._rifeSeekingTex);
+    add(this._rifePairTexB);
+    for (const t of this._rifeMidTexs || []) add(t);
+    const slots = this._rifeSlots || [];
+    const start = Math.min(Math.max(0, this._rifeSlotIdx || 0), slots.length);
+    for (let i = start; i < slots.length; i++) {
+      const d = slots[i];
+      if (d && d.tex) add(d.tex);
     }
-    // 旧纹理可能仍被在途 submit 采样：等队列静默再销毁
-    if (oldOuts.length) {
-      const releaseOld = () => { for (const t of oldOuts) { try { t.destroy(); } catch {} } };
-      if (this.device.queue && this.device.queue.onSubmittedWorkDone) {
-        this.device.queue.onSubmittedWorkDone().then(releaseOld).catch(releaseOld);
-      } else releaseOld();
+    for (const t of this._rifeGenOutTexs || []) add(t);
+    return s;
+  }
+
+  // 把 _pickRifeInTex 借出的租约移交给 _rifeCurrTex 字段，并归还旧 _rifeCurrTex 的字段租约。
+  _assignRifeCurrInTex(tex) {
+    if (!tex) return;
+    const pool = this._rifeTexPool;
+    if (pool && pool.device === this.device) {
+      if (typeof pool.setExternalRefs === 'function') pool.setExternalRefs(this._rifePoolProtectSet());
+      if (this._rifeCurrTex && this._rifeCurrTex !== tex) pool.release(this._rifeCurrTex);
     }
+    this._rifeCurrTex = tex;
+  }
+
+  // 释放当前在途 mid 输出批次的租约（结果已写入 _rifeMidTex/_rifeMidTexs/槽位或已作废后调用）。
+  // 归还前先同步外部引用集，使已落槽/hold 的 mid 立刻转入外部引用保护，不被空闲 LRU 淘汰。
+  _releaseRifeGenOutLeases() {
+    const batch = this._rifeGenOutTexs;
+    const pool = this._rifeTexPool;
+    if (pool && typeof pool.setExternalRefs === 'function') {
+      pool.setExternalRefs(this._rifePoolProtectSet());
+    }
+    if (Array.isArray(batch) && batch.length && pool) {
+      for (const t of batch) pool.release(t);
+    }
+    this._rifeGenOutTexs = [];
+  }
+
+  // ★ 统一纹理池挑选输入纹理：避让 protect 集合（prev、待播源槽、hold/seek 钉住帧），
+  //   池内无空闲则按预算扩容（不借用已租出的纹理）；预算耗尽返回 null 由调用方本拍跳过。
+  _pickRifeInTex() {
+    const pool = this._getRifeTexPool();
+    if (!pool) return this._rifeCurrTex || null; // 无 WebGPU device 的单测桩兜底
+    const protect = this._rifePoolProtectSet();
+    return pool.acquire(this._rifeInDesc(), { tag: 'rife-in', protect });
+  }
+
+  _ensureRifeTextures(w, h) {
+    // 尺寸补齐到 16 的倍数、按画质档/降采样规则求输入尺寸（与 2.2.44 同一 _rifeFactorFor 口径，
+    // 输入/输出描述符尺寸、格式、usage 不变，仅纹理池改为统一带租约池）。
+    const f = this._rifeFactorFor(w, h);
+    this._rifeDownscaleFactor = f.factor;
+    const texW = f.texW;
+    const texH = f.texH;
+    this._rifeContentW = f.contentW;
+    this._rifeContentH = f.contentH;
+    if (this._rifePrevTex && this._rifeCurrTex
+        && this._rifeTexW === texW && this._rifeTexH === texH
+        && this._rifeTexPool && this._rifeTexPool.device === this.device) return;
+    const pool = this._getRifeTexPool();
+    this._releaseRifeGenOutLeases();
+    // 先解除旧纹理的所有字段引用与 prev/curr 租约（真正 destroy 交给池在 refs==0、
+    // 外部引用清零且队列静默后执行，修复旧输入池重建时直接 destroy 撞上在途 submit 的隐患）。
+    if (this._rifeTexPool) {
+      if (this._rifePrevTex) this._rifeTexPool.release(this._rifePrevTex);
+      if (this._rifeCurrTex) this._rifeTexPool.release(this._rifeCurrTex);
+    }
+    this._rifePrevTex = null;
+    this._rifeCurrTex = null;
+    this._rifeTexW = texW;
+    this._rifeTexH = texH;
     this._rifeMidTex = null;
     this._rifeMidW = 0;
     this._rifeMidH = 0;
@@ -2225,14 +2214,20 @@ class VideoRenderer {
     this._rifeGenPending = false;
     this._rifeMidPending = false;
     this._rifeMidShown = false;
-    this._rifeOutTexs2 = [];
-    this._rifeTexW = texW;
-    this._rifeTexH = texH;
     this._rifeHasPrev = false;   // 尺寸变化后上一帧失效
     this._rifeLastShownTex = null; // ★ 2.2.36（P0-B）：尺寸变化后旧纹理不能再 hold
     this._rifePairSeen = false;    // ★ 2.2.36（P0-C）：重建纹理后重新计稳态
     this._rifeSteadySince = 0;
     if (this._rifeCutGpu) this._rifeCutGpu.bindCache = [];   // ★ 2026-12-23：旧纹理 view 绑定作废
+    if (pool) {
+      pool.setExternalRefs(this._rifePoolProtectSet());
+      // 尺寸/档位变化的旧规格条目退役（不再借出，满足安全条件后销毁），同规格空闲条目保留复用。
+      pool.retireWhere((e) => e.desc.size[0] !== texW || e.desc.size[1] !== texH);
+      // mid 输出不再预分配固定 6 张 A 组（及 B 组 6 张），按需向统一池借出 _pickRifeOutTexs(n)。
+      this._rifePrevTex = pool.acquire(this._rifeInDesc(), { tag: 'rife-in' });
+      this._rifeCurrTex = pool.acquire(this._rifeInDesc(), { tag: 'rife-in' });
+      pool.setExternalRefs(this._rifePoolProtectSet());
+    }
   }
 
   // 把 <video> 当前帧写进 RIFE 输入纹理。跨域等失败返回 false（本帧不生成）。
@@ -2590,7 +2585,7 @@ class VideoRenderer {
     //   目标抬到「≤ 上限且能整除呈现帧率」的最小整数分频（24×2 → 60fps/mEff=2.5，
     //   25×2 → 60fps/mEff=2.4）；受上限或倍率上限限制抬不上去时保持原目标。
     //   ★ 2.2.15（P1）：倍率上限 4× → 5×（120Hz 上 24×3/×4 → 120，25×3/×4 → 120
-    //   需 4.8×），每对最多 4 张 mid 与现有 `_planRifePair`/`_rifeOutTexs` 一致；
+    //   需 4.8×），每对最多 4 张 mid 与现有 `_planRifePair` 一致；
     //   跟随刷新率且抬不上去（如 144Hz 上 24×4=96 需 6×）时退回不高于原目标、
     //   能整除呈现的最大分频（96 → 72），消除 1.25/1.5 槽抖动。
     //   逃逸阀与高侧钳制共用 dataset.rifePresentClamp='0'。
@@ -3436,7 +3431,7 @@ class VideoRenderer {
   }
 
   // 关闭 RIFE 插帧：作废 mid / 绑定组 / prev 与在途生成，渲染侧下一帧自然
-  //   退回原始帧。mid 纹理由渲染器自持（_rifeOutTex），这里只解除引用。
+  //   退回原始帧。mid 纹理来自统一纹理池，这里只解除字段引用（租约由槽位/字段保护或归还池）。
   _closeRifeForFpsCap() {
     this._rifeMidTex = null;
     this._rifeMidW = 0;
@@ -4166,49 +4161,29 @@ class VideoRenderer {
     try { return document?.documentElement?.dataset?.rifeTrace === '1'; } catch { return false; }
   }
 
-  // ★ 2.2.16：按需分配第二组 mid 输出纹理（_RIFE_MAX_PHASES 张，与 A 组同规格）。
-  _ensureRifeOutSetB() {
-    if (this._rifeOutTexs2 && this._rifeOutTexs2.length) return this._rifeOutTexs2;
-    const texW = this._rifeTexW;
-    const texH = this._rifeTexH;
-    if (!this.device || !texW || !texH) return [];
-    const arr = [];
-    try {
-      for (let i = 0; i < _RIFE_MAX_PHASES; i++) {
-        arr.push(this.device.createTexture({
-          size: [texW, texH, 1],
-          format: 'rgba16float',
-          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST |
-            GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT |
-            GPUTextureUsage.COPY_SRC,
-        }));
-      }
-    } catch {
-      for (const t of arr) { try { t.destroy(); } catch {} }
-      return [];
-    }
-    this._rifeOutTexs2 = arr;
-    return arr;
-  }
-
-  // ★ 2.2.16：选本对生成要写入的 mid 输出组 —— 避开仍被待播槽位引用的纹理。
+  // ★ 统一带租约池分配本对 mid 输出（n 张）：
+  //   逐张向统一池借出（refs+1，同批不会再借出同一张），protect 覆盖待播槽、_rifeMidTex(s)、
+  //   hold（_rifeLastShownTex）与 seek 钉帧纹理。租约记入 _rifeGenOutTexs，由生成 promise
+  //   收尾统一 _releaseRifeGenOutLeases() 归还；若预算不足则归还已借部分并返回 []（本对跳过），
+  //   不再像旧 A/B 两组那样清空待播队列或强写仍在排队的纹理。
   _pickRifeOutTexs(n) {
-    const A = this._rifeOutTexs || [];
-    let B = this._rifeOutTexs2 || [];
-    const inUse = new Set();
-    if (this._rifeSlotIdx < this._rifeSlots.length) {
-      for (const d of this._rifeSlots.slice(this._rifeSlotIdx)) {
-        if (d && d.kind === 'mid' && d.tex) inUse.add(d.tex);
+    this._releaseRifeGenOutLeases();
+    if (!(n > 0)) return [];
+    const pool = this._getRifeTexPool();
+    if (!pool) return [];
+    const protect = this._rifePoolProtectSet();
+    const desc = this._rifeMidDesc();
+    const picked = [];
+    for (let i = 0; i < n; i++) {
+      const t = pool.acquire(desc, { tag: 'rife-mid', protect });
+      if (!t) {
+        for (const u of picked) pool.release(u);
+        return [];
       }
+      picked.push(t);
     }
-    const free = (arr) => arr.length >= n && !arr.some((t) => inUse.has(t));
-    if (free(A)) return A.slice(0, n);
-    if (!B.length) B = this._ensureRifeOutSetB();
-    if (free(B)) return B.slice(0, n);
-    // 两组都被排队中的槽位引用（长时间卡顿/严重积压）：丢弃旧待播队列后复用 A
-    this._rifeSlots = [];
-    this._rifeSlotIdx = 0;
-    return A.slice(0, n);
+    this._rifeGenOutTexs = picked;
+    return picked;
   }
 
   // ★ 2.2.16：全图静态挂起（dataset.rifeStaticSkip='full' 显式开启）期间复用上一对
@@ -4424,7 +4399,8 @@ class VideoRenderer {
     // ★ 2.2.44：从输入纹理池挑一张未被「prev / 待播 source 槽位」引用的纹理承接当前帧，
     //   避免队深 ≥3 槽时覆盖仍排队的源帧纹理（否则该槽显示未来帧 → 背景来回抖动）。
     const inTex = this._pickRifeInTex();
-    if (inTex) this._rifeCurrTex = inTex;
+    if (!inTex) return;   // 输入池硬预算耗尽：本拍背压跳过，不覆盖仍被引用的 prev/待播源槽
+    this._assignRifeCurrInTex(inTex);
     const copied = this._copyVideoToRifeTex(this._rifeCurrTex, w, h);
     if (!copied) return;
     this._rifeInputCpuTimes.push(performance.now() - inputT0);
@@ -4507,9 +4483,9 @@ class VideoRenderer {
     const gen = typeof globalThis.HdrRife.generateMids === 'function'
       ? globalThis.HdrRife.generateMids(this.device, prevTex, currTex, this._rifeTexW, this._rifeTexH, plan.phases, outTexs)
       : (plan.phases.length === 1
-        ? globalThis.HdrRife.generateMid(this.device, prevTex, currTex, this._rifeTexW, this._rifeTexH, this._rifeOutTex)
+        ? globalThis.HdrRife.generateMid(this.device, prevTex, currTex, this._rifeTexW, this._rifeTexH, outTexs[0] || null)
         : null);
-    if (!gen) { this._rifeBusy = false; return; }
+    if (!gen) { this._releaseRifeGenOutLeases(); this._rifeBusy = false; return; }
     // ★ 2.2.36（P0-B）：测试钩子 —— dataset.rifeGenDelay=<ms> 人为延迟生成结果送达
     //   （默认关闭；供探针构造「mid 迟到」验证 hold 语义与 miss 观测，不影响正常播放）
     let genResult = gen;
@@ -4583,7 +4559,7 @@ class VideoRenderer {
         console.warn('[HDR Vision] RIFE 生成失败，降级到帧混合:',
           e && e.message ? e.message : String(e));
       })
-      .finally(() => { this._rifeBusy = false; });
+      .finally(() => { this._releaseRifeGenOutLeases(); this._rifeBusy = false; });
     // ★ 2026-12-23：GPU 异步切镜结论独立落地（不阻塞 mid 回填/上屏节奏）——
     //   读回约 9–10ms（一帧内），通常先于 mid 槽上屏把占位标 cut；若迟于回填，
     //   已回填未消费的 tex 会被撤回（_applyRifeCutVerdict）。
@@ -6085,7 +6061,7 @@ class VideoRenderer {
   //   用户改设置 = 新的手动基线，降级结论不能跨设置沿用。
   _resetRifeState() {
     // ★ 2.2.39（P1-E）：状态卫生 —— 清全部「决策/呈现/窗口/诊断」状态（换源/换设置 =
-    //   新基线）。刻意保留：资源引用（_rifePrevTex/_rifeCurrTex/_rifeOutTex*/
+    //   新基线）。刻意保留：资源引用（_rifePrevTex/_rifeCurrTex/_rifeTexPool/
     //   _rifeTexW/H/_rifeInUbo/_rifeStage*/_rifeInputViews —— 复用纹理避免重建；
     //   _rifeMidTex 已置 null、_rifeInUboKey 清空强制重写参数）、在途生成标志
     //   _rifeBusy（由生成 promise 的 finally 复位；epoch++ 已在途结果作废）、
@@ -7149,20 +7125,16 @@ class VideoRenderer {
       try { this._prevFrameTexture.destroy(); } catch {}
       this._prevFrameTexture = null;
     }
-    // ★ 2.2.6：RIFE 纹理清理 —— mid 输出纹理归渲染器自持；在途 generateMid
-    //   可能仍引用它们，统一等队列静默再销毁（Dawn 不再报 Destroyed texture）。
+    // ★ 统一纹理池清理：所有 RIFE 输入/mid 租约与池内缓存统一交池在队列静默后销毁
+    //   （Dawn 不报 Destroyed texture，也不漏未登记在个别字段里的纹理）。
     this._rifeMidTex = null;
-    const rifeTexs = [this._rifeOutTex]
-      .concat(this._rifeInPool || [this._rifePrevTex, this._rifeCurrTex])
-      .concat((this._rifeOutTexs || []).slice(1))
-      .concat(this._rifeOutTexs2 || [])
-      .filter(Boolean);
-    this._rifeOutTex = null;
-    this._rifeOutTexs = [];
-    this._rifeOutTexs2 = [];
+    if (this._rifeTexPool) {
+      try { this._rifeTexPool.destroy(); } catch {}
+      this._rifeTexPool = null;
+    }
     this._rifePrevTex = null;
     this._rifeCurrTex = null;
-    this._rifeInPool = [];
+    this._rifeGenOutTexs = [];
     this._rifeMidTexs = [];
     this._rifeSlots = [];
     this._rifeLastShownTex = null;
@@ -7197,14 +7169,6 @@ class VideoRenderer {
     this._rifeInBuf = null;
     this._rifeInProbeOn = false;
     this._rifeInTimes = [];
-    const releaseRifeTexs = () => {
-      for (const t of rifeTexs) { try { t.destroy(); } catch {} }
-    };
-    if (rifeTexs.length) {
-      if (this.device && this.device.queue && this.device.queue.onSubmittedWorkDone) {
-        this.device.queue.onSubmittedWorkDone().then(releaseRifeTexs).catch(releaseRifeTexs);
-      } else releaseRifeTexs();
-    }
     if (this.canvas && this.canvas.parentElement) {
       this.canvas.parentElement.removeChild(this.canvas);
     }

@@ -581,3 +581,255 @@ function computeUniformData(
 // ============ 1D 色调 LUT（阶段 2）============
 // r16float 纹理，6 行：0/1 单层 SDR/HDR，2/3 8bit 双层，4/5 16float 双层。
 // 指纹不变时不写 GPU；上传失败时返回 false，调用方置 useLUT=0 跳过映射避免黑屏。
+
+// ============ 统一带租约 GPU 纹理池（RIFE 输入 / mid 共用） ============
+// 设计契约：
+//   1. acquire(desc, opts) 借出一张 GPUTexture，同时持有 1 次引用（refs=1）。
+//      refs>0 的条目绝不借给后续 acquire；opts.protect（Set<GPUTexture>）声明
+//      「被外部字段直接引用但未走租约」的纹理集合，同样不借出；opts.tag 作分组标签。
+//      无空闲匹配项且未超预算（maxCount / maxBytes）时新建；达到硬预算返回 null
+//      （由调用方背压跳过，绝不抢占正在使用的纹理覆盖画面）。
+//   2. release(tex) 归还 1 次引用；retain(tex) 多持 1 次引用。幂等下限 refs>=0，
+//      且只管理本池创建的纹理（外部传入未登记的纹理 release 直接忽略）。
+//   3. retire(tex) / retireWhere(fn) 标记退役：不再借出，且不立即 destroy ——
+//      必须同时满足 refs===0 且 device.queue.onSubmittedWorkDone() 完成后才销毁，
+//      防止在途 submit 仍采样该纹理时报「Destroyed texture used in a submit」。
+//   4. 空闲（refs===0 未退役）缓存超过 maxIdleCount 时按 LRU 退役最久未用项。
+//   5. destroy() 终止本池：清空所有引用计数并退役全部条目，统一等队列静默销毁。
+class LeaseTexturePool {
+  constructor(options = {}) {
+    this.device = options.device || null;
+    this.maxCount = Number.isFinite(options.maxCount) && options.maxCount > 0
+      ? Math.floor(options.maxCount) : 40;
+    this.maxBytes = Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? options.maxBytes : 512 * 1024 * 1024;
+    this.maxIdleCount = Number.isFinite(options.maxIdleCount) && options.maxIdleCount > 0
+      ? Math.floor(options.maxIdleCount) : 12;
+    this._entries = new Map(); // GPUTexture -> entry
+    this._externalRefs = new Set(); // 外部字段/槽位直接引用的纹理集合（计入生命周期保护）
+    this._seq = 0;
+    this._destroyed = false;
+  }
+
+  static _bytesPerPixel(format) {
+    switch (format) {
+      case 'rgba16float': case 'bgra16float': case 'rg32float': return 8;
+      case 'rgba8unorm': case 'bgra8unorm': case 'rgba8unorm-srgb':
+      case 'bgra8unorm-srgb': case 'rg16float': case 'r32float': case 'r32uint': return 4;
+      case 'r16float': case 'r8unorm': return 2;
+      default: return 8; // 未知格式按保守上界估算，防预算超配
+    }
+  }
+
+  static _descInfo(desc) {
+    if (!desc || !Array.isArray(desc.size) || !desc.format) return null;
+    const w = Number(desc.size[0]) || 0, h = Number(desc.size[1]) || 1, d = Number(desc.size[2]) || 1;
+    if (!(w > 0 && h > 0)) return null;
+    const usage = desc.usage || 0;
+    const mip = desc.mipLevelCount || 1;
+    const bpp = LeaseTexturePool._bytesPerPixel(desc.format);
+    const pixels = w * h * d * (mip > 1 ? 1.34 : 1);
+    const norm = {
+      size: [w, h, d],
+      format: desc.format,
+      usage,
+      ...(desc.label ? { label: desc.label } : {}),
+    };
+    return {
+      key: `${w}x${h}x${d}:${desc.format}:${usage}:${mip}`,
+      bytes: Math.ceil(pixels * bpp),
+      desc: norm,
+    };
+  }
+
+  // 同步外部直接引用的纹理集合（如渲染器未消费槽位 d.tex、hold/seek 钉帧字段）。
+  // 外部引用既阻止借出，也阻止 destroy；从外部引用集中移除后自动重试待销毁项。
+  setExternalRefs(iterable) {
+    const next = new Set();
+    if (iterable && typeof iterable[Symbol.iterator] === 'function') {
+      for (const t of iterable) if (t) next.add(t);
+    }
+    this._externalRefs = next;
+    for (const entry of this._entries.values()) {
+      if (entry.retired || entry.wantDestroy) this._tryDestroy(entry);
+    }
+  }
+
+  // 借出一张纹理（显式租约计数 refs +1 归调用方持有）。失败/预算满返回 null。
+  acquire(desc, opts = {}) {
+    if (this._destroyed || !this.device || typeof this.device.createTexture !== 'function') return null;
+    const info = LeaseTexturePool._descInfo(desc);
+    if (!info) return null;
+    const protect = opts.protect instanceof Set ? opts.protect : null;
+    const tag = typeof opts.tag === 'string' ? opts.tag : '';
+
+    // 1) 先找完全匹配 key 的空闲未退役、无外部引用的条目，按 LRU（最小 lastUsed）挑选
+    let best = null;
+    for (const entry of this._entries.values()) {
+      if (entry.destroyed || entry.destroying || entry.retired) continue;
+      if (entry.refs !== 0 || entry.key !== info.key) continue;
+      if (this._externalRefs.has(entry.texture)) continue;
+      if (protect && protect.has(entry.texture)) continue;
+      if (!best || entry.lastUsed < best.lastUsed) best = entry;
+    }
+
+    // 2) 无空闲则受预算约束新建（预算计入所有未销毁条目，防退役销毁未完成时超配）
+    let entry = best;
+    if (!entry) {
+      let count = 0, bytes = 0;
+      for (const e of this._entries.values()) {
+        if (e.destroyed) continue;
+        count++;
+        bytes += e.bytes;
+      }
+      if (count >= this.maxCount || bytes + info.bytes > this.maxBytes) return null;
+      let texture = null;
+      try { texture = this.device.createTexture(info.desc); } catch { return null; }
+      if (!texture) return null;
+      entry = {
+        texture,
+        desc: info.desc,
+        key: info.key,
+        bytes: info.bytes,
+        tag,
+        refs: 0,
+        retired: false,
+        wantDestroy: false,
+        destroyQueued: false,
+        destroyed: false,
+        lastUsed: 0,
+      };
+      this._entries.set(texture, entry);
+    }
+
+    entry.refs++; // 借出后由调用方持有 refs 中的一份（新借/复用均 refs>=1）
+    entry.lastUsed = ++this._seq;
+    return entry.texture;
+  }
+
+  retain(texture) {
+    const entry = this._entries.get(texture);
+    if (!entry || entry.destroyed) return texture;
+    entry.refs++;
+    return texture;
+  }
+
+  release(texture) {
+    const entry = this._entries.get(texture);
+    if (!entry || entry.destroyed) return false;
+    if (entry.refs > 0) entry.refs--;
+    if (entry.refs === 0) {
+      entry.lastUsed = ++this._seq;
+      if (entry.retired || entry.wantDestroy) this._tryDestroy(entry);
+      else this._trimIdle();
+    }
+    return true;
+  }
+
+  refCount(texture) {
+    const entry = this._entries.get(texture);
+    return entry ? entry.refs : 0;
+  }
+
+  // 标记退役（不借出），安全延迟销毁
+  retire(texture) {
+    const entry = this._entries.get(texture);
+    if (!entry || entry.retired) return;
+    entry.retired = true;
+    this._tryDestroy(entry);
+  }
+
+  retireWhere(predicate) {
+    if (typeof predicate !== 'function') return 0;
+    let n = 0;
+    for (const entry of [...this._entries.values()]) {
+      if (entry.destroyed || entry.retired) continue;
+      if (predicate(entry)) {
+        entry.retired = true;
+        this._tryDestroy(entry);
+        n++;
+      }
+    }
+    return n;
+  }
+
+  _canDestroyNow(entry) {
+    if (entry.destroyed || this._externalRefs.has(entry.texture)) return false;
+    return (entry.retired || entry.wantDestroy || this._destroyed) && entry.refs === 0;
+  }
+
+  _tryDestroy(entry) {
+    if (entry.destroyed || entry.destroyQueued) return;
+    if (!this._canDestroyNow(entry)) { entry.wantDestroy = true; return; }
+    entry.destroyQueued = true;
+    const run = () => {
+      entry.destroyQueued = false;
+      if (entry.destroyed) return;
+      // 队列等待期间外部引用可能变化，回调触发时再复查一次
+      if (!this._canDestroyNow(entry)) return;
+      entry.destroyed = true;
+      this._entries.delete(entry.texture);
+      try { entry.texture.destroy(); } catch {}
+    };
+    const q = this.device && this.device.queue;
+    if (q && typeof q.onSubmittedWorkDone === 'function') {
+      try { q.onSubmittedWorkDone().then(run, run); } catch { run(); }
+    } else {
+      run();
+    }
+  }
+
+  _trimIdle() {
+    if (!this.maxIdleCount) return;
+    const idle = [];
+    for (const entry of this._entries.values()) {
+      if (entry.refs === 0 && !entry.retired && !entry.destroyQueued
+          && !entry.destroyed && !this._externalRefs.has(entry.texture)) idle.push(entry);
+    }
+    if (idle.length <= this.maxIdleCount) return;
+    idle.sort((a, b) => a.lastUsed - b.lastUsed);
+    const excess = idle.length - this.maxIdleCount;
+    for (let i = 0; i < excess; i++) this.retire(idle[i].texture);
+  }
+
+  stats() {
+    let leased = 0, idle = 0, retired = 0, externalHeld = 0, bytes = 0, count = 0;
+    for (const e of this._entries.values()) {
+      if (e.destroyed) continue;
+      count++;
+      bytes += e.bytes;
+      if (this._externalRefs.has(e.texture)) externalHeld++;
+      if (e.refs > 0) leased++;
+      else if (e.retired) retired++;
+      else idle++;
+    }
+    return { count, leased, idle, retired, externalHeld, bytes, maxCount: this.maxCount, maxBytes: this.maxBytes };
+  }
+
+  // 只读列出池内纹理（诊断用），不转移租约所有权
+  list({ tag, includeRetired = false } = {}) {
+    const out = [];
+    for (const e of this._entries.values()) {
+      if (e.destroyed) continue;
+      if (!includeRetired && e.retired) continue;
+      if (tag !== undefined && e.tag !== tag) continue;
+      out.push(e.texture);
+    }
+    return out;
+  }
+
+  destroy() {
+    this._destroyed = true;
+    this._externalRefs = new Set();
+    for (const entry of this._entries.values()) {
+      entry.retired = true;
+      entry.refs = 0; // 池销毁后调用方不再 release，统一按队列静默释放
+      entry.wantDestroy = false;
+      this._tryDestroy(entry);
+    }
+  }
+}
+
+if (typeof globalThis !== 'undefined') {
+  globalThis.LeaseTexturePool = LeaseTexturePool;
+}
