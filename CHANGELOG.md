@@ -8,6 +8,64 @@ Git 标签格式为 `vX.Y.Z`，日期为 GMT+8。
 
 ---
 
+## [2.2.45] — 2027-01-01
+
+修正 HDR PQ/HLG 在 Chrome WebGPU 下的色彩解码链路（根治发灰发白、偏色与真 HDR 被误判为 SDR），
+加入线性光域 OKLab 恒色相色域压缩，并修复 HDR 源选 RIFE 回退与纹理池稳定性问题。
+
+### 修复
+
+**HDR PQ/HLG 画面发灰发白、偏色与红块（采样输入域二次解码）**
+- 真机标定（8 级已知尼特无损 PQ 条纹 + HLG 条纹实测拟合）确认：Chrome 的 `texture_external`
+  与 `copyExternalImageToTexture` 对 PQ/HLG 返回的不是原始传输码值，而是
+  `srgbEncode(M_2020→709 × 传输码值)`（色域矩阵乘在传输码域而非线性域）。
+- 旧 `decodeHDRToLinear` 直接对采样值做 PQ/HLG EOTF，把约 45nit 的场景均值解成数百 nit 泛白、
+  纯色亮度暴涨；`decodeHDRToLinear` 现先 `srgbDecodeSignedExt` 逆伽马，BT.2020 源在码域乘逆矩阵
+  还原 PQ/HLG 码值，再 EOTF 转线性尼特并在线性域做 BT.2020→BT.709。PQ 与 HLG 输出一致性比值
+  1.0023；标定条纹 10/50/100/203/500/1000nit 还原为 10/49/102/203/506/1010nit（误差约 2% 内）。
+
+**真 HDR 被 auto 校准误判为 SDR**
+- 原 `_calibrateHDRSource` 以「>20% 像素亮度 >1.6×参考白」判「HDR 标记与像素不符」并强制降 SDR；
+  而真 HDR 高光超参考白本属常态（标准色域渐变卡实测 38%–44%，HDR10 片可达 97%），降 SDR 反而
+  让 PQ 按 SDR 曲线解释严重失真。现已退役该亮度直方图自动降级及相关探针/重试定时器，auto 模式
+  直接信任 `probe` 的 PQ/HLG 传输函数元数据；元数据本身标错的片源可显式选 `hdrSourceMode: 'sdr'`。
+
+**HDR 源选 RIFE 未真正回退 blend 与 prev 纹理死锁**
+- HDR 源选 RIFE 时有效插帧 uniform 回退为 `1`（运动自适应 blend），旧版只停生成、uniform 仍为 2，
+  不满足 shader 混合条件而静默退回原帧率直通。
+- 修复 `prevFrameTexture` 从未创建的创建顺序死锁（先拷当前帧作 prev 不闪黑，画完更新下一帧 prev），
+  补齐 `RENDER_ATTACHMENT` 用途与 bindGroup 缓存失效、旧纹理延迟到队列静默后销毁。
+- RIFE 初始化失败退避按 `(device, key)` 隔离（单个尺寸/预热失败不再拖累主尺寸和其他视频停 30s）；
+  `_rtCache` 改真 LRU（容量 2→4，附 384MiB 缓冲显存预算护栏）；权重 fetch 增加在途 Promise 单飞。
+
+**1D 色调 LUT 半精度进位 bug**
+- 修 `tone-math.js` `toHalf`：尾数四舍五入进位原与指数按位 OR（不进位），奇数指数边界把约 0.5
+  错编码成 0.25（LUT 亮度突然减半），改为加法合成。
+
+### 改进
+
+**线性光域 OKLab 恒色相色域映射（`gamutMapping` = `clip` / `compress`）**
+- 开启后 BT.2020→BT.709 在软肩前用 `gamutConeMapLinear` 保留 HDR 亮度尺度，在线性光域按 OKLab
+  恒明度/恒色相压缩超色域色度，不再提前 `max(lin, 0)` 逐通道砍负导致高饱和色偏色；BT.2020 纯蓝/
+  纯绿/纯红色相误差由 19.0° / 10.1° / 5.0° 收敛到 ≤0.01°。`clip` 改为线性域色域映射而非编码域缩放。
+- 出厂默认 `gamutMapping` 仍为 `off`（0），`off` 路径逐位不变；经真机 HDR 屏盲测验收（14 项 pass），
+  广色域 HDR 源推荐在 popup 手动选用 `compress`（色彩自然、与原生 HDR 直通接近）。
+
+### 内部与测试
+
+- RIFE 输入与 mid 纹理统一由带租约 `LeaseTexturePool` 管理（refs + 外部引用双保护、`onSubmittedWorkDone`
+  后销毁、40 张 / 512MiB / 12 空闲预算背压）；默认路径数值逐位不变（单测 13+ 用例与 3 路并发压测验证）。
+- 新增离线画质基准工具链 `tools/quality/*` 与真原生 60fps 基线 `tools/quality-baseline.json`
+  （12 个 1080p 真原生片段 48 对 smoke，RIFE PSNR-Y 35.3142dB vs blend 29.59dB；`quality:check` 可用）。
+- 新增 HDR 色彩 GPU 数值门禁 `tools/check-hdr-color.js`（`check:hdr`，已接入 `npm run check`）、
+  曲线 golden / f16 往返测试（5 用例）与 Chrome 采样域还原金标测试。
+
+### 验证
+
+- `npm test` 786/786（0 skipped）、`npm run lint` 0、覆盖率门禁 PASS、`npm run check` 整链全 PASS
+  （`check:hdr` 达标、RIFE parity max=0.0/255、baseline 48 组最大差异 0.00000）；`npm run quality:check`
+  12 PASS / 0 WARN / 0 FAIL。真机 HDR 屏验收 14 项 pass（M5 连跑 170s / 10 圈回跳零掉帧零警告）。
+
 ## [2.2.44] — 2026-12-28
 
 提升 RIFE 输入质量并修复一处循环播放抖动：降采样档位的输入纹理改为盒式抗混叠，循环回跳后
