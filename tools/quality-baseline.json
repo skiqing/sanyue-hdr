@@ -1,0 +1,182 @@
+{
+  "schema": 1,
+  "createdAt": "2026-12-31T21:25:16.423Z",
+  "suite": "smoke",
+  "variant": "clean",
+  "weightsSha256": "76428e1769f742a2aaad79996f2eb57cc29388a6dc21c242386ca9110c0bb397",
+  "env": {
+    "node": "v22.23.4",
+    "gpu": {
+      "vendor": "amd",
+      "architecture": "rdna-2",
+      "device": "",
+      "description": ""
+    }
+  },
+  "corpus": {
+    "path": "bench/quality/corpus.json",
+    "clips": 12,
+    "pairs": 48,
+    "ffmpeg": "ffmpeg version 9.1-full_build-www.gyan.dev Copyright (c) 2000-2026 the FFmpeg developers"
+  },
+  "thresholds": {
+    "psnrDropFail": 0.1,
+    "psnrDropWarn": 0.05,
+    "ssimDropFail": 0.002,
+    "hfDropFail": 0.15,
+    "hfDropWarn": 0.07,
+    "temporalRiseFailPct": 5,
+    "worstDropFail": 0.5,
+    "categoryPsnrDropFail": 0.2,
+    "categoryPsnrDropWarn": 0.1
+  },
+  "overall": {
+    "nClips": 7,
+    "psnrY": 35.3142,
+    "ssimY": 0.9631,
+    "hfPsnr": 40.311,
+    "p99Abs": 26.6563,
+    "temporal": 3.5969,
+    "blend": {
+      "psnrY": 29.5881,
+      "hfPsnr": 36.1045
+    },
+    "nearest": {
+      "psnrY": 26.4722,
+      "hfPsnr": 34.3269
+    },
+    "nPairs": 48,
+    "nCategories": 7
+  },
+  "byCategory": {
+    "anim": {
+      "nClips": 2,
+      "psnrY": 23.9277,
+      "ssimY": 0.9207,
+      "hfPsnr": 29.6108,
+      "p99Abs": 67.375,
+      "temporal": 6.8883,
+      "blend": {
+        "psnrY": 21.8119,
+        "hfPsnr": 25.9874
+      },
+      "nearest": {
+        "psnrY": 19.4669,
+        "hfPsnr": 24.5819
+      },
+      "nPairs": 8
+    },
+    "fast": {
+      "nClips": 1,
+      "psnrY": 32.755,
+      "ssimY": 0.9587,
+      "hfPsnr": 36.0203,
+      "p99Abs": 28.125,
+      "temporal": 4.025,
+      "blend": {
+        "psnrY": 23.6905,
+        "hfPsnr": 29.5535
+      },
+      "nearest": {
+        "psnrY": 20.9942,
+        "hfPsnr": 28.0115
+      },
+      "nPairs": 4
+    },
+    "night": {
+      "nClips": 2,
+      "psnrY": 36.2424,
+      "ssimY": 0.9812,
+      "hfPsnr": 47.4078,
+      "p99Abs": 27.1875,
+      "temporal": 2.5618,
+      "blend": {
+        "psnrY": 35.2485,
+        "hfPsnr": 47.0244
+      },
+      "nearest": {
+        "psnrY": 32.8078,
+        "hfPsnr": 44.425
+      },
+      "nPairs": 8
+    },
+    "people": {
+      "nClips": 2,
+      "psnrY": 38.0709,
+      "ssimY": 0.9789,
+      "hfPsnr": 40.3713,
+      "p99Abs": 13.5,
+      "temporal": 2.2492,
+      "blend": {
+        "psnrY": 34.3907,
+        "hfPsnr": 37.5608
+      },
+      "nearest": {
+        "psnrY": 30.4038,
+        "hfPsnr": 35.3884
+      },
+      "nPairs": 8
+    },
+    "slow": {
+      "nClips": 1,
+      "psnrY": 48.561,
+      "ssimY": 0.992,
+      "hfPsnr": 52.031,
+      "p99Abs": 2.875,
+      "temporal": 0.9267,
+      "blend": {
+        "psnrY": 38.3075,
+        "hfPsnr": 48.207
+      },
+      "nearest": {
+        "psnrY": 33.8313,
+        "hfPsnr": 46.809
+      },
+      "nPairs": 4
+    },
+    "text": {
+      "nClips": 2,
+      "psnrY": 33.1608,
+      "ssimY": 0.9707,
+      "hfPsnr": 34.8058,
+      "p99Abs": 23.8125,
+      "temporal": 3.5002,
+      "blend": {
+        "psnrY": 20.7864,
+        "hfPsnr": 24.0332
+      },
+      "nearest": {
+        "psnrY": 18.932,
+        "hfPsnr": 22.8271
+      },
+      "nPairs": 8
+    },
+    "texture": {
+      "nClips": 2,
+      "psnrY": 34.4817,
+      "ssimY": 0.9392,
+      "hfPsnr": 41.9299,
+      "p99Abs": 23.7188,
+      "temporal": 5.0274,
+      "blend": {
+        "psnrY": 32.8811,
+        "hfPsnr": 40.3655
+      },
+      "nearest": {
+        "psnrY": 28.8693,
+        "hfPsnr": 38.2451
+      },
+      "nPairs": 8
+    }
+  },
+  "worstPair": {
+    "clip": "anim-shapes-01",
+    "pairIdx": 18,
+    "category": "anim",
+    "motionBucket": "med",
+    "psnrY": 20.741,
+    "ssimY": 0.83783,
+    "hfPsnr": 22.337
+  },
+  "sourceResult": "bench/quality/results/2026-12-31T21-25-16-smoke-clean.json"
+}
