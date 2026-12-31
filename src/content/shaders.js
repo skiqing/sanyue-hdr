@@ -582,9 +582,9 @@ return color * uniforms.outputGain;
 }
 
 // ================= HDR 源（PQ / HLG）解码 =================
-// 说明：AV1 / HEVC 的 10bit HDR 帧经 importExternalTexture 进入 shader 时，
-// 数值仍是「编码后」的 PQ / HLG 信号（不是 sRGB）。若直接套用 SDR 曲线，
-// 会得到发灰、发白、对比度崩塌的画面 —— 这也是 AMD 上 AV1/HEVC HDR 异常的主因。
+// ★ 2.2.44 真机标定修正：Chrome WebGPU 视频纹理采样返回的并不是原始 PQ/HLG 码值，
+//   而是 Chrome 预转换后的扩展 sRGB 编码值（公式见 decodeHDRToLinear 注释）。
+//   因此 HDR 专线在解码前必须先用 srgbDecodeSignedExt 还原传输码值。
 fn srgbDecode1(x: f32) -> f32 {
 if (x <= 0.04045) { return x / 12.92; }
 return pow((x + 0.055) / 1.055, 2.4);
@@ -593,6 +593,15 @@ return pow((x + 0.055) / 1.055, 2.4);
 fn srgbEncode1(x: f32) -> f32 {
 if (x <= 0.0031308) { return x * 12.92; }
 return 1.055 * pow(max(x, 0.0), 1.0 / 2.4) - 0.055;
+}
+
+// 对称 sRGB 解码（负半轴用同一幂曲线）：Chrome 预转换色域矩阵在码域产生负分量，
+// 其负半轴编码也走 sRGB 幂曲线，不能用 x/12.92 线性段去解。
+fn srgbDecodeSignedExt(x: f32) -> f32 {
+let a = abs(x);
+var lin: f32;
+if (a <= 0.04045) { lin = a / 12.92; } else { lin = pow((a + 0.055) / 1.055, 2.4); }
+return select(lin, -lin, x < 0.0);
 }
 
 // SMPTE ST 2084 (PQ) EOTF：返回 0..1，1.0 = 10000 nits
@@ -626,6 +635,16 @@ let m = mat3x3<f32>(
 return m * c;
 }
 
+// 上式矩阵的精确逆（BT.709 → BT.2020）：用于还原 Chrome 在传输码域乘过的 BT.2020→BT.709 矩阵
+fn bt709ToBt2020Code(c: vec3<f32>) -> vec3<f32> {
+let mInv = mat3x3<f32>(
+  0.6274094, 0.0691248, 0.0164234,
+  0.3292603, 0.9195486, 0.0880478,
+  0.0432719, 0.0113208, 0.8956167
+);
+return mInv * c;
+}
+
 // ★ 1.3.22 / B-2：显示峰值软肩。
 //   与 softShoulder 同族，但语义不同 —— 这里限的是**物理峰值**
 //   （displayPeakNits / refWhiteNits），不是用户的艺术上限 highlightCeiling。
@@ -645,13 +664,25 @@ fn displayPeakShoulder(l: f32, peakRatio: f32) -> f32 {
 //   归一化后 1.0 = 参考白，与 SDR 源的 0..1 同域，空间算子的阈值可以直接复用；
 //   在 PQ 编码域里算方差会失真（暗部编码密集），所以必须放在解码之后。
 fn decodeHDRToLinear(cIn: vec3<f32>) -> vec3<f32> {
+// ★ 2.2.44 真机标定修正：PQ 与 HLG 视频经 texture_external / copyExternalImageToTexture
+//   进入 WebGPU shader 时，Chrome 已做过预转换，用已知尼特无损标定条纹实测拟合为：
+//     sample ≈ srgbEncode_signed( (inputBT2020 ? M_2020to709 : I) × 传输函数码值 RGB )
+//   注意矩阵乘在**传输码域**而非线性域（PQ 非线性，直接对码域矩阵乘积做 EOTF 会让纯色亮度暴涨）。
+//   正确还原顺序：逆 sRGB 伽马 → 码域乘逆矩阵还原 BT.2020 传输码 → PQ/HLG EOTF 到线性尼特
+//   → 在线性光域做 BT.2020→BT.709 色域转换。少做任何一步都会出现发灰泛白、偏色或校准误判。
+let sRgbDecoded = vec3<f32>(srgbDecodeSignedExt(cIn.r), srgbDecodeSignedExt(cIn.g), srgbDecodeSignedExt(cIn.b));
+var code = sRgbDecoded;
+if (uniforms.inputBT2020 > 0.5) {
+  code = bt709ToBt2020Code(sRgbDecoded);
+}
+
 var lin: vec3<f32>;
 if (uniforms.inputTransfer < 1.5) {
-  // PQ：0..1 → 0..10000 nits
-  lin = vec3<f32>(pqToLinear(cIn.r), pqToLinear(cIn.g), pqToLinear(cIn.b)) * 10000.0;
+  // PQ：0..1 → 0..10000 nits（code 已在码域逆矩阵还原为 BT.2020 PQ 码值，负尾差先截零）
+  lin = vec3<f32>(pqToLinear(max(code.r, 0.0)), pqToLinear(max(code.g, 0.0)), pqToLinear(max(code.b, 0.0))) * 10000.0;
 } else {
   // HLG：场景线性 → 显示线性（系统伽马 1.2）→ 0..1000 nits
-  let e = vec3<f32>(hlgToLinear(cIn.r), hlgToLinear(cIn.g), hlgToLinear(cIn.b));
+  let e = vec3<f32>(hlgToLinear(max(code.r, 0.0)), hlgToLinear(max(code.g, 0.0)), hlgToLinear(max(code.b, 0.0)));
   lin = vec3<f32>(
     pow(max(e.r, 0.0), 1.2),
     pow(max(e.g, 0.0), 1.2),

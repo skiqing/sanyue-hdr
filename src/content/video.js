@@ -31,6 +31,10 @@ const UF_UV_SCALE_Y = U.uvScaleY;
 const UF_UV_OFFSET_X = U.uvOffsetX;
 const UF_UV_OFFSET_Y = U.uvOffsetY;
 const UF_OUTPUT_GAIN = U.outputGain;
+const UF_GAMUT_MAPPING = U.gamutMapping;
+const UF_DEBAND_ENABLED = U.debandEnabled;
+const UF_SHARPEN_ENABLED = U.sharpenEnabled;
+const UF_FRAME_INTERPOLATION = U.frameInterpolation;
 
 // ★ 1.2.54：落后速率的测量窗口。
 //   太短时整数帧的抖动会被读成掉队（±1 帧 / 2s = ±0.5 帧/秒）；
@@ -1592,15 +1596,23 @@ class VideoRenderer {
       const lutReady = this.shared.toneLut.update(this.settings.bt2446a);
       computeUniformData(this.settings, W, H, 1 / W, 1 / H, 0, null, data, {
         outputIsHDR: true,
+        // 输出线性光（1.0 = 参考白），使下面的 l > 1.6 是真线性亮度阈值而不是 sRGB 编码值
+        outputLinear: true,
         hdrMode: this.hdrMode,
         inputBT2020: this.probe?.bt2020 === true,
         lutReady,
       });
-      // 纯测量：去掉曝光 / 饱和度 / 整体增益，只看解码结果
-      data[0] = 1.0;
-      data[1] = 1.0;
-      data[3] = 1.0;
-      data[36] = 1.0;
+      // 纯测量：去掉曝光 / 饱和度 / 整体增益，并关掉色域映射、deband、锐化、帧混合等会干扰
+      // 逐像素解码亮度分布的后处理。下标一律用 UF_*（历史硬编码 data[36] 实为 dualLayerEnabled，
+      // 本意清零的 outputGain 是 32）。
+      data[UF_EXPOSURE] = 1.0;
+      data[UF_SATURATION] = 1.0;
+      data[UF_SKIP_SATURATION] = 1.0;
+      data[UF_OUTPUT_GAIN] = 1.0;
+      data[UF_GAMUT_MAPPING] = 0.0;
+      data[UF_DEBAND_ENABLED] = 0.0;
+      data[UF_SHARPEN_ENABLED] = 0.0;
+      data[UF_FRAME_INTERPOLATION] = 0.0;
       this.device.queue.writeBuffer(this._probeUniform, 0, data);
 
       let bindGroup;

@@ -3,6 +3,8 @@
  * HDR 色彩链路 GPU 数值门禁（真实 WebGPU 渲染 videoShaderCodeCopy）。
  *
  * 为什么单独设这条门禁：
+ *   输入纹理由用例生成器按 Chrome WebGPU 视频采样的真实预转换域（srgbEncode(M×码值)）写入，
+ *   端到端覆盖采样域还原 + PQ/HLG 解码。
  *   既有 shader parity / dual-output 都固定 outputIsHDR=0 且不覆盖 PQ/HLG 映射
  *   细节、HLG 传输函数与 BT.2020 色域映射；baseline 虽含 hdrsrc 档位但只比
  *   历史快照（且 inputBT2020=0、gamutMapping=0）。本门禁直接对「物理公式预期值」
@@ -97,6 +99,18 @@ const BT2020_TO_709 = [
   [-0.0182, -0.1006, 1.1187],
 ];
 const mul2020 = (c) => BT2020_TO_709.map((r) => r[0] * c[0] + r[1] * c[1] + r[2] * c[2]);
+// 对称 sRGB OETF（负半轴走同一幂曲线）——与 WGSL srgbDecodeSignedExt 严格互逆
+function srgbEncSigned(x) {
+  const a = Math.abs(x);
+  const enc = a <= 0.0031308 ? a * 12.92 : 1.055 * Math.pow(a, 1 / 2.4) - 0.055;
+  return x < 0 ? -enc : enc;
+}
+// 模拟 Chrome WebGPU 视频纹理的真实采样值：srgbEncode_signed((BT.2020 ? M_2020to709 : I) × 传输码值RGB)
+// 与真机已知尼特无损标定条纹实测一致（texture_external 与 copyExternalImageToTexture 均符合）。
+function chromeVideoSampleFromCode(codeRgb, isBT2020) {
+  const coded = isBT2020 ? mul2020(codeRgb) : codeRgb.slice();
+  return coded.map(srgbEncSigned);
+}
 
 function hueErrDeg(linA, linB) {
   const a = linToOklab(linA), b = linToOklab(linB);
@@ -247,7 +261,14 @@ window.__run = async function () {
 
 function buildCases() {
   const list = [];
-  const add = (key, u, color) => list.push({ key, u: u || {}, color });
+  // HDR 源用例统一按 Chrome 视频采样域编码后写入 srcTex（rgba16float 保留负分量），
+  // 让门禁端到端验证真实的「采样域还原 → EOTF → 色域映射」链路；SDR 源输入不变。
+  const add = (key, u, color) => {
+    const uo = u || {};
+    const isHdrInput = uo.hdrSourceMode !== 0;
+    const c = isHdrInput ? chromeVideoSampleFromCode(color, uo.inputBT2020 === 1) : color;
+    list.push({ key, u: uo, color: c });
+  };
 
   // 1. PQ 解码 + HDR 画布（线性比例与物理峰值肩点）
   for (const n of [50, 100, 203, 500, 1000, 4000]) {
