@@ -67,7 +67,6 @@ const STARTUP_BACKOFF_MAX_MS = 8000;
 const MAX_STARTUP_BACKOFFS = 6;
 const SCAN_DEBOUNCE_MS = 200;
 // P1-3：HDR 标记校准拿不到探测结论时的最大重试次数（退避 1×、2×、3×… 基准间隔）
-const CALIBRATION_MAX_RETRIES = 4;
 // P2-7：device 级 GPU 校验错误预算。20 次/10s 视为「管线真的坏了」，
 // 先整体停用再延迟重建一次；错误计数按时间窗衰减，避免偶发抖动累积成永久停用。
 const GPU_ERROR_LIMIT = 20;

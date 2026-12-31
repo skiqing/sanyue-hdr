@@ -168,68 +168,14 @@ test('HDR 采样域：真机实测标定条纹采样值（PQ 与 HLG）经解码
     `纯红码值应还原为 ≈[0.5807,0,0]，实际 ${redCode.map((x) => x.toFixed(4))}`);
 });
 
-test('校准探针 _probeFrameStatsLocked：用 UF_* 命名索引写 outputGain（不写错 dualLayerEnabled=36）并输出线性光', async () => {
-  const { R } = loadRuntime();
-  const { U } = R;
-  // 锁死历史冲突事实：outputGain=32、dualLayerEnabled=36，两者绝不能混淆
-  assert.equal(U.outputGain, 32, 'outputGain 应在索引 32');
-  assert.equal(U.dualLayerEnabled, 36, 'dualLayerEnabled 应在索引 36');
-
-  let capturedUniform = null;
-  const probeTargetTex = { createView: () => ({}) };
-  const fakeBuffer = {
-    mapAsync: async () => {},
-    getMappedRange: () => new ArrayBuffer(32 * 32 * 8), // 全零 → above=0
-    unmap() {},
-  };
-  const device = {
-    createBuffer: () => ({ destroy() {} }),
-    createBindGroup: () => ({}),
-    importExternalTexture: () => ({}),
-    createCommandEncoder: () => ({
-      beginRenderPass: () => ({ setPipeline() {}, setBindGroup() {}, draw() {}, end() {} }),
-      copyTextureToBuffer() {},
-      finish: () => ({}),
-    }),
-    queue: {
-      writeBuffer: (_buf, _off, data) => { capturedUniform = Float32Array.from(data); },
-      submit() {},
-    },
-  };
-  const shared = {
-    getProbePipeline: async () => ({}),
-    getProbeTargets: () => ({ texture: probeTargetTex, buffer: fakeBuffer }),
-    sampler: {},
-    toneLut: { view: {}, sampler: {}, update: () => true },
-    getExternalLayout: () => ({}),
-    getCopyLayout: () => ({}),
-  };
-  const renderer = Object.create(R.VideoRenderer.prototype);
-  Object.assign(renderer, {
-    device, shared,
-    settings: {
-      mappingMode: 'power', powerCurve: { saturation: 1.4, exposure: 1.5 }, bt2446a: {},
-      gamutMapping: 2, saturation: 1.4, outputGain: 0.7,
-      deband: { enabled: true }, sharpen: { enabled: true },
-      frameInterpolation: 1, dualLayer: { enabled: true, layers: 2 },
-    },
-    hdrMode: 1, useExternalTexture: true,
-    probe: { bt2020: true },
-    _probeUniform: null,
-    _prevFrameView: () => null,
-    destroyed: false, failed: false,
-  });
-
-  const stat = await renderer._probeFrameStatsLocked();
-  assert.ok(stat && typeof stat.above === 'number' && stat.above >= 0, '应返回有效统计');
-  assert.ok(capturedUniform, '必须向探针 uniform 缓冲写入数据');
-  const u = capturedUniform;
-  assert.equal(u[U.outputGain], 1, 'outputGain(32) 必须被设为 1');
-  assert.equal(u[U.exposureMultiplier], 1, '纯测量曝光倍率必须重置为 1');
-  assert.equal(u[U.gamutMapping], 0, '纯测量应关闭 gamutMapping（即使设置里为 2）');
-  assert.equal(u[U.debandEnabled], 0, '纯测量应关闭 deband');
-  assert.equal(u[U.sharpenEnabled], 0, '纯测量应关闭 sharpen');
-  assert.equal(u[U.frameInterpolation], 0, '纯测量应关闭 frameInterpolation');
-  assert.equal(u[U.outputLinear], 1, '探针应请求 outputLinear=1 线性光输出，使 l>1.6 为真线性亮度');
-  assert.equal(u[U.dualLayerEnabled], 1, '纯测量不应篡改索引 36（dualLayerEnabled 保持 computeUniformData 原值）');
+test('auto 模式不再按像素亮度把真 HDR 降级 SDR（源码契约 + 元数据映射 + 显式 sdr 手动覆盖）', () => {
+  const videoSrc = read('src/content/video.js');
+  assert.ok(!videoSrc.includes('_calibrateHDRSource'), 'video.js 不得残留 _calibrateHDRSource 自动亮度降级');
+  assert.ok(!videoSrc.includes('_calibrationFallback'), 'video.js 不得残留 _calibrationFallback 状态');
+  assert.ok(!videoSrc.includes('HDR 标记与像素不符'), 'video.js 不得残留「HDR 标记与像素不符」自动降级逻辑');
+  const { ctx } = loadRuntime();
+  const resolveHDRMode = vm.runInContext('resolveHDRMode', ctx);
+  assert.equal(resolveHDRMode({ hdrSourceMode: 'auto' }, { transfer: 1, isHDR: true }), 1, 'auto + PQ 元数据 → hdrMode=1');
+  assert.equal(resolveHDRMode({ hdrSourceMode: 'auto' }, { transfer: 2, isHDR: true }), 2, 'auto + HLG 元数据 → hdrMode=2');
+  assert.equal(resolveHDRMode({ hdrSourceMode: 'sdr' }, { transfer: 1, isHDR: true }), 0, '显式 sdr → 0');
 });

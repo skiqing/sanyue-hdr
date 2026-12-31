@@ -1310,11 +1310,6 @@ function makeVideoRendererStub(R, overrides) {
     _autoSnapshot: false,
     useExternalTexture: true,
     nijiLucidCanvas: null,
-    _calibrated: true,
-    _calibrationFallback: true,
-    _calibrationAttempts: 2,
-    _calibrationTimer: null,
-    _calibrationRetryMs: 1,
     shared: { getExternalLayout: () => 'ext', getCopyLayout: () => 'copy' },
     _configureCanvas() {},
     _updateCanvasSize() {},
@@ -1345,8 +1340,6 @@ test('P1-1 行为：换集后重新检测，上一集的裁切与快照路径不
   assert.equal(fake._autoSnapshot, false, '裁切专用的快照路径要撤回');
   assert.equal(fake.useExternalTexture, true, '应回到零拷贝 external 路径');
   assert.equal(fake._cropSrcKey, 'https://a/2.mp4');
-  assert.equal(fake._calibrated, false, '新片源需要重新校准');
-  assert.equal(fake._calibrationFallback, false);
   assert.deepEqual(calls, ['configure', 'size', 'uniform']);
 
   // 同一片源的后续帧不应重复触发
@@ -1429,45 +1422,27 @@ test('P1-3 行为：共享探测排队执行，后来者不再被丢弃', async 
   assert.deepEqual(order, ['a:start', 'a:end', 'b:start']);
 });
 
-test('P1-3 行为：探测没结论时退避重试，不会一次判死', async () => {
+test('HDR auto 校准收口：信任 probe 传输函数元数据，不按亮度直方图降级 SDR；显式 sdr 仍可手动覆盖', () => {
   const R = loadRenderRuntime();
-  let calls = 0;
+  assert.equal(typeof R.VideoRenderer.prototype._calibrateHDRSource, 'undefined',
+    '按亮度自动降 SDR 的 _calibrateHDRSource 必须退役（真 HDR 大面积超白点是常态）');
+  const baseSettings = { hdrSourceMode: 'auto', gamutMapping: 2, frameInterpolation: 2, autoTune: { enabled: false } };
   const fake = makeVideoRendererStub(R, {
-    hdrMode: 2,
-    _calibrated: false,
-    _calibrationFallback: false,
-    _calibrationAttempts: 0,
-    _probeFrameStats: async () => {
-      calls++;
-      return calls < 3 ? null : { above: 0.5 };
+    hdrMode: 1,
+    settings: { ...baseSettings },
+    video: {
+      currentSrc: 'https://a/1.mp4', src: '', readyState: 4, videoWidth: 1920, videoHeight: 1080,
+      __hdrVisionProbe: { ok: true, transfer: 1, isHDR: true, bt2020: true, srcKey: 'https://a/1.mp4|1920x1080' },
     },
+    _requestRepaint() {},
+    _resetAutoDegrade() {},
+    _resetRifeState() {},
+    _resetCopyTarget() {},
   });
-
-  await fake._calibrateHDRSource();
-  assert.equal(fake._calibrated, false, '拿不到结论不能标记为已校准');
-
-  await new Promise((r) => setTimeout(r, 30));
-  assert.equal(calls, 3);
-  assert.equal(fake._calibrated, true);
-  assert.equal(fake.hdrMode, 0, '50% 像素超出白点 → 回退 SDR');
-  assert.equal(fake._calibrationFallback, true);
-});
-
-test('P1-3 行为：重试有上限，避免无限定时器', async () => {
-  const R = loadRenderRuntime();
-  let calls = 0;
-  const fake = makeVideoRendererStub(R, {
-    hdrMode: 2,
-    _calibrated: false,
-    _calibrationAttempts: 0,
-    _probeFrameStats: async () => { calls++; return null; },
-  });
-
-  await fake._calibrateHDRSource();
-  await new Promise((r) => setTimeout(r, 60));
-  assert.equal(calls, 5, '首次 + CALIBRATION_MAX_RETRIES(4) 次重试后停止');
-  assert.equal(fake._calibrated, true, '放弃时也要收敛，防止无限重试');
-  assert.equal(fake._calibrationTimer, null);
+  fake.updateSettings(baseSettings);
+  assert.equal(fake.hdrMode, 1, 'auto 模式 PQ 源保持 hdrMode=1，不因高亮像素降级 SDR');
+  fake.updateSettings({ ...baseSettings, hdrSourceMode: 'sdr' });
+  assert.equal(fake.hdrMode, 0, '用户显式选 hdrSourceMode=sdr 时仍可按 SDR 处理错标源');
 });
 
 test('P1-5 行为：DRM 视频不建渲染器，并计入 drmProtectedCount', () => {

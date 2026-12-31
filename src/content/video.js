@@ -31,10 +31,6 @@ const UF_UV_SCALE_Y = U.uvScaleY;
 const UF_UV_OFFSET_X = U.uvOffsetX;
 const UF_UV_OFFSET_Y = U.uvOffsetY;
 const UF_OUTPUT_GAIN = U.outputGain;
-const UF_GAMUT_MAPPING = U.gamutMapping;
-const UF_DEBAND_ENABLED = U.debandEnabled;
-const UF_SHARPEN_ENABLED = U.sharpenEnabled;
-const UF_FRAME_INTERPOLATION = U.frameInterpolation;
 
 // ★ 1.2.54：落后速率的测量窗口。
 //   太短时整数帧的抖动会被读成掉队（±1 帧 / 2s = ±0.5 帧/秒）；
@@ -248,13 +244,6 @@ class VideoRenderer {
     this._originalOpacity = null;
     this._opacitySaved = false;
     this._consecutiveFailures = 0;
-    this._calibrated = false;
-    this._calibrationFallback = false;
-    // P1-3：探测被别的视频占用时不是「结论」，需要可退避重试；旧实现直接把
-    // _calibrated 置死，导致页面里只有第一个视频能完成 HDR 标记校准。
-    this._calibrationAttempts = 0;
-    this._calibrationTimer = null;
-    this._calibrationRetryMs = 400;
     this._probeUniform = null;
     this._loggedOnce = false;
     // P1-7：站点重建播放器 DOM 时会删掉扩展插入的 canvas，
@@ -1375,12 +1364,12 @@ class VideoRenderer {
     if (document?.documentElement) {
       document.documentElement.dataset.rifeLinearFlow = settings.rifeLinearFlow ? '1' : '';
     }
-    const mode = settings.hdrSourceMode || 'auto';
-    if (mode !== 'auto') this._calibrationFallback = false;
+    // ★ 2.2.44：auto 模式直接信任 probe 探测到的 PQ/HLG 传输函数元数据，不再按像素亮度直方图降级 SDR。
+    //   HDR 内容本就有大面积高光超参考白（纯色彩渐变、HDR10 彩条等实测 38%~97% 超 1.6×参考白），
+    //   旧亮度阈值会把真 HDR 判成假 HDR 降 SDR，反而造成 PQ 按 SDR 解释的严重失真。若遇到元数据
+    //   本身标错的片源，由用户显式选 hdrSourceMode='sdr' 手动处理。
     const prevHdrMode = this.hdrMode;
-    this.hdrMode = (mode === 'auto' && this._calibrationFallback)
-      ? 0
-      : resolveHDRMode(settings, this.probe);
+    this.hdrMode = resolveHDRMode(settings, this.probe);
 
     // 1.3.32：用户把 HDR 源处理改成「跳过」时，已经存在的渲染器必须交回管理器。
     // 只把 hdrMode 置 0 会让扩展继续用 SDR 路径处理 HDR 帧 —— 与用户选择相反。
@@ -1512,179 +1501,6 @@ class VideoRenderer {
       if (a[i] !== b[i]) return false;
     }
     return true;
-  }
-
-  // ★ 一次性校准：auto 模式下，如果「PQ/HLG 标记」与实际像素不符
-  //   （解码后大面积超出 SDR 白点），自动回退到 SDR 处理，避免整屏发白/霓虹高光。
-  //   P1-3：只有拿到结论才置 _calibrated；探测被占用（排队后仍取不到）时退避重试。
-  async _calibrateHDRSource() {
-    if (this._calibrated || this.destroyed) return;
-    // 本来就不是 HDR / 用户显式指定了模式：无需探测，直接收敛
-    if (this.hdrMode === 0 || (this.settings?.hdrSourceMode || 'auto') !== 'auto') {
-      this._calibrated = true;
-      return;
-    }
-    try {
-      const stat = await this._probeFrameStats();
-      if (this.destroyed || this.failed) return;
-      if (!stat) {
-        this._retryCalibration();
-        return;
-      }
-      this._calibrated = true;
-      if (stat.above > 0.20) {
-        const pct = Math.round(stat.above * 100);
-        this.hdrMode = 0;
-        this._calibrationFallback = true;
-        // P2-1：降级到 SDR 后 copy 纹理没必要继续占 16float（8bit 只需要一半显存），
-        // 解锁让下一次取帧按 rgba8unorm 重建。
-        this._resetCopyTarget();
-        console.warn(
-          '[HDR Vision] HDR 标记与像素不符：' + pct +
-          '% 像素超出 SDR 白点 1.6 倍，已自动按 SDR 处理'
-        );
-        this._updateUniformBuffer(true);
-        this._renderFrame();
-      }
-    } catch (e) {
-      this._calibrated = true;
-      console.warn('[HDR Vision] 校准探测失败:', e);
-    }
-  }
-
-  // 探测没拿到结论（共享探测被占用 / 纹理未就绪 / 管线未编好）→ 退避重试。
-  // 旧实现直接 return 且 _calibrated 已置死，页面里只有第一个视频能被校准。
-  _retryCalibration() {
-    if (this.destroyed || this._calibrated || this._calibrationTimer) return;
-    this._calibrationAttempts++;
-    if (this._calibrationAttempts > CALIBRATION_MAX_RETRIES) {
-      this._calibrated = true;   // 放弃，避免留下无限定时器
-      return;
-    }
-    const delay = this._calibrationRetryMs * this._calibrationAttempts;
-    this._calibrationTimer = setTimeout(() => {
-      this._calibrationTimer = null;
-      this._calibrateHDRSource();
-    }, delay);
-  }
-
-  // ★ P1-3：探测必须排队。_probeTexture / _probeReadback 是 shared 级单例，
-  //   同时跑会互相覆盖；旧实现用 _probeBusy 直接丢弃后来者，等于放弃了其余视频的校准。
-  _probeFrameStats() {
-    if (!this.shared || typeof this.shared.withProbeLock !== 'function') return Promise.resolve(null);
-    return this.shared.withProbeLock(() => this._probeFrameStatsLocked());
-  }
-
-  async _probeFrameStatsLocked() {
-    if (this.destroyed || this.failed) return null;
-    const shared = this.shared;
-    if (!shared || shared._disposed) return null;
-    const pipeline = await shared.getProbePipeline(this.useExternalTexture);
-    if (!pipeline) return null;
-
-    const W = NOISE_PROBE_TILE;   // 与 getProbeTargets() 的纹理尺寸同一常量
-    const H = NOISE_PROBE_TILE;
-    const { texture, buffer } = shared.getProbeTargets();
-    try {
-      if (!this._probeUniform) {
-        this._probeUniform = this.device.createBuffer({
-          size: UNIFORM_BYTES,
-          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-        });
-      }
-      const data = new Float32Array(UNIFORM_FLOATS);
-      const lutReady = this.shared.toneLut.update(this.settings.bt2446a);
-      computeUniformData(this.settings, W, H, 1 / W, 1 / H, 0, null, data, {
-        outputIsHDR: true,
-        // 输出线性光（1.0 = 参考白），使下面的 l > 1.6 是真线性亮度阈值而不是 sRGB 编码值
-        outputLinear: true,
-        hdrMode: this.hdrMode,
-        inputBT2020: this.probe?.bt2020 === true,
-        lutReady,
-      });
-      // 纯测量：去掉曝光 / 饱和度 / 整体增益，并关掉色域映射、deband、锐化、帧混合等会干扰
-      // 逐像素解码亮度分布的后处理。下标一律用 UF_*（历史硬编码 data[36] 实为 dualLayerEnabled，
-      // 本意清零的 outputGain 是 32）。
-      data[UF_EXPOSURE] = 1.0;
-      data[UF_SATURATION] = 1.0;
-      data[UF_SKIP_SATURATION] = 1.0;
-      data[UF_OUTPUT_GAIN] = 1.0;
-      data[UF_GAMUT_MAPPING] = 0.0;
-      data[UF_DEBAND_ENABLED] = 0.0;
-      data[UF_SHARPEN_ENABLED] = 0.0;
-      data[UF_FRAME_INTERPOLATION] = 0.0;
-      this.device.queue.writeBuffer(this._probeUniform, 0, data);
-
-      let bindGroup;
-      if (this.useExternalTexture) {
-        const ext = this.device.importExternalTexture({ source: this.video });
-        bindGroup = this.device.createBindGroup({
-          layout: shared.getExternalLayout(),
-          entries: [
-            { binding: 0, resource: ext },
-            { binding: 1, resource: shared.sampler },
-            { binding: 2, resource: { buffer: this._probeUniform } },
-            { binding: 3, resource: shared.toneLut.view },
-            { binding: 4, resource: shared.toneLut.sampler },
-            { binding: 5, resource: this._prevFrameView() || shared.toneLut.view },
-          ],
-        });
-      } else {
-        if (!this.videoTexture) return null;
-        bindGroup = this.device.createBindGroup({
-          layout: shared.getCopyLayout(),
-          entries: [
-            { binding: 0, resource: this.videoTexture.createView() },
-            { binding: 1, resource: shared.sampler },
-            { binding: 2, resource: { buffer: this._probeUniform } },
-            { binding: 3, resource: shared.toneLut.view },
-            { binding: 4, resource: shared.toneLut.sampler },
-            { binding: 5, resource: this._prevFrameView() || shared.toneLut.view },
-          ],
-        });
-      }
-
-      const encoder = this.device.createCommandEncoder();
-      const pass = encoder.beginRenderPass({
-        colorAttachments: [{
-          view: texture.createView(),
-          loadOp: 'clear',
-          storeOp: 'store',
-          clearValue: { r: 0, g: 0, b: 0, a: 1 },
-        }],
-      });
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, bindGroup);
-      pass.draw(3);
-      pass.end();
-      encoder.copyTextureToBuffer(
-        { texture },
-        { buffer, bytesPerRow: W * 8, rowsPerImage: H },
-        { width: W, height: H, depthOrArrayLayers: 1 }
-      );
-      this.device.queue.submit([encoder.finish()]);
-
-      await buffer.mapAsync(GPUMapMode.READ);
-      let u16;
-      try {
-        u16 = new Uint16Array(buffer.getMappedRange().slice(0));
-      } finally {
-        try { buffer.unmap(); } catch {}
-      }
-
-      let above = 0;
-      let n = 0;
-      for (let i = 0; i + 3 < u16.length; i += 4) {
-        const l = 0.2126 * halfToFloat(u16[i]) +
-                  0.7152 * halfToFloat(u16[i + 1]) +
-                  0.0722 * halfToFloat(u16[i + 2]);
-        if (l > 1.6) above++;
-        n++;
-      }
-      return n ? { above: above / n } : null;
-    } catch (e) {
-      return null;   // 单次探测失败不致命，交给 _retryCalibration 决定是否重试
-    }
   }
 
   // ★ P1-7 + 1.2.26：站点重建播放器 DOM 时可能删掉扩展插入的 canvas，
@@ -6577,14 +6393,6 @@ class VideoRenderer {
     const prevHdrMode = this.hdrMode;
     this.hdrMode = resolveHDRMode(this.settings, this.probe);
 
-    // 新片源需要重新校准（旧结论不适用于新源）
-    this._calibrationFallback = false;
-    this._calibrated = false;
-    this._calibrationAttempts = 0;
-    if (this._calibrationTimer) {
-      clearTimeout(this._calibrationTimer);
-      this._calibrationTimer = null;
-    }
 
     if (this.sourceIsHDR && this.hdrMode === 0 && shouldSkipHDRSource(this.settings)) {
       // 新片源该跳过 → 交回 manager（destroy 会恢复原视频并清理条目）
@@ -6972,10 +6780,6 @@ class VideoRenderer {
         }
         this.video.style.opacity = '0';
         this._hasRenderedOnce = true;
-        // ★ 首帧后做一次 HDR 标记校准（不阻塞渲染循环）
-        if (this.hdrMode > 0) {
-          setTimeout(() => this._calibrateHDRSource(), 600);
-        }
       }
 
       this._resetFailureTracker();
@@ -7216,11 +7020,6 @@ class VideoRenderer {
     // 1.3.35：噪声探针的 uniform 同属每渲染器资源，与 _probeUniform 同口径释放
     try { this._noiseUniform?.destroy(); } catch {}
     this._noiseUniform = null;
-    // P1-3：撤销尚未触发的校准重试，避免销毁后仍持有 video/device
-    if (this._calibrationTimer) {
-      clearTimeout(this._calibrationTimer);
-      this._calibrationTimer = null;
-    }
     this._detectCanvas = null;
     this._detectCtx = null;
     // P1-5：通知 manager 清条目，避免自毁后永久留在 renderers 里
